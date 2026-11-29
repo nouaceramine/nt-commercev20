@@ -35,7 +35,7 @@ export default function PurchaseDialogs({
   addToCart, suppliers, selectedSupplier, setSelectedSupplier,
   warehouses = [], selectedWarehouse, setSelectedWarehouse,
   setShowNewSupplierDialog, supplierPreviousDebt,
-  cart, updatePrice, updateQuantity, removeFromCart, openEditPricesDialog, patchCartItem,
+  cart, updatePrice, updateQuantity, setQuantity, removeFromCart, openEditPricesDialog, patchCartItem,
   subtotal, paymentType, setPaymentType, paidAmount, setPaidAmount,
   paymentMethod, setPaymentMethod, notes, setNotes,
   loading, completePurchase,
@@ -172,11 +172,18 @@ export default function PurchaseDialogs({
                           {item.originalPurchasePrice !== item.unit_price && (<span className="text-[10px] text-amber-600">{language === 'ar' ? 'القديم:' : 'Anc.:'} {item.originalPurchasePrice.toFixed(2)}</span>)}
                         </div>
                       </div>
-                      <Input type="number" value={item.unit_price} onChange={(e) => updatePrice(item.product_id, parseFloat(e.target.value) || 0)} className="w-20 h-7 text-center text-xs shrink-0" />
+                      {/* p579: إدخال حر — يقبل الفاصلة العشرية (16.6 أو 16,6) والتأكيد عند الخروج/Enter */}
+                      <Input key={`p-${item.product_id}-${item.unit_price}`} type="text" inputMode="decimal" defaultValue={item.unit_price}
+                        onBlur={(e) => { const v = parseFloat(String(e.target.value).replace(',', '.')); updatePrice(item.product_id, isFinite(v) && v >= 0 ? v : 0); }}
+                        onKeyDown={(e) => { if (e.key === 'Enter') e.target.blur(); }}
+                        className="w-20 h-7 text-center text-xs shrink-0" data-testid={`price-${item.product_id}`} />
                       <Button variant="ghost" size="icon" className="h-6 w-6 text-blue-600 hover:bg-blue-50 shrink-0" onClick={() => openEditPricesDialog(item)}><Edit className="h-3 w-3" /></Button>
                       <div className="flex items-center gap-0.5 shrink-0">
                         <Button variant="outline" size="icon" className="h-6 w-6" onClick={() => updateQuantity(item.product_id, -1)}><Minus className="h-3 w-3" /></Button>
-                        <span className="w-7 text-center text-xs font-medium">{item.quantity}</span>
+                        <Input key={`q-${item.product_id}-${item.quantity}`} type="text" inputMode="decimal" defaultValue={item.quantity}
+                          onBlur={(e) => { const v = parseFloat(String(e.target.value).replace(',', '.')); (setQuantity || ((pid, q) => updateQuantity(pid, q - item.quantity)))(item.product_id, isFinite(v) && v > 0 ? v : 1); }}
+                          onKeyDown={(e) => { if (e.key === 'Enter') e.target.blur(); }}
+                          className="w-16 h-7 text-center text-xs font-medium" data-testid={`qty-${item.product_id}`} />
                         <Button variant="outline" size="icon" className="h-6 w-6" onClick={() => updateQuantity(item.product_id, 1)}><Plus className="h-3 w-3" /></Button>
                       </div>
                       <span className="w-16 text-center text-xs font-semibold shrink-0">{item.total.toFixed(2)}</span>

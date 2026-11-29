@@ -115,8 +115,8 @@ export default function TvMenuPage({ tenantIdProp, forceSlider, menuFamilies, me
   }, [items]);
 
   // p548: تجميع حسب العائلة + دمج الأحجام (L/XL/MEGA) في بطاقة واحدة لسهولة القراءة
-  const SIZE_RE = /\s*حجم\s*(MEGA|XL|L)$/;
-  const SIZE_ORDER = { 'L': 0, 'XL': 1, 'MEGA': 2 };
+  const SIZE_RE = /\s*(?:حجم\s*(MEGA|XL|L)|(قطعة|بلاطو|نصف|غير ربع|كامل))$/;
+  const SIZE_ORDER = { 'قطعة': 0, 'نصف': 0, 'L': 1, 'غير ربع': 1, 'XL': 2, 'كامل': 2, 'MEGA': 3, 'بلاطو': 4 };
   const buildFamilies = (list) => {
     const famOrder = [];
     const famMap = new Map();
@@ -129,7 +129,7 @@ export default function TvMenuPage({ tenantIdProp, forceSlider, menuFamilies, me
       if (!groups.has(base)) groups.set(base, { key: base, name: base, image_url: p.image_url, sizes: [] });
       const g = groups.get(base);
       if (!g.image_url && p.image_url) g.image_url = p.image_url;
-      g.sizes.push({ label: m ? m[1] : '', price: p.price, available: p.available, remaining: p.remaining });
+      g.sizes.push({ label: m ? (m[1] || m[2]) : '', price: p.price, available: p.available, remaining: p.remaining });
     }
     return famOrder.map(f => [f, [...famMap.get(f).values()].map(g => ({
       ...g,

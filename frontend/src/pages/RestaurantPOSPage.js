@@ -258,8 +258,8 @@ export default function RestaurantPOSPage() {
     return m;
   }, [products]);
   // p561: دمج أحجام المنتج الواحد (L/XL/MEGA) في بطاقة واحدة
-  const SIZE_RE = /\s*حجم\s*(MEGA|XL|L)$/;
-  const SIZE_ORDER = { 'L': 0, 'XL': 1, 'MEGA': 2 };
+  const SIZE_RE = /\s*(?:حجم\s*(MEGA|XL|L)|(قطعة|بلاطو|نصف|غير ربع|كامل))$/;
+  const SIZE_ORDER = { 'قطعة': 0, 'نصف': 0, 'L': 1, 'غير ربع': 1, 'XL': 2, 'كامل': 2, 'MEGA': 3, 'بلاطو': 4 };
   const dishGroups = useMemo(() => {
     const map = new Map();
     for (const p of dishes) {
@@ -273,7 +273,7 @@ export default function RestaurantPOSPage() {
       list.sort((a, b) => {
         const ma = (a.name_ar || a.name || '').match(SIZE_RE);
         const mb = (b.name_ar || b.name || '').match(SIZE_RE);
-        return (SIZE_ORDER[ma?.[1]] ?? 3) - (SIZE_ORDER[mb?.[1]] ?? 3);
+        return (SIZE_ORDER[ma?.[1] || ma?.[2]] ?? 5) - (SIZE_ORDER[mb?.[1] || mb?.[2]] ?? 5);
       });
       return { base, variants: list, image_url: list.find(x => x.image_url)?.image_url || '', top: list.some(x => topIds.includes(x.id)) };
     });
@@ -702,7 +702,7 @@ export default function RestaurantPOSPage() {
                   <p className="font-semibold text-base mb-1.5">{isAr ? 'الحجم' : 'Taille'} *</p>
                   <div className="flex flex-wrap gap-2">
                     {modFor.variants.map(v => {
-                      const lbl = (v.name_ar || v.name || '').match(SIZE_RE)?.[1] || (v.name_ar || v.name);
+                      const lblM = (v.name_ar || v.name || '').match(SIZE_RE); const lbl = (lblM && (lblM[1] || lblM[2])) || (v.name_ar || v.name);
                       const sel = selVar.id === v.id;
                       return (
                         <Button key={v.id} size="lg" variant={sel ? 'default' : 'outline'} className="min-h-[52px] text-lg font-bold"

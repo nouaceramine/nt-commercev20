@@ -327,6 +327,14 @@ export default function PurchasesPage() {
     }));
   };
 
+  // p579: إدخال الكمية مباشرة من لوحة المفاتيح (بدل الضغط على + مئات المرات)
+  const setQuantity = (productId, qty) => {
+    const q = Math.max(0.01, Number(qty) || 1);
+    setCart(cart.map(item =>
+      item.product_id === productId ? { ...item, quantity: q, total: q * item.unit_price } : item
+    ));
+  };
+
   const updatePrice = (productId, newPrice) => {
     setCart(cart.map(item => {
       if (item.product_id === productId) {
@@ -796,7 +804,7 @@ export default function PurchasesPage() {
           suppliers={suppliers} selectedSupplier={selectedSupplier} setSelectedSupplier={setSelectedSupplier}
           warehouses={warehouses} selectedWarehouse={selectedWarehouse} setSelectedWarehouse={setSelectedWarehouse}
           setShowNewSupplierDialog={setShowNewSupplierDialog} supplierPreviousDebt={supplierPreviousDebt}
-          cart={cart} updatePrice={updatePrice} updateQuantity={updateQuantity}
+          cart={cart} updatePrice={updatePrice} updateQuantity={updateQuantity} setQuantity={setQuantity}
           removeFromCart={removeFromCart} openEditPricesDialog={openEditPricesDialog}
           patchCartItem={patchCartItem}
           subtotal={subtotal} paymentType={paymentType} setPaymentType={setPaymentType}
