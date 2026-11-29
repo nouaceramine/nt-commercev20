@@ -7,11 +7,13 @@ from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError, OperationFailure
 
 from config.database import client, db, main_db
+import math  # p579
 from utils.auth import email_ci
 from .schemas import TenantCreate, AgentLoginRequest
 from .helpers import get_current_agent, create_access_token, next_tenant_short_id
 from core.db_naming import build_db_name, register_db_name  # p347
 from services.wallet_service import get_or_create_wallet, transfer_balance, DEFAULT_LOW_BALANCE, enrich_transfers
+from utils.sale_sanitize import finite_or_zero  # p579: legacy-poison read defense
 from typing import Optional
 
 COMMISSION_CHARGEBACK_DAYS = 7
@@ -181,15 +183,16 @@ async def get_my_stats(agent: dict = Depends(get_current_agent)):
     active_tenants = [t for t in tenants if t.get("is_active")]
 
     txns = await db.saas_agent_transactions.find({"agent_id": agent_id}, {"_id": 0}).to_list(500)
-    total_commissions = sum(t.get("amount", 0) for t in txns if t.get("type") == "commission")
-    total_payouts = sum(t.get("amount", 0) for t in txns if t.get("type") == "payout")
+    # p579-001: one legacy NaN row poisoned the whole aggregate (strict JSON).
+    total_commissions = sum(finite_or_zero(t.get("amount")) for t in txns if t.get("type") == "commission")
+    total_payouts = sum(finite_or_zero(t.get("amount")) for t in txns if t.get("type") == "payout")
 
     return {
         "total_tenants": len(tenants),
         "active_tenants": len(active_tenants),
         "total_commissions": total_commissions,
         "total_payouts": total_payouts,
-        "pending_earnings": agent.get("pending_earnings", 0),
+        "pending_earnings": finite_or_zero(agent.get("pending_earnings")),  # p579-001
         "agent_type": agent.get("agent_type", "assistant"),
         "permissions": agent.get("permissions", {}),
     }
@@ -198,9 +201,14 @@ async def get_my_stats(agent: dict = Depends(get_current_agent)):
 @router.get("/saas/agent/transactions")
 async def get_my_agent_transactions(agent: dict = Depends(get_current_agent)):
     """Return only the authenticated agent's commission/payout ledger."""
-    return await db.saas_agent_transactions.find(
+    rows = await db.saas_agent_transactions.find(
         {"agent_id": agent["id"]}, {"_id": 0}
     ).sort("created_at", -1).to_list(100)
+    for _t in rows:  # p579-001
+        _v = _t.get("amount")
+        if isinstance(_v, float) and not math.isfinite(_v):
+            _t["amount"] = 0
+    return rows
 
 
 @router.post("/saas/agent/create-tenant")
@@ -352,9 +360,15 @@ async def _agent_owns_request(agent: dict, req: dict) -> bool:
 @router.get("/saas/agent/wallet")
 async def get_agent_wallet(agent: dict = Depends(get_current_agent)):
     wallet = await get_or_create_wallet(db, agent["id"], "agent")
+    # p579-001: legacy-poison defense — a NaN/Inf balance (pre-write-wall BSON)
+    # blinded this surface (strict JSON) and poisoned the low_balance flag.
+    wallet["balance"] = finite_or_zero(wallet.get("balance"))
     threshold = wallet.get("low_balance_threshold", DEFAULT_LOW_BALANCE)
+    if not isinstance(threshold, (int, float)) or isinstance(threshold, bool) \
+            or not math.isfinite(threshold):
+        threshold = DEFAULT_LOW_BALANCE
     wallet["low_balance_threshold"] = threshold
-    wallet["low_balance"] = wallet.get("balance", 0) < threshold
+    wallet["low_balance"] = wallet["balance"] < threshold
     return wallet
 
 
@@ -364,9 +378,16 @@ async def get_agent_wallet_transactions(limit: int = 100, agent: dict = Depends(
     # unbounded one read the whole ledger (the P572 skip/limit doctrine).
     limit = max(1, min(limit, 500))
     wallet = await get_or_create_wallet(db, agent["id"], "agent")
-    return await db.wallet_transactions.find(
+    txns = await db.wallet_transactions.find(
         {"wallet_id": wallet["id"]}, {"_id": 0}
     ).sort("created_at", -1).limit(limit).to_list(limit)
+    # p579-001: clamp legacy non-finite amounts for the read surface.
+    for _t in txns:
+        for _k in ("amount", "balance_after", "fee", "net_amount"):
+            _v = _t.get(_k)
+            if isinstance(_v, float) and not math.isfinite(_v):
+                _t[_k] = 0
+    return txns
 
 
 @router.post("/saas/agent/wallet/request")
@@ -374,6 +395,12 @@ async def create_agent_wallet_request(data: dict, agent: dict = Depends(get_curr
     """Agent buys balance: requests a top-up from its parent agent (if any) or the super admin."""
     from utils.money import parse_amount
     amount = parse_amount(data.get("amount", 0))
+    # p579-005: payload bounds — unbounded strings grew documents toward the
+    # 16MB BSON cap (proven: 1MB note stored).
+    method = str(data.get("method", "") or "")
+    note = str(data.get("note", "") or "")
+    if len(method) > 100 or len(note) > 1000:
+        raise HTTPException(status_code=400, detail="الحقول النصية تتجاوز الحد المسموح")
     # p574: pending-request flood wall — an agent could open unlimited pending
     # top-ups (proven: 12/12 stored), burying the approver's queue. Cap the
     # open pendings per entity; processed requests never count.
@@ -393,8 +420,8 @@ async def create_agent_wallet_request(data: dict, agent: dict = Depends(get_curr
         "route_agent_id": parent_id,
         "request_type": "topup",
         "amount": amount,
-        "method": data.get("method", ""),
-        "note": data.get("note", ""),
+        "method": method,
+        "note": note,
         "status": "pending",
         "created_by": agent.get("name", agent.get("email", "")),
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -417,6 +444,10 @@ async def list_agent_wallet_requests(agent: dict = Depends(get_current_agent)):
     to_approve = await db.wallet_requests.find(
         {"route_agent_id": agent["id"], "status": "pending"}, {"_id": 0}
     ).sort("created_at", -1).limit(200).to_list(200)
+    for _r in my_requests + to_approve:  # p579-001
+        _v = _r.get("amount")
+        if isinstance(_v, float) and not math.isfinite(_v):
+            _r["amount"] = 0
     return {"my_requests": my_requests, "to_approve": to_approve}
 
 

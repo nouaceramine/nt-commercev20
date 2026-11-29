@@ -378,7 +378,7 @@ class AgentTransactionCreate(BaseModel):
     type: str
     amount: float = Field(gt=0, allow_inf_nan=False)
     tenant_id: Optional[str] = None
-    notes: str = ""
+    notes: str = Field(default="", max_length=1000)  # p579-005
 
     @field_validator("type")
     @classmethod

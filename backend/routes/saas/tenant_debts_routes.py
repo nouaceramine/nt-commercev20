@@ -25,6 +25,7 @@ from reportlab.platypus import (
 
 from config.database import main_db
 from utils.cache import cache, cached_json
+from utils.sale_sanitize import finite_or_zero  # p579
 from .helpers import get_super_admin
 
 logger = logging.getLogger(__name__)
@@ -78,7 +79,7 @@ async def list_tenant_debts(
         tenant = await main_db.saas_tenants.find_one(
             {"id": w["entity_id"]}, {"_id": 0}
         ) or {}
-        debt = float(w.get("credit_debt") or 0)
+        debt = finite_or_zero(w.get("credit_debt"))  # p579-001: NaN poisoned the whole dashboard
         if debt > 0:
             total_debt += debt
         # last reminder
@@ -102,7 +103,7 @@ async def list_tenant_debts(
             "tenant_email": tenant.get("email", ""),
             "company_name": tenant.get("company_name", ""),
             "phone": tenant.get("phone", ""),
-            "wallet_balance": float(w.get("balance") or 0),
+            "wallet_balance": finite_or_zero(w.get("balance")),  # p579-001
             "credit_debt": debt,
             "is_active": tenant.get("is_active", True),
             "subscription_ends_at": sub_end,

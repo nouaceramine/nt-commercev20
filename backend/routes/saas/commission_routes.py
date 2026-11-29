@@ -12,7 +12,7 @@ Withdrawal requests:
   approved         → admin approved; amount moved to withdrawn
   rejected         → admin rejected; amount stays available
 """
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Query
 from datetime import datetime, timezone, timedelta
 import uuid
 import math
@@ -20,6 +20,7 @@ import logging
 
 from config.database import db, main_db
 from .helpers import get_super_admin, get_current_agent
+from utils.sale_sanitize import finite_or_zero  # p579
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +115,9 @@ async def get_commission_summary(agent_id: str) -> dict:
     for r in rows:
         key = r["_id"]
         if key in summary:
-            summary[key] = r["total"]
+            # p579-001: a legacy NaN amount made $sum NaN; report it as 0 so
+            # the read survives AND the withdraw guard stays meaningful.
+            summary[key] = finite_or_zero(r["total"])
             counts[key] = r["count"]
 
     # Also compute "reserved" = amount in pending_approval withdrawals (not yet resolved)
@@ -123,7 +126,7 @@ async def get_commission_summary(agent_id: str) -> dict:
         {"$group": {"_id": None, "total": {"$sum": "$amount"}}},
     ]
     reserved_rows = await db.agent_withdrawals.aggregate(reserved_pipeline).to_list(1)
-    reserved = reserved_rows[0]["total"] if reserved_rows else 0.0
+    reserved = finite_or_zero(reserved_rows[0]["total"]) if reserved_rows else 0.0  # p579-001
 
     return {
         "pending": summary["pending"],
@@ -157,12 +160,17 @@ async def agent_commission_summary(agent: dict = Depends(get_current_agent)):
 
 @router.get("/saas/agent/commissions/history")
 async def agent_commission_history(
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=500),  # p579-004: negative crashed pymongo
     agent: dict = Depends(get_current_agent),
 ):
     records = await db.agent_commissions.find(
         {"agent_id": agent["id"]}, {"_id": 0}
     ).sort("created_at", -1).limit(limit).to_list(limit)
+    for _r in records:  # p579-001
+        for _k in ("amount", "sale_amount", "rate"):
+            _v = _r.get(_k)
+            if isinstance(_v, float) and not math.isfinite(_v):
+                _r[_k] = 0
     return records
 
 
@@ -209,14 +217,22 @@ async def agent_withdraw_request(data: dict, agent: dict = Depends(get_current_a
         summary = await get_commission_summary(agent["id"])
         # Effective available = available minus already-reserved
         effective_available = summary["available"] - summary["reserved"]
+        # p579-002: a NaN effective balance makes `amount > x` False for ANY
+        # amount — unlimited withdrawal. Fail closed instead.
+        if not math.isfinite(effective_available):
+            raise HTTPException(status_code=400,
+                                detail="رصيد العمولات غير صالح — راجع الإدارة")
         if amount > effective_available:
             raise HTTPException(
                 status_code=400,
                 detail=f"المبلغ المطلوب ({amount}) يتجاوز الرصيد المتاح ({effective_available:.2f})",
             )
 
-        bank_details = data.get("bank_details", "")
-        note = data.get("note", "")
+        bank_details = str(data.get("bank_details", "") or "")
+        note = str(data.get("note", "") or "")
+        # p579-005: payload bounds (1MB bank_details stored at baseline)
+        if len(bank_details) > 500 or len(note) > 1000:
+            raise HTTPException(status_code=400, detail="الحقول النصية تتجاوز الحد المسموح")
 
         rec = {
             "id": str(uuid.uuid4()),
@@ -261,6 +277,10 @@ async def admin_list_withdrawals(
     if status != "all":
         query["status"] = status
     rows = await db.agent_withdrawals.find(query, {"_id": 0}).sort("created_at", -1).limit(200).to_list(200)
+    for _r in rows:  # p579-001
+        _v = _r.get("amount")
+        if isinstance(_v, float) and not math.isfinite(_v):
+            _r["amount"] = 0
     return rows
 
 
@@ -294,11 +314,19 @@ async def admin_approve_withdrawal(
 
     agent_id = wr["agent_id"]
     amount_needed = wr["amount"]
+    # p579-003: legacy-poison wall — a NaN amount defeats every comparison
+    # below (`available < NaN` is False), so the claim committed an APPROVED
+    # withdrawal plus a NaN payout audit record (proven at baseline).
+    if not isinstance(amount_needed, (int, float)) or isinstance(amount_needed, bool) \
+            or not math.isfinite(amount_needed) or amount_needed <= 0:
+        raise HTTPException(status_code=400, detail="مبلغ الطلب غير صالح — لا يمكن معالجته")
 
     # ── Step 2: Validate balance and plan deductions BEFORE claiming ─────────
     # All pre-flight checks happen here so we never claim a request we cannot fulfill.
     await promote_pending_commissions()
     summary = await get_commission_summary(agent_id)
+    if not math.isfinite(summary["available"]):  # p579-003: fail closed
+        raise HTTPException(status_code=400, detail="رصيد العمولات غير صالح — راجع السجلات")
     if summary["available"] < amount_needed:
         raise HTTPException(
             status_code=400,
@@ -441,7 +469,7 @@ async def agent_wallet_withdraw_request_alias(data: dict, agent: dict = Depends(
 # ── p205: platform commission ledger (owner's margin on mediated services) ──
 
 @router.get("/saas/platform-commissions/summary")
-async def platform_commission_summary(days: int = 30, admin: dict = Depends(get_super_admin)):
+async def platform_commission_summary(days: int = Query(30, ge=1, le=3650), admin: dict = Depends(get_super_admin)):  # p579-004: -5 -> future window, 1e9 -> OverflowError
     """Owner's earnings from mediated services (recharge spread, ...).
     Only status='earned' rows count; reversed ops are excluded automatically."""
     from datetime import timedelta as _td
@@ -457,10 +485,12 @@ async def platform_commission_summary(days: int = 30, admin: dict = Depends(get_
                     "gross": {"$sum": "$gross_amount"},
                     "n": {"$sum": 1}}},
     ]):
-        by_service[row["_id"]] = {"margin": round(row["margin"], 2),
-                                  "gross": round(row["gross"], 2),
+        _m = finite_or_zero(row["margin"])    # p579-001
+        _g = finite_or_zero(row["gross"])
+        by_service[row["_id"]] = {"margin": round(_m, 2),
+                                  "gross": round(_g, 2),
                                   "count": row["n"]}
-        total += row["margin"]
+        total += _m
         count += row["n"]
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     today_doc = await db.platform_commissions.aggregate([
@@ -472,17 +502,22 @@ async def platform_commission_summary(days: int = 30, admin: dict = Depends(get_
         "total_margin": round(total, 2),
         "operations": count,
         "by_service": by_service,
-        "today": {"margin": round(today_doc[0]["margin"], 2), "count": today_doc[0]["n"]} if today_doc else {"margin": 0.0, "count": 0},
+        "today": {"margin": round(finite_or_zero(today_doc[0]["margin"]), 2), "count": today_doc[0]["n"]} if today_doc else {"margin": 0.0, "count": 0},  # p579-001
     }
 
 
 @router.get("/saas/platform-commissions/history")
 async def platform_commission_history(
-    limit: int = 50, service_type: str = "", admin: dict = Depends(get_super_admin),
+    limit: int = Query(50, ge=1, le=500), service_type: str = "", admin: dict = Depends(get_super_admin),  # p579-004
 ):
     """Recent platform commission rows (newest first)."""
     q = {"service_type": service_type} if service_type else {}
-    rows = await db.platform_commissions.find(q, {"_id": 0}).sort("created_at", -1).to_list(limit)
+    rows = await db.platform_commissions.find(q, {"_id": 0}).sort("created_at", -1).limit(limit).to_list(limit)
+    for _r in rows:  # p579-001
+        for _k in ("platform_margin", "gross_amount"):
+            _v = _r.get(_k)
+            if isinstance(_v, float) and not math.isfinite(_v):
+                _r[_k] = 0
     return {"items": rows, "count": len(rows)}
 
 # ── p295: per-service platform commission config (IPTV / SMS / AI) ──────────

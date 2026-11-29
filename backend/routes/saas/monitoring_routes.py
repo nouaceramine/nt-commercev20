@@ -1,5 +1,7 @@
 """SaaS Monitoring Routes - Stats, finance reports, payments"""
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
+import math  # p579
+from utils.sale_sanitize import finite_or_zero  # p579
 from typing import List, Optional
 from datetime import datetime, timezone, timedelta
 
@@ -106,12 +108,17 @@ async def get_monitoring_data(admin: dict = Depends(get_super_admin)):
 
 @router.get("/saas/payments", response_model=List[SubscriptionPaymentResponse])
 async def get_payments(
-    limit: int = 100, skip: int = 0,
+    limit: int = Query(100, ge=1, le=500),  # p579-004: negatives crashed pymongo
+    skip: int = Query(0, ge=0),
     tenant_id: Optional[str] = None,
     admin: dict = Depends(get_super_admin)
 ):
     query = {"tenant_id": tenant_id} if tenant_id else {}
     payments = await db.saas_payments.find(query, {"_id": 0}).sort("created_at", -1).skip(skip).limit(limit).to_list(limit)
+    for _p in payments:  # p579-001: legacy NaN amount -> 0 for the read surface
+        _v = _p.get("amount")
+        if isinstance(_v, float) and not math.isfinite(_v):
+            _p["amount"] = 0
     return [SubscriptionPaymentResponse(**p) for p in payments]
 
 
@@ -125,10 +132,10 @@ async def get_finance_reports(admin: dict = Depends(get_super_admin)):
     yearly_revenue = 0
 
     async for payment in db.saas_payments.find({"created_at": {"$gte": start_of_month.isoformat()}}, {"_id": 0}):
-        monthly_revenue += payment.get("amount", 0)
+        monthly_revenue += finite_or_zero(payment.get("amount"))  # p579-001
 
     async for payment in db.saas_payments.find({"created_at": {"$gte": start_of_year.isoformat()}}, {"_id": 0}):
-        yearly_revenue += payment.get("amount", 0)
+        yearly_revenue += finite_or_zero(payment.get("amount"))  # p579-001
 
     return {"monthly_revenue": monthly_revenue, "yearly_revenue": yearly_revenue, "currency": "دج"}
 

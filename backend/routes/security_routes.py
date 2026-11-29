@@ -2,7 +2,7 @@
 Advanced Security Routes
 Collections: security_logs, blocked_ips, login_attempts, audit_logs, api_keys, user_sessions
 """
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Query
 from typing import Optional
 from datetime import datetime, timezone, timedelta
 import uuid
@@ -22,7 +22,7 @@ def create_security_routes(db, main_db, get_current_user, get_super_admin) -> di
     async def get_security_logs(
         event_type: Optional[str] = None,
         severity: Optional[str] = None,
-        limit: int = 100,
+        limit: int = Query(100, ge=1, le=500),  # p579-004
         admin: dict = Depends(get_super_admin)
     ):
         query = {}
@@ -111,7 +111,7 @@ def create_security_routes(db, main_db, get_current_user, get_super_admin) -> di
     @router.get("/login-attempts")
     async def get_login_attempts(
         success: Optional[bool] = None,
-        limit: int = 100,
+        limit: int = Query(100, ge=1, le=500),  # p579-004
         admin: dict = Depends(get_super_admin)
     ):
         query = {}
@@ -125,7 +125,7 @@ def create_security_routes(db, main_db, get_current_user, get_super_admin) -> di
         action: Optional[str] = None,
         entity_type: Optional[str] = None,
         user_id: Optional[str] = None,
-        limit: int = 100,
+        limit: int = Query(100, ge=1, le=500),  # p579-004
         admin: dict = Depends(get_super_admin)
     ):
         query = {}
