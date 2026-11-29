@@ -372,7 +372,7 @@ export default function RestaurantPOSPage() {
       <div className="p-3 space-y-3 pb-32" dir="rtl" data-testid="resto-pos-page">
         {/* header */}
         <div className="flex items-center justify-between flex-wrap gap-2">
-          <h1 className="text-2xl font-bold flex items-center gap-2">
+          <h1 className="text-xl font-bold flex items-center gap-2">
             <UtensilsCrossed className="h-6 w-6" />{isAr ? 'POS المطعم' : 'POS Restaurant'}
           </h1>
           {/* p478: أدوات الموبايل فقط — شريط الديسكتوب الأصلي محفوظ تحت lg */}
@@ -554,7 +554,7 @@ export default function RestaurantPOSPage() {
                   onClick={() => setSelTable(sel ? null : t)}
                   className={`shrink-0 min-w-[96px] min-h-[64px] rounded-xl border-2 px-3 py-1.5 text-center transition-all ${
                     sel ? 'border-primary bg-primary/10' : occ ? 'border-amber-500 bg-amber-50/60' : 'border-emerald-500/50'}`}>
-                  <div className="font-bold text-lg">{t.name}</div>
+                  <div className="font-bold">{t.name}</div>
                   <div className={`text-sm ${occ ? 'text-amber-700' : 'text-emerald-700'}`}>
                     {occ ? (isAr ? 'مشغولة' : 'Occ.') : (isAr ? 'فارغة' : 'Libre')}
                   </div>
@@ -581,13 +581,13 @@ export default function RestaurantPOSPage() {
         </div>
         <div className="flex gap-2 overflow-x-auto pb-1" data-testid="resto-families">
           <button onClick={() => setFam('')} data-testid="resto-fam-all"
-            className={`shrink-0 px-4 py-2 rounded-full text-base font-bold border min-h-[48px] ${!fam ? 'bg-primary text-primary-foreground' : ''}`}>
+            className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-semibold border ${!fam ? 'bg-primary text-primary-foreground' : ''}`}>
             {isAr ? 'الكل' : 'Tout'}
           </button>
           {families.map(f => (
             <button key={f} onClick={() => setFam(fam === f ? '' : f)} data-testid={`resto-fam-${f}`}
-              className={`shrink-0 flex items-center gap-2 px-4 py-1.5 rounded-full text-base font-bold border min-h-[48px] ${fam === f ? 'bg-primary text-primary-foreground' : ''}`}>
-              {familyImgs[f] && <img src={familyImgs[f]} alt="" className="h-9 w-9 rounded-full object-cover border" loading="lazy" />}
+              className={`shrink-0 flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-semibold border ${fam === f ? 'bg-primary text-primary-foreground' : ''}`}>
+              {familyImgs[f] && <img src={familyImgs[f]} alt="" className="h-7 w-7 rounded-full object-cover border" loading="lazy" />}
               {f}
             </button>
           ))}
@@ -621,8 +621,8 @@ export default function RestaurantPOSPage() {
                 </span>
               )}
               <div className="p-1.5 flex-1 flex flex-col justify-between">
-                <div className="text-sm font-bold leading-tight line-clamp-2">{g.base}</div>
-                <div className="text-primary font-bold text-base">
+                <div className="text-xs font-bold leading-tight line-clamp-2">{g.base}</div>
+                <div className="text-primary font-bold text-sm">
                   {g.variants.length > 1
                     ? `${fmt(g.variants[0].retail_price)}+`
                     : fmt(g.variants[0].retail_price)}
@@ -642,13 +642,13 @@ export default function RestaurantPOSPage() {
               {cart.map(o => (
                 <div key={o.key} className="flex items-center gap-2 py-1.5">
                   <div className="flex-1 min-w-0">
-                    <p className="font-semibold text-base truncate">{o.name}</p>
+                    <p className="font-semibold text-sm truncate">{o.name}</p>
                     {o.mods.length > 0 && <p className="text-sm text-muted-foreground truncate">{o.mods.map(m => m.option).join(' + ')}</p>}
                   </div>
                   <Button size="sm" variant="outline" className="h-9 w-9 p-0" onClick={() => setQty(o.key, o.qty - 1)} data-testid={`resto-minus-${o.product_id}`}>
                     {o.qty === 1 ? <Trash2 className="h-4 w-4" /> : <Minus className="h-4 w-4" />}
                   </Button>
-                  <span className="w-8 text-center font-bold text-lg">{o.qty}</span>
+                  <span className="w-6 text-center font-bold">{o.qty}</span>
                   <Button size="sm" variant="outline" className="h-9 w-9 p-0" onClick={() => setQty(o.key, o.qty + 1)} data-testid={`resto-plus-${o.product_id}`}>
                     <Plus className="h-4 w-4" />
                   </Button>
@@ -694,18 +694,18 @@ export default function RestaurantPOSPage() {
             <div className="bg-background w-full md:max-w-lg rounded-t-2xl md:rounded-2xl p-4 space-y-4 max-h-[80vh] overflow-y-auto" onClick={e => e.stopPropagation()} data-testid="resto-mod-dialog">
               <div className="flex items-center gap-3">
                 {modFor.image_url && <img src={modFor.image_url} alt="" className="h-14 w-14 rounded-xl object-cover border" />}
-                <h3 className="font-bold text-xl flex-1">{modFor.base}</h3>
+                <h3 className="font-bold text-lg flex-1">{modFor.base}</h3>
               </div>
 
               {modFor.variants.length > 1 && (
                 <div>
-                  <p className="font-semibold text-base mb-1.5">{isAr ? 'الحجم' : 'Taille'} *</p>
+                  <p className="font-semibold text-sm mb-1">{isAr ? 'الحجم' : 'Taille'} *</p>
                   <div className="flex flex-wrap gap-2">
                     {modFor.variants.map(v => {
                       const lblM = (v.name_ar || v.name || '').match(SIZE_RE); const lbl = (lblM && (lblM[1] || lblM[2])) || (v.name_ar || v.name);
                       const sel = selVar.id === v.id;
                       return (
-                        <Button key={v.id} size="lg" variant={sel ? 'default' : 'outline'} className="min-h-[52px] text-lg font-bold"
+                        <Button key={v.id} variant={sel ? 'default' : 'outline'}
                           data-testid={`resto-size-${lbl}`}
                           onClick={() => setSelVar(v)}>
                           <span dir="ltr">{lbl}</span> — {fmt(v.retail_price)}
@@ -718,12 +718,12 @@ export default function RestaurantPOSPage() {
 
               {(selVar.modifier_groups || []).map(g => (
                 <div key={g.name}>
-                  <p className="font-semibold text-base mb-1.5">{g.name}{g.required ? ' *' : ''}</p>
+                  <p className="font-semibold text-sm mb-1">{g.name}{g.required ? ' *' : ''}</p>
                   <div className="flex flex-wrap gap-2">
                     {(g.options || []).map(op => {
                       const sel = (modSel[g.name] || []).includes(op.name);
                       return (
-                        <Button key={op.name} size="lg" variant={sel ? 'default' : 'outline'} className="min-h-[52px] text-base"
+                        <Button key={op.name} variant={sel ? 'default' : 'outline'}
                           data-testid={`resto-mod-${op.name}`}
                           onClick={() => setModSel(prev => {
                             const cur = prev[g.name] || [];
@@ -740,19 +740,19 @@ export default function RestaurantPOSPage() {
               ))}
 
               <div>
-                <p className="font-semibold text-base mb-1.5">{isAr ? 'سعر مخصص (اختياري — يتجاوز سعر القائمة)' : 'Prix personnalise (optionnel)'}</p>
+                <p className="font-semibold text-sm mb-1">{isAr ? 'سعر مخصص (اختياري — يتجاوز سعر القائمة)' : 'Prix personnalise (optionnel)'}</p>
                 <Input
                   value={custPrice}
                   onChange={e => setCustPrice(e.target.value.replace(/[^0-9.]/g, ''))}
                   inputMode="decimal"
                   dir="ltr"
-                  className="text-center text-xl font-bold min-h-[52px]"
+                  className="text-center font-bold"
                   placeholder={String(selVar.retail_price ?? '')}
                   data-testid="resto-custom-price"
                 />
               </div>
 
-              <Button className="w-full min-h-[56px] text-xl font-bold" data-testid="resto-mod-confirm"
+              <Button className="w-full" data-testid="resto-mod-confirm"
                 onClick={() => {
                   const groups = selVar?.modifier_groups || [];
                   for (const g of groups) if (g.required && !(modSel[g.name] || []).length) { toast.error((isAr ? 'اختر من: ' : 'Choix: ') + g.name); return; }
