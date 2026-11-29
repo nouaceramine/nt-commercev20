@@ -3,7 +3,7 @@ Push Notification Routes
 Web Push notification management - subscribe, unsubscribe, send notifications.
 """
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional, List
 from datetime import datetime, timezone
 import uuid
@@ -20,8 +20,8 @@ def create_push_notification_routes(db, get_current_user, get_tenant_admin, requ
         keys: dict
 
     class PushNotificationRequest(BaseModel):
-        title: str
-        body: str
+        title: str = Field(max_length=300)  # p578-007
+        body: str = Field(max_length=2000)
         icon: Optional[str] = "/icon-192.png"
         url: Optional[str] = "/"
         tag: Optional[str] = "default"

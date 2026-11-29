@@ -1,12 +1,13 @@
 """
 Notifications Routes - Extracted from legacy_inline_routes.py
 """
-from fastapi import APIRouter, HTTPException, Depends, UploadFile, File
+from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from typing import Optional, List
 from datetime import datetime, timezone, timedelta
 from utils.inventory_queries import low_stock_filter, fefo_projection
+import math
 import uuid
 import io
 import logging
@@ -72,8 +73,8 @@ def create_notifications_routes(db, require_tenant, get_tenant_admin, get_curren
 
     @router.post("/notifications")
     async def create_notification(
-        title: str,
-        message: str,
+        title: str = Query(max_length=300),  # p578-007
+        message: str = Query(max_length=2000),
         notification_type: str = "info",
         user_id: Optional[str] = None,
         user: dict = Depends(require_tenant)
@@ -580,6 +581,10 @@ def create_notifications_routes(db, require_tenant, get_tenant_admin, get_curren
     async def update_sidebar_order(order: List[SidebarSection], user: dict = Depends(block_cashier)):
         """Update sidebar menu order for user"""
         # Convert to dict for storage
+        # p578-007: an unbounded section list bloated the settings document
+        # toward the 16MB BSON cap (the P577-009 class).
+        if len(order) > 200:
+            raise HTTPException(status_code=400, detail="عدد أقسام القائمة كبير جداً")
         order_data = [section.model_dump() for section in order]
         await db.user_settings.update_one(
             {"user_id": user["id"]},
@@ -610,23 +615,46 @@ def create_notifications_routes(db, require_tenant, get_tenant_admin, get_curren
             }
         return settings
 
+    _NOTIF_BOOL_KEYS = {"low_stock_enabled", "debt_reminder_enabled",
+                        "cash_difference_enabled", "expense_reminder_enabled",
+                        "repair_status_enabled", "email_notifications",
+                        "sound_enabled"}
+    _NOTIF_NUM_KEYS = {"low_stock_threshold", "debt_reminder_days",
+                       "cash_difference_threshold"}
+
     @router.put("/notifications/settings")
     async def update_notification_settings(settings: dict, user: dict = Depends(require_tenant)):
         """Update notification settings"""
-        settings["user_id"] = user["id"]
-        settings["updated_at"] = datetime.now(timezone.utc).isoformat()
-
+        # p578-005: the raw dict stored NaN thresholds (GET then 500s on
+        # strict JSON), crashed on _id injection (immutable-field 500) and
+        # persisted arbitrary keys. Whitelist the known keys, wall the types.
+        if any(k in settings for k in ("_id", "id", "user_id", "created_at")):
+            raise HTTPException(status_code=400, detail="حقول النظام غير قابلة للتعديل")
+        clean = {}
+        for k, v in settings.items():
+            if k in _NOTIF_BOOL_KEYS:
+                if not isinstance(v, bool):
+                    raise HTTPException(status_code=400, detail="قيمة التفعيل غير صالحة")
+                clean[k] = v
+            elif k in _NOTIF_NUM_KEYS:
+                if isinstance(v, bool) or not isinstance(v, (int, float)) \
+                        or not math.isfinite(v) or v < 0:
+                    raise HTTPException(status_code=400, detail="قيمة العتبة غير صالحة")
+                clean[k] = v
+            # unknown keys are silently dropped (P571-001 doctrine)
+        clean["user_id"] = user["id"]
+        clean["updated_at"] = datetime.now(timezone.utc).isoformat()
         await db.notification_settings.update_one(
             {"user_id": user["id"]},
-            {"$set": settings},
+            {"$set": clean},
             upsert=True
         )
         return {"success": True}
 
     @router.get("/notifications/all")
     async def get_all_notifications(
-        skip: int = 0, 
-        limit: int = 50,
+        skip: int = Query(0, ge=0),  # p578-004: negative values crashed pymongo (500)
+        limit: int = Query(50, ge=1, le=200),
         unread_only: bool = False,
         user: dict = Depends(require_tenant)
     ):

@@ -17,6 +17,20 @@ from pymongo.errors import DuplicateKeyError
 
 
 def create_employees_routes(db, get_current_user, get_tenant_admin, require_tenant, DEFAULT_PERMISSIONS) -> dict:
+    from utils.sale_sanitize import finite_or_zero as _f0
+
+    def _sanitize_emp(doc):
+        """p578-001: legacy-poisoned HR numbers (pre-p521 NaN salaries) blinded
+        every HR read surface via strict-JSON 500s. Sanitize on read; the
+        write paths keep their walls."""
+        if not doc:
+            return doc
+        for k in ("salary", "commission_rate", "max_discount_percent",
+                  "max_debt_amount", "total_advances", "total_commission"):
+            if k in doc:
+                doc[k] = _f0(doc[k])
+        return doc
+
     from utils.permissions import create_permission_checker
     require_permission = create_permission_checker(db, get_current_user)
     router = APIRouter(prefix="/employees", tags=["employees"])
@@ -145,7 +159,7 @@ def create_employees_routes(db, get_current_user, get_tenant_admin, require_tena
 
     @router.get("")
     async def get_employees(admin: dict = Depends(require_permission("employees.edit"))):
-        return await db.employees.find({}, {"_id": 0}).to_list(1000)
+        return [_sanitize_emp(e) for e in await db.employees.find({}, {"_id": 0}).to_list(1000)]
 
     @router.get("/paginated")
     async def get_employees_paginated(
@@ -153,7 +167,10 @@ def create_employees_routes(db, get_current_user, get_tenant_admin, require_tena
         admin: dict = Depends(require_permission("employees.edit"))
     ):
         from utils.pagination import paginate
-        return await paginate(db.employees, {}, page, page_size)
+        result = await paginate(db.employees, {}, page, page_size)
+        for e in (result.get("items") or []):  # p578-001
+            _sanitize_emp(e)
+        return result
 
     @router.get("/salary-report")
     async def get_salary_report(month: Optional[str] = None, user: dict = Depends(require_permission("employees.view"))):
@@ -175,7 +192,7 @@ def create_employees_routes(db, get_current_user, get_tenant_admin, require_tena
             # employee_advances collections stay empty, so the report used to
             # show 0 days / 0 advances and an overstated net salary.
             advances = await db.advances.find({"employee_id": emp["id"], "created_at": {"$gte": start_date.isoformat(), "$lt": end_date.isoformat()}}, {"_id": 0}).to_list(100)
-            total_advances = sum(a.get("amount", 0) for a in advances)
+            total_advances = sum(_f0(a.get("amount", 0)) for a in advances)  # p578-001
             attendance = await db.attendance.find({"employee_id": emp["id"], "date": {"$gte": start_date.isoformat()[:10], "$lt": end_date.isoformat()[:10]}}, {"_id": 0}).to_list(31)
             present_days = len([a for a in attendance if a.get("status") == "present"])
             absent_days = len([a for a in attendance if a.get("status") == "absent"])
@@ -189,13 +206,13 @@ def create_employees_routes(db, get_current_user, get_tenant_admin, require_tena
             sales = await db.sales.find({"created_by": {"$in": _creators},
                                          "status": {"$ne": "returned"},
                                          "created_at": {"$gte": start_date.isoformat(), "$lt": end_date.isoformat()}}, {"_id": 0}).to_list(1000)
-            total_sales = sum(s.get("total", 0) for s in sales)
-            commission = total_sales * (emp.get("commission_rate", 0) / 100)
+            total_sales = sum(_f0(s.get("total", 0)) for s in sales)  # p578-001
+            commission = total_sales * (_f0(emp.get("commission_rate", 0)) / 100)
             report.append({
                 "employee_id": emp["id"], "employee_name": emp["name"], "position": emp.get("position", ""),
-                "base_salary": emp.get("salary", 0), "commission_rate": emp.get("commission_rate", 0),
+                "base_salary": _f0(emp.get("salary", 0)), "commission_rate": _f0(emp.get("commission_rate", 0)),
                 "total_sales": total_sales, "commission": round(commission, 2), "advances": total_advances,
-                "net_salary": round(emp.get("salary", 0) + commission - total_advances, 2),
+                "net_salary": round(_f0(emp.get("salary", 0)) + commission - total_advances, 2),
                 "attendance_days": present_days, "absence_days": absent_days, "total_working_days": present_days + absent_days
             })
         return report
@@ -233,7 +250,7 @@ def create_employees_routes(db, get_current_user, get_tenant_admin, require_tena
         emp = await db.employees.find_one({"id": employee_id}, {"_id": 0})
         if not emp:
             raise HTTPException(status_code=404, detail="Employee not found")
-        return emp
+        return _sanitize_emp(emp)  # p578-001
 
     # p571-001: fields the HR UI may legitimately update. Everything else —
     # total_advances/total_commission (financial counters), user_id/user_email
@@ -383,9 +400,13 @@ def create_employees_routes(db, get_current_user, get_tenant_admin, require_tena
 
     @router.get("/{employee_id}/attendance")
     async def get_attendance(employee_id: str, month: Optional[str] = None, admin: dict = Depends(require_permission("employees.edit"))):
+        # p578-003: ghost employees got a phantom 200, and the raw month was
+        # interpolated into $regex — month="[" is a MongoServerError (500).
+        if not await db.employees.find_one({"id": employee_id}, {"_id": 0, "id": 1}):
+            raise HTTPException(status_code=404, detail="Employee not found")
         query = {"employee_id": employee_id}
         if month:
-            query["date"] = {"$regex": f"^{month}"}
+            query["date"] = {"$regex": "^" + re.escape(month)}
         return await db.attendance.find(query, {"_id": 0}).sort("date", -1).to_list(100)
 
     # ── Advances ──

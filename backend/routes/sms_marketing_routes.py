@@ -3,7 +3,7 @@ SMS Marketing & SMS Reminder System Routes
 Extracted from server.py
 """
 from fastapi import APIRouter, HTTPException, Depends, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Optional, Literal
 from datetime import datetime, timezone, timedelta
 import math
@@ -19,11 +19,12 @@ def create_sms_marketing_routes(db, get_current_user, get_tenant_admin, require_
     # ── Models ──
 
     class SMSCampaign(BaseModel):
-        name: str
-        message: str
+        # p578-007: unbounded name/message/recipient list (the P577-009 class)
+        name: str = Field(max_length=200)
+        message: str = Field(max_length=1600)
         target: str  # all, customers_with_debt, inactive, custom
-        customer_ids: Optional[List[str]] = []
-        scheduled_at: Optional[str] = None
+        customer_ids: Optional[List[str]] = Field(default=[], max_length=1000)
+        scheduled_at: Optional[str] = Field(default=None, max_length=40)
 
     class SMSReminderRequest(BaseModel):
         customer_ids: List[str]
@@ -82,6 +83,12 @@ def create_sms_marketing_routes(db, get_current_user, get_tenant_admin, require_
             raise HTTPException(status_code=400, detail="اسم الحملة ورسالتها مطلوبان")
         if campaign.target not in ("all", "customers_with_debt", "inactive", "custom"):
             raise HTTPException(status_code=400, detail="فئة الاستهداف غير معروفة")
+        # p578-006: garbage scheduled_at strings were stored verbatim
+        if campaign.scheduled_at:
+            try:
+                datetime.fromisoformat(campaign.scheduled_at)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="تاريخ الجدولة غير صالح (ISO 8601)")
         now = datetime.now(timezone.utc).isoformat()
         if campaign.target == "all":
             customers = await db.customers.find({"phone": {"$ne": ""}}, {"_id": 0, "id": 1, "phone": 1, "name": 1}).to_list(1000)
@@ -176,6 +183,8 @@ def create_sms_marketing_routes(db, get_current_user, get_tenant_admin, require_
             raise HTTPException(status_code=400, detail="قائمة الزبائن فارغة")
         if len(request.customer_ids) > 500:
             raise HTTPException(status_code=400, detail="الحد الأقصى 500 زبون في الدفعة")
+        # p578-006: duplicated recipient ids sent/logged the same SMS twice
+        request.customer_ids = list(dict.fromkeys(request.customer_ids))
         settings = await db.sms_settings.find_one({"id": "global"}, {"_id": 0})
         if not settings:
             settings = DEFAULT_SMS_SETTINGS

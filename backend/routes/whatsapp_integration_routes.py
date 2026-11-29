@@ -2,7 +2,7 @@
 WhatsApp Business API Integration Routes
 Uses Meta's WhatsApp Cloud API. Requires WHATSAPP_API_TOKEN and WHATSAPP_PHONE_NUMBER_ID.
 """
-from fastapi import APIRouter, HTTPException, Depends, Request
+from fastapi import APIRouter, HTTPException, Depends, Request, Query
 from pydantic import BaseModel
 from typing import Optional, List
 from datetime import datetime, timezone
@@ -242,7 +242,7 @@ def create_whatsapp_integration_routes(db, get_current_user, get_tenant_admin, r
         raise HTTPException(status_code=403, detail="Forbidden")
 
     @router.get("/logs")
-    async def get_whatsapp_logs(limit: int = 50, admin: dict = Depends(get_tenant_admin)):
+    async def get_whatsapp_logs(limit: int = Query(50, ge=1, le=200), admin: dict = Depends(get_tenant_admin)):  # p578-004
         logs = await db.whatsapp_logs.find(
             {"tenant_id": admin.get("tenant_id")}, {"_id": 0}
         ).sort("sent_at", -1).limit(limit).to_list(limit)

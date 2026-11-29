@@ -18,6 +18,7 @@ collections (attendance, advances) that record_attendance / create_advance
 actually populate (the legacy report reads employee_attendance /
 employee_advances which stay empty).
 """
+import math
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -25,6 +26,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from utils.ids import new_id
+from utils.sale_sanitize import finite_or_zero
 
 PAYROLL_ACCOUNTS = [
     ("641", "مصاريف الرواتب والأجور", "expense"),
@@ -87,7 +89,9 @@ def create_payroll_routes(db, get_current_user, get_tenant_admin, require_tenant
             {"employee_id": emp["id"], "created_at": {"$gte": start, "$lt": end},
              "settled_in_payslip": {"$exists": False}},
             {"_id": 0}).to_list(200)
-        total_advances = round(sum(a.get("amount", 0) for a in advances), 2)
+        # p578-001: legacy-poisoned numbers (pre-wall NaN) are sanitized at
+        # compute time — an official payslip must never carry NaN.
+        total_advances = round(sum(finite_or_zero(a.get("amount", 0)) for a in advances), 2)
         attendance = await db.attendance.find(
             {"employee_id": emp["id"], "date": {"$gte": start[:10], "$lt": end[:10]}},
             {"_id": 0}).to_list(40)
@@ -96,18 +100,23 @@ def create_payroll_routes(db, get_current_user, get_tenant_admin, require_tenant
         # p573-003: exclude returned sales from the commission base — a
         # returned sale used to inflate an OFFICIAL payslip that can actually
         # be paid out (proven: 4000/400 instead of 1400/140).
+        # p578-002: drop the None creator — for an account-less employee
+        # user_email is None and $in [None, name] matched every ORPHAN sale
+        # (imports/legacy rows with no created_by), inflating the commission
+        # base of an OFFICIAL payable payslip (proven: nan/300 leaked in).
+        _creators = [x for x in (emp.get("user_email"), emp.get("name")) if x]
         sales = await db.sales.find(
-            {"created_by": {"$in": [emp.get("user_email"), emp.get("name")]},
+            {"created_by": {"$in": _creators},
              "status": {"$ne": "returned"},
              "created_at": {"$gte": start, "$lt": end}},
             {"total": 1}).to_list(2000)
-        total_sales = round(sum(s.get("total", 0) for s in sales), 2)
-        commission = round(total_sales * (emp.get("commission_rate", 0) / 100), 2)
+        total_sales = round(sum(finite_or_zero(s.get("total", 0)) for s in sales), 2)
+        commission = round(total_sales * (finite_or_zero(emp.get("commission_rate", 0)) / 100), 2)
         # M13c: CRM conversion commission (applied via /crm/performance/apply-commissions)
         _crm_row = await db.crm_commissions.find_one({"employee_id": emp["id"], "month": month})
         crm_commission = round((_crm_row or {}).get("amount", 0), 2)
         commission = round(commission + crm_commission, 2)
-        base = round(emp.get("salary", 0), 2)
+        base = round(finite_or_zero(emp.get("salary", 0)), 2)
         return {
             "base_salary": base,
             "commission_rate": emp.get("commission_rate", 0),
@@ -179,6 +188,13 @@ def create_payroll_routes(db, get_current_user, get_tenant_admin, require_tenant
     async def list_payslips(month: Optional[str] = None, user: dict = Depends(get_tenant_admin)):
         q = {"month": month} if month else {}
         items = await db.payslips.find(q, {"_id": 0}).sort("code", 1).to_list(1000)
+        # p578-001: one legacy-poisoned payslip used to blind the whole list
+        # (total_net=NaN -> strict-JSON 500). Sanitize on read.
+        for p in items:
+            for k in ("base_salary", "commission", "crm_commission", "advances",
+                      "net_salary", "total_sales", "commission_rate"):
+                if k in p:
+                    p[k] = finite_or_zero(p[k])
         return {"items": items, "count": len(items),
                 "total_net": round(sum(p.get("net_salary", 0) for p in items
                                        if p.get("status") != "cancelled"), 2)}
@@ -209,7 +225,15 @@ def create_payroll_routes(db, get_current_user, get_tenant_admin, require_tenant
             box = await db.cash_boxes.find_one({"id": body.box})
             if not box or box.get("type") == "ecom":
                 raise HTTPException(status_code=400, detail="اختر صندوق دفع حقيقياً (غير صناديق الناقلين)")
-            net = round(p["net_salary"], 2)
+            # p578-001: a legacy-poisoned payslip (net_salary=NaN) used to pass
+            # `net <= 0` (NaN compares False), post a NaN journal line and
+            # poison the cash box itself ($inc -nan) — a 500 AFTER the commit.
+            try:
+                net = round(float(p["net_salary"]), 2)
+            except (TypeError, ValueError):
+                net = float("nan")
+            if not math.isfinite(net):
+                raise HTTPException(status_code=400, detail="القسيمة تحمل قيماً غير صالحة — راجع البيانات الموروثة")
             if net <= 0:
                 raise HTTPException(status_code=422, detail="صافي الراتب يجب أن يكون أكبر من صفر")
             accs = await _ensure_accounts()

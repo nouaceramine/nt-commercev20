@@ -152,6 +152,8 @@ def create_task_routes(db, get_current_user, get_tenant_admin) -> dict:
         content = (data.get("content") or "").strip()
         if not content:
             raise HTTPException(status_code=400, detail="التعليق فارغ")
+        if len(content) > 5000:  # p578-007
+            raise HTTPException(status_code=400, detail="التعليق طويل جداً")
         comment = {
             "id": str(uuid.uuid4()),
             "task_id": task_id,
@@ -200,10 +202,14 @@ def create_chat_routes(db, get_current_user) -> dict:
             valid_ids = {u.get("id") for u in valid}
             if any(m not in valid_ids for m in others):
                 raise HTTPException(status_code=400, detail="عضو الغرفة غير موجود")
+        name_ar = data.get("name_ar", "غرفة جديدة")
+        name_fr = data.get("name_fr", "")
+        if len(str(name_ar)) > 200 or len(str(name_fr)) > 200:  # p578-007
+            raise HTTPException(status_code=400, detail="اسم الغرفة طويل جداً")
         room = {
             "id": str(uuid.uuid4()),
-            "name_ar": data.get("name_ar", "غرفة جديدة"),
-            "name_fr": data.get("name_fr", ""),
+            "name_ar": name_ar,
+            "name_fr": name_fr,
             "members": members,
             "created_by": user.get("id", ""),
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -247,6 +253,8 @@ def create_chat_routes(db, get_current_user) -> dict:
         content = (data.get("content") or "").strip()
         if not content:
             raise HTTPException(status_code=400, detail="الرسالة فارغة")
+        if len(content) > 5000:  # p578-007
+            raise HTTPException(status_code=400, detail="الرسالة طويلة جداً")
         msg = {
             "id": str(uuid.uuid4()),
             "room_id": room_id,
