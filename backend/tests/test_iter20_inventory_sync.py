@@ -25,7 +25,12 @@ async def _first_tenant_id(super_h):
     async with httpx.AsyncClient(timeout=15) as client:
         r = await client.get(f"{BASE_URL}/saas/tenants", headers=super_h)
         assert r.status_code == 200 and r.json(), "need at least one tenant"
-        return r.json()[0]["id"]
+        # p578: TEST tenants only — this test previously ran against GostoFood
+        # (newest real tenant), stomped features_override and left TEST residue
+        for t in r.json():
+            if str(t.get("name") or "").startswith("TEST"):
+                return t["id"]
+        raise AssertionError("no TEST-* tenant found — refusing to touch a real tenant")
 
 
 async def _login(email, password):

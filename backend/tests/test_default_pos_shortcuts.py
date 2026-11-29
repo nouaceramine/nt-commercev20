@@ -11,9 +11,14 @@ TENANT_ID = None  # resolved at runtime — hard-coded dev tenant absent on stag
 
 
 def _first_tenant_id(headers):
+    # p578: never run against a REAL tenant — GostoFood (newest) was hit by
+    # iter20 and lost its restaurant features_override. TEST tenants only.
     r = requests.get(f"{BASE_URL}/api/saas/tenants", headers=headers, timeout=30)
     assert r.status_code == 200 and r.json(), "need at least one tenant"
-    return r.json()[0]["id"]
+    for t in r.json():
+        if str(t.get("name") or "").startswith("TEST"):
+            return t["id"]
+    raise AssertionError("no TEST-* tenant found — refusing to touch a real tenant")
 
 
 # ── fixtures ──

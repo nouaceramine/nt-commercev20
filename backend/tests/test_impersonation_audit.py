@@ -15,8 +15,12 @@ def _first_tenant_id(headers):
         return TENANT_ID
     r = requests.get(f"{BASE_URL}/api/saas/tenants", headers=headers, timeout=30)
     assert r.status_code == 200 and r.json(), "need at least one tenant"
-    TENANT_ID = r.json()[0]["id"]
-    return TENANT_ID
+    # p578: TEST tenants only — never impersonate a real subscriber
+    for t in r.json():
+        if str(t.get("name") or "").startswith("TEST"):
+            TENANT_ID = t["id"]
+            return TENANT_ID
+    raise AssertionError("no TEST-* tenant found — refusing to touch a real tenant")
 
 
 @pytest.fixture(scope="module")

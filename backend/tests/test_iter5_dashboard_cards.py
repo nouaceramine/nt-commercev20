@@ -16,7 +16,11 @@ def _first_tenant_id(super_headers):
     assert r.status_code == 200, f"tenants list failed: {r.status_code}"
     ts = r.json()
     assert ts, "need at least one tenant"
-    return ts[0]["id"]
+    # p578: TEST tenants only — never impersonate a real subscriber
+    for t in ts:
+        if str(t.get("name") or "").startswith("TEST"):
+            return t["id"]
+    raise AssertionError("no TEST-* tenant found — refusing to touch a real tenant")
 
 STATS_NEW = {"customer_balance_total", "customer_balance_count", "customer_debt_total", "customers_with_debt"}
 STATS_EXISTING = {"total_products", "total_customers", "total_suppliers", "low_stock_count",
