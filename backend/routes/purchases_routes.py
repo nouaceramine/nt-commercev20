@@ -8,6 +8,12 @@ from pydantic import BaseModel, Field
 from typing import Optional
 from datetime import datetime, timezone
 import uuid
+import math  # p580
+from utils.money import sanitize_finite_tree  # p580-001
+
+# p580-002: fail-closed detail for legacy-poisoned money documents
+NON_FINITE_DOC_DETAIL = ("السجل يحمل قيماً مالية غير منتهية (بيانات موروثة تالفة) — "
+                         "أوقفنا العملية لمنع انتشار التلف؛ راجع الدعم لإصلاح البيانات")
 
 
 def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tenant) -> dict:
@@ -26,6 +32,22 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
         )
         return f"{prefix}-{today}-{count['seq']:04d}"
 
+    def _finite_money(*vals) -> bool:
+        # p580-002: fail closed on legacy-poisoned money fields BEFORE any
+        # effect — NaN comparisons are always False, so a poisoned document
+        # slipped past every range guard and $inc'd the poison into cash
+        # boxes and supplier mirrors (proven on staging: box=nan, mirror=nan).
+        try:
+            return all(math.isfinite(float(v or 0)) for v in vals)
+        except (TypeError, ValueError):
+            return False
+
+    def _doc_money_finite(doc: dict) -> bool:
+        pays = doc.get("payments") or []
+        return _finite_money(
+            doc.get("total"), doc.get("paid_amount"), doc.get("remaining"),
+            *[x.get("amount") for x in pays if isinstance(x, dict)])
+
     class PurchaseUpdate(BaseModel):
         # p572-002: no finite wall — NaN bypassed every range check
         # (nan < 0 and nan > total are both False), stored paid_amount=nan,
@@ -33,7 +55,8 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
         # cash movement (phantom debt write-off), then strict-JSON 500'd the
         # response and cascaded 500 on the purchases LIST for every user.
         paid_amount: Optional[float] = Field(default=None, allow_inf_nan=False)
-        notes: Optional[str] = None
+        # p580-004: unbounded notes stored 1MB strings (P577-009 class)
+        notes: Optional[str] = Field(default=None, max_length=1000)
 
     # ── Create Purchase ──
     async def _sync_item_extras(product, item: dict, ref: str, now: str, admin_name: str, item_index: int = 0, session=None):
@@ -254,13 +277,23 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
                         }
                         wid = purchase.get("warehouse_id") or ""
                         purchase_doc["warehouse_id"] = wid
-                        purchase_doc["warehouse_name"] = purchase.get("warehouse_name") or ""
+                        raw_wn = purchase.get("warehouse_name") or ""
+                        if not isinstance(raw_wn, str) or len(raw_wn) > 200:
+                            # p580-004: raw dict field bypasses the schema
+                            raise HTTPException(status_code=400, detail="اسم المخزن غير صالح أو أطول من الحد")
+                        purchase_doc["warehouse_name"] = raw_wn
                         if wid:
                             wh = await db.warehouses.find_one({"id": wid}, session=tx_session)
                             if not wh:
                                 raise HTTPException(status_code=404, detail="Warehouse not found")
                             purchase_doc["warehouse_name"] = wh.get("name", purchase_doc["warehouse_name"])
-                        confirm_stock = purchase.get("confirm_stock", True)
+                        cs = purchase.get("confirm_stock", True)
+                        if not isinstance(cs, bool):
+                            # p580-004: raw dict field — the string "false" is
+                            # truthy and CONFIRMED stock the caller asked to
+                            # keep as draft.
+                            raise HTTPException(status_code=400, detail="confirm_stock يجب أن يكون قيمة منطقية (true/false)")
+                        confirm_stock = cs
                         purchase_doc["stock_status"] = "confirmed" if confirm_stock else "draft"
                         purchase_doc["financial_status"] = "active" if confirm_stock else "inactive"
                         await db.purchases.insert_one(purchase_doc, session=tx_session)
@@ -287,7 +320,9 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
     @router.get("")
     async def get_purchases(supplier_id: Optional[str] = None, admin: dict = Depends(require_permission("purchases.view"))):
         query = {"supplier_id": supplier_id} if supplier_id else {}
-        return await db.purchases.find(query, {"_id": 0}).sort("created_at", -1).to_list(1000)
+        docs = await db.purchases.find(query, {"_id": 0}).sort("created_at", -1).to_list(1000)
+        # p580-001: one legacy-poisoned row used to 500 the whole list
+        return sanitize_finite_tree(docs)
 
     # ── Paginated Purchases ──
     @router.get("/paginated")
@@ -308,7 +343,9 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
                 query["created_at"]["$lte"] = end_date
             else:
                 query["created_at"] = {"$lte": end_date}
-        return await paginate(db.purchases, query, page, page_size)
+        result = await paginate(db.purchases, query, page, page_size)
+        result["items"] = sanitize_finite_tree(result.get("items") or [])  # p580-001
+        return result
 
     # ── Generate Purchase Code ──
 
@@ -457,6 +494,13 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
                                 "message": "المخزون مؤكد مسبقاً", "stock_status": "confirmed",
                                 "financial_status": existing.get("financial_status"),
                             }
+                        # p580-002: a draft predating the write walls may
+                        # hold NaN items/totals — confirming it would $inc the
+                        # poison into product stock, supplier mirror and cash.
+                        if not _doc_money_finite(purchase_doc) or not _finite_money(
+                                *[it.get("quantity") for it in purchase_doc.get("items", []) if isinstance(it, dict)],
+                                *[it.get("unit_price") for it in purchase_doc.get("items", []) if isinstance(it, dict)]):
+                            raise HTTPException(status_code=409, detail=NON_FINITE_DOC_DETAIL)
                         await _apply_purchase_stock(
                             purchase_doc.get("items", []), +1, now,
                             ref=purchase_doc.get("invoice_number", ""), admin_name=admin.get("name", ""),
@@ -516,6 +560,11 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
                 "stock_status": existing.get("stock_status", "draft"),
                 "financial_status": existing.get("financial_status", "inactive"),
             }
+        # p580-002: poisoned payments[] $inc'd the CASH BOX to NaN on
+        # reopen (proven on staging: cash=nan). Fail closed before any
+        # reversal — raising aborts the transaction and restores the claim.
+        if not _doc_money_finite(purchase_doc):
+            raise HTTPException(status_code=409, detail=NON_FINITE_DOC_DETAIL)
         await _apply_purchase_stock(
             purchase_doc.get("items", []), -1, now, sync_prices=False,
             ref=purchase_doc.get("invoice_number", ""), admin_name=admin["name"],
@@ -603,7 +652,7 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
         purchase = await db.purchases.find_one({"id": purchase_id}, {"_id": 0})
         if not purchase:
             raise HTTPException(status_code=404, detail="Purchase not found")
-        return purchase
+        return sanitize_finite_tree(purchase)  # p580-001
 
     # ── Update Purchase ──
     async def _update_purchase_impl(purchase_id: str, update_data: PurchaseUpdate, admin: dict, session):
@@ -613,6 +662,11 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
         purchase = await db.purchases.find_one({"id": purchase_id}, session=session)
         if not purchase:
             raise HTTPException(status_code=404, detail="Purchase not found")
+        # p580-002: NaN paid/remaining made payment_diff NaN and rewrote the
+        # supplier mirror to NaN while storing a "repaired" document — a
+        # phantom debt rewrite (proven on staging: mirror 0 -> nan).
+        if not _doc_money_finite(purchase):
+            raise HTTPException(status_code=409, detail=NON_FINITE_DOC_DETAIL)
         now = datetime.now(timezone.utc).isoformat()
         update_dict = {"updated_at": now, "updated_by": admin["name"]}
         old_paid = float(purchase.get("paid_amount", 0) or 0)
@@ -699,6 +753,9 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
         purchase = await db.purchases.find_one_and_delete({"id": purchase_id}, session=session)
         if not purchase:
             raise HTTPException(status_code=404, detail="Purchase not found")
+        # p580-002: same NaN-spread wall as reopen (delete reverses payments).
+        if not _doc_money_finite(purchase):
+            raise HTTPException(status_code=409, detail=NON_FINITE_DOC_DETAIL)
         now = datetime.now(timezone.utc).isoformat()
         financial_active = purchase.get("financial_status") == "active" or (
             "financial_status" not in purchase and purchase.get("stock_status", "confirmed") == "confirmed"

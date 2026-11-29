@@ -22,6 +22,8 @@ import uuid
 
 from pymongo.errors import PyMongoError
 
+from utils.money import sanitize_finite_tree  # p580-001
+
 
 def create_supplier_tracking_routes(db, get_current_user, get_tenant_admin) -> dict:
     router = APIRouter(prefix="/supplier-tracking", tags=["supplier-tracking"])
@@ -37,9 +39,10 @@ def create_supplier_tracking_routes(db, get_current_user, get_tenant_admin) -> d
 
     class SupplierOrderCreate(BaseModel):
         supplier_id: str
-        items: List[dict] = []
+        # p580-004: unbounded items/notes (P577-009 class)
+        items: List[dict] = Field(default=[], max_length=500)
         expected_delivery: Optional[str] = None
-        notes: str = ""
+        notes: str = Field(default="", max_length=1000)
 
     def _validate_items(items):
         # p572-005: NaN quantity/price passed the comparisons (False) and
@@ -108,14 +111,15 @@ def create_supplier_tracking_routes(db, get_current_user, get_tenant_admin) -> d
             query["supplier_id"] = supplier_id
         if product_id:
             query["product_id"] = product_id
-        return await db.supplier_goods.find(query, {"_id": 0}).to_list(500)
+        rows = await db.supplier_goods.find(query, {"_id": 0}).to_list(500)
+        return sanitize_finite_tree(rows)  # p580-001
 
     @router.get("/goods/best-price/{product_id}")
     async def get_best_price(product_id: str, user: dict = Depends(get_current_user)):
         suppliers = await db.supplier_goods.find(
             {"product_id": product_id}, {"_id": 0}
         ).sort("purchase_price", 1).to_list(20)
-        return {"product_id": product_id, "suppliers": suppliers}
+        return {"product_id": product_id, "suppliers": sanitize_finite_tree(suppliers)}  # p580-001
 
     @router.delete("/goods/{item_id}")
     async def delete_supplier_goods(item_id: str, admin: dict = Depends(get_tenant_admin)):
@@ -164,7 +168,8 @@ def create_supplier_tracking_routes(db, get_current_user, get_tenant_admin) -> d
             query["status"] = status
         if supplier_id:
             query["supplier_id"] = supplier_id
-        return await db.supplier_goods_orders.find(query, {"_id": 0}).sort("created_at", -1).to_list(200)
+        rows = await db.supplier_goods_orders.find(query, {"_id": 0}).sort("created_at", -1).to_list(200)
+        return sanitize_finite_tree(rows)  # p580-001
 
     ORDER_FLOW = ["pending", "confirmed", "shipped", "received", "cancelled"]
     UPDATABLE_FIELDS = {"status", "expected_delivery", "notes", "items"}
@@ -181,6 +186,11 @@ def create_supplier_tracking_routes(db, get_current_user, get_tenant_admin) -> d
         # server-owned fields (id, order_number, total_amount, status_history,
         # created_*) can never arrive from the client
         updates = {k: v for k, v in data.items() if k in UPDATABLE_FIELDS}
+        # p580-004: notes/items accepted unbounded payloads (1MB strings)
+        if isinstance(updates.get("notes"), str) and len(updates["notes"]) > 1000:
+            raise HTTPException(status_code=400, detail="الملاحظة أطول من الحد المسموح (1000)")
+        if isinstance(updates.get("items"), list) and len(updates["items"]) > 500:
+            raise HTTPException(status_code=400, detail="عدد البنود يتجاوز الحد المسموح (500)")
         new_status = updates.get("status")
         if new_status and new_status != current.get("status"):
             if new_status not in ORDER_FLOW:
@@ -241,7 +251,7 @@ def create_supplier_tracking_routes(db, get_current_user, get_tenant_admin) -> d
                     break
                 except _AlreadyReceived:
                     # idempotent: another request already received this order
-                    return await db.supplier_goods_orders.find_one({"id": order_id}, {"_id": 0})
+                    return sanitize_finite_tree(await db.supplier_goods_orders.find_one({"id": order_id}, {"_id": 0}))  # p580-001
                 except PyMongoError:
                     if attempt == 4:
                         raise
@@ -252,7 +262,7 @@ def create_supplier_tracking_routes(db, get_current_user, get_tenant_admin) -> d
                     {"status": new_status, "at": now, "by": admin.get("name", "")}
                 ]
             await db.supplier_goods_orders.update_one({"id": order_id}, {"$set": updates})
-        return await db.supplier_goods_orders.find_one({"id": order_id}, {"_id": 0})
+        return sanitize_finite_tree(await db.supplier_goods_orders.find_one({"id": order_id}, {"_id": 0}))  # p580-001
 
     @router.delete("/orders/{order_id}")
     async def delete_order(order_id: str, admin: dict = Depends(get_tenant_admin)):

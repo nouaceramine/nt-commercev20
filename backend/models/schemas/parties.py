@@ -90,12 +90,12 @@ class CustomerResponse(BaseModel):
 
 class SupplierCreate(BaseModel):
     name: str
-    phone: Optional[str] = ""
-    email: Optional[str] = ""
-    address: Optional[str] = ""
-    notes: Optional[str] = ""
+    phone: Optional[str] = Field(default="", max_length=40)  # p580-004
+    email: Optional[str] = Field(default="", max_length=120)
+    address: Optional[str] = Field(default="", max_length=500)
+    notes: Optional[str] = Field(default="", max_length=1000)
     family_id: Optional[str] = None
-    code: Optional[str] = ""  # كود المورد FR00001
+    code: Optional[str] = Field(default="", max_length=40)  # كود المورد FR00001
     
     @field_validator('name')
     @classmethod

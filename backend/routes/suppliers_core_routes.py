@@ -2,11 +2,15 @@
 Supplier Routes - Extracted from server.py
 CRUD, advance payments, debt payment
 """
+import math
+import re
 import uuid
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+
+from utils.money import sanitize_finite_tree  # p580-001
 
 
 def create_suppliers_routes(db, get_current_user, get_tenant_admin, require_tenant) -> dict:
@@ -22,7 +26,7 @@ def create_suppliers_routes(db, get_current_user, get_tenant_admin, require_tena
         # inherited the poison (nan + 100 = nan).
         amount: float = Field(allow_inf_nan=False)
         payment_method: str = "cash"
-        notes: str = ""
+        notes: str = Field(default="", max_length=1000)  # p580-004
 
     @router.get("/paginated")
     async def get_suppliers_paginated(
@@ -33,10 +37,13 @@ def create_suppliers_routes(db, get_current_user, get_tenant_admin, require_tena
         from utils.pagination import paginate
         query = {}
         if search:
-            query["$or"] = [{"name": {"$regex": search, "$options": "i"}}, {"phone": {"$regex": search, "$options": "i"}}, {"code": {"$regex": search, "$options": "i"}}]
+            # p580-003: raw search crashed the driver on invalid regex ("[")
+            esc = re.escape(search)
+            query["$or"] = [{"name": {"$regex": esc, "$options": "i"}}, {"phone": {"$regex": esc, "$options": "i"}}, {"code": {"$regex": esc, "$options": "i"}}]
         if family_id:
             query["family_id"] = family_id
         result = await paginate(db.suppliers, query, page, page_size)
+        result["items"] = sanitize_finite_tree(result.get("items") or [])  # p580-001
 
         # Batch fetch families
         fam_ids = list(set(s.get("family_id") for s in result["items"] if s.get("family_id") and not s.get("family_name")))
@@ -57,6 +64,7 @@ def create_suppliers_routes(db, get_current_user, get_tenant_admin, require_tena
         s = await db.suppliers.find_one({"id": supplier_id}, {"_id": 0})
         if not s:
             raise HTTPException(status_code=404, detail="Supplier not found")
+        s = sanitize_finite_tree(s)  # p580-001: legacy-poison read defense
         for field in ["family_name", "family_id"]:
             if not s.get(field):
                 s[field] = ""
@@ -76,6 +84,12 @@ def create_suppliers_routes(db, get_current_user, get_tenant_admin, require_tena
             raise HTTPException(status_code=404, detail="Supplier not found")
         update_data = {k: v for k, v in updates.items()
                        if v is not None and k in SUPPLIER_EDITABLE}
+        # p580-004: the whitelist accepted 1MB strings (P577-009 class)
+        _LIMITS = {"name_fr": 255, "phone": 40, "email": 120, "address": 500,
+                   "notes": 1000, "code": 40, "rc": 60}
+        for _k, _lim in _LIMITS.items():
+            if _k in update_data and isinstance(update_data[_k], str) and len(update_data[_k]) > _lim:
+                raise HTTPException(status_code=400, detail=f"الحقل {_k} أطول من الحد المسموح ({_lim})")
         if "name" in update_data:
             import re
             nm = re.sub(r"<[^>]+>", "", str(update_data["name"])).strip()
@@ -94,13 +108,19 @@ def create_suppliers_routes(db, get_current_user, get_tenant_admin, require_tena
         if update_data:
             await db.suppliers.update_one({"id": supplier_id}, {"$set": update_data})
         updated = await db.suppliers.find_one({"id": supplier_id}, {"_id": 0})
-        return updated
+        return sanitize_finite_tree(updated)  # p580-001
 
     @router.post("/{supplier_id}/advance-payment")
     async def add_supplier_advance_payment(supplier_id: str, payment: SupplierAdvancePayment, user: dict = Depends(require_permission("suppliers.view"))):
         supplier = await db.suppliers.find_one({"id": supplier_id})
         if not supplier:
             raise HTTPException(status_code=404, detail="Supplier not found")
+        # p580-002: a legacy-poisoned advance_balance (NaN) debited the cash
+        # box, stored the row, then 500'd AFTER COMMIT (the reported
+        # new_advance_balance was NaN). Fail closed BEFORE any mutation.
+        _raw_adv = supplier.get("advance_balance")
+        if isinstance(_raw_adv, float) and not math.isfinite(_raw_adv):
+            raise HTTPException(status_code=409, detail="رصيد الدفعات المسبقة تالف (قيمة غير منتهية موروثة) — راجع الدعم لإصلاح البيانات")
         amount = round(float(payment.amount or 0), 2)
         if amount <= 0:
             raise HTTPException(status_code=400, detail="المبلغ يجب أن يكون أكبر من صفر")
@@ -160,6 +180,7 @@ def create_suppliers_routes(db, get_current_user, get_tenant_admin, require_tena
 
     @router.get("/{supplier_id}/advance-payments")
     async def get_supplier_advance_payments(supplier_id: str, user: dict = Depends(require_permission("suppliers.view"))):
-        return await db.supplier_advance_payments.find({"supplier_id": supplier_id}, {"_id": 0}).sort("created_at", -1).to_list(100)
+        rows = await db.supplier_advance_payments.find({"supplier_id": supplier_id}, {"_id": 0}).sort("created_at", -1).to_list(100)
+        return sanitize_finite_tree(rows)  # p580-001
 
     return router

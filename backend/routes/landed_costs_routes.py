@@ -27,11 +27,14 @@ p552 hardening (proven on staging before the change):
     every other purchase read.
 """
 import asyncio
+import math
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from pymongo.errors import DuplicateKeyError, PyMongoError
+
+from utils.money import finite_or_zero, sanitize_finite_tree  # p580
 
 METHODS = ("value", "quantity")
 MAX_EXTRAS = 10
@@ -149,7 +152,7 @@ def create_landed_costs_routes(db, get_current_user, get_tenant_admin) -> dict:
         p = await db.purchases.find_one({"id": purchase_id}, {"_id": 0, "id": 1, "landed": 1})
         if not p:
             raise HTTPException(status_code=404, detail="فاتورة الشراء غير موجودة")
-        return {"purchase_id": purchase_id, "landed": p.get("landed")}
+        return {"purchase_id": purchase_id, "landed": sanitize_finite_tree(p.get("landed"))}  # p580-001
 
     async def _put_landed_impl(purchase_id: str, data: LandedIn, admin: dict, session):
         p = await db.purchases.find_one({"id": purchase_id}, {"_id": 0}, session=session)
@@ -158,6 +161,19 @@ def create_landed_costs_routes(db, get_current_user, get_tenant_admin) -> dict:
         items = p.get("items") or []
         if not items:
             raise HTTPException(status_code=400, detail="الفاتورة بلا أصناف")
+        # p580-002: legacy-poisoned items (NaN unit_price) — apply_to_cost
+        # wrote purchase_price=NaN onto the PRODUCT itself (proven on
+        # staging: 25 -> nan). Fail closed before distributing.
+        for _it in items:
+            if not isinstance(_it, dict):
+                continue
+            try:
+                _q = float(_it.get("quantity", 0) or 0)
+                _u = float(_it.get("unit_price", 0) or 0)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="بنود الفاتورة تحمل قيماً غير صالحة — يلزم إصلاح البيانات")
+            if not (math.isfinite(_q) and math.isfinite(_u)):
+                raise HTTPException(status_code=400, detail="بنود الفاتورة تحمل قيماً غير منتهية (بيانات موروثة تالفة) — يلزم إصلاح البيانات")
         extras = [e.model_dump() for e in data.extras]
         errors = validate_landed(extras, data.method)
         if errors:
@@ -196,7 +212,7 @@ def create_landed_costs_routes(db, get_current_user, get_tenant_admin) -> dict:
                 prod = await db.products.find_one({"id": pid}, session=session)
                 if not prod:
                     continue
-                old_pp = float(prod.get("purchase_price", 0) or 0)
+                old_pp = finite_or_zero(prod.get("purchase_price", 0))  # p580: poison never enters prev_costs
                 prev[pid] = old_pp
                 await db.products.update_one(
                     {"id": pid},

@@ -119,7 +119,7 @@ class SaleResponse(BaseModel):
 class PurchaseItem(BaseModel):
     model_config = ConfigDict(extra="ignore")
     product_id: Optional[str] = None
-    product_name: str
+    product_name: str = Field(max_length=255)  # p580-004: stored 5000-char names
     # p558: fractional quantities (weight-sold products) — same wall as sales.
     quantity: float = Field(gt=0, le=1000000, allow_inf_nan=False)
     unit_price: float = Field(ge=0, allow_inf_nan=False)
@@ -151,13 +151,13 @@ class PurchaseItem(BaseModel):
 class PurchaseCreate(BaseModel):
     model_config = ConfigDict(extra="ignore")
     supplier_id: str
-    items: List[PurchaseItem] = Field(min_length=1)
+    items: List[PurchaseItem] = Field(min_length=1, max_length=500)  # p580-004: 20000-line invoices stored
     total: float = Field(gt=0, allow_inf_nan=False)
     paid_amount: float = Field(default=0, ge=0, allow_inf_nan=False)
     payment_method: Literal["cash", "bank", "wallet", "safe", "personal"] = "cash"  # p62: +خزنة/مال خاص
     payment_type: Optional[str] = "cash"
-    notes: Optional[str] = ""
-    code: Optional[str] = ""
+    notes: Optional[str] = Field(default="", max_length=1000)  # p580-004
+    code: Optional[str] = Field(default="", max_length=60)  # p580-004
 
     @model_validator(mode="after")
     def validate_purchase_totals(self):

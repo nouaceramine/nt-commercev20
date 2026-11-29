@@ -2,6 +2,9 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from datetime import datetime, timezone
 from repositories.base_repository import BaseRepository
+from utils.money import sanitize_finite_tree  # p580-001
+import math
+import re
 import uuid
 import logging
 
@@ -25,15 +28,17 @@ def create_suppliers_routes(db, get_current_user):
         # p492: default limit raised 100 -> 1000 (parity with GET /customers) —
         # tenants with >100 suppliers silently lost rows in SuppliersPage.
         if search:
+            # p580-003: raw search crashed the driver on invalid regex ("[")
+            esc = re.escape(search)
             docs = await db["suppliers"].find(
-                {"$or": [{"name": {"$regex": search, "$options": "i"}},
-                         {"phone": {"$regex": search, "$options": "i"}},
-                         {"email": {"$regex": search, "$options": "i"}}]},
+                {"$or": [{"name": {"$regex": esc, "$options": "i"}},
+                         {"phone": {"$regex": esc, "$options": "i"}},
+                         {"email": {"$regex": esc, "$options": "i"}}]},
                 {"_id": 0},
             ).skip(skip).limit(limit).to_list(limit)
-            return docs
+            return sanitize_finite_tree(docs)  # p580-001
         items = await repo.find_all(skip=skip, limit=limit, sort_field="created_at")
-        return items
+        return sanitize_finite_tree(items)  # p580-001
 
     @router.post("")
     async def create_item(data: dict, user=Depends(require_permission("suppliers.edit"))):
@@ -78,7 +83,16 @@ def create_suppliers_routes(db, get_current_user):
         supplier = await db["suppliers"].find_one({"id": id}, {"_id": 0, "name": 1, "advance_balance": 1})
         if not supplier:
             raise HTTPException(status_code=404, detail="المورد غير موجود")
-        advance = float(supplier.get("advance_balance") or 0)
+        _raw_adv = supplier.get("advance_balance")
+        if isinstance(_raw_adv, float) and not math.isfinite(_raw_adv):
+            # p580-002: `advance > 0` is FALSE for NaN — a poisoned advance
+            # balance silently bypassed the delete guard (proven on staging:
+            # 200, supplier gone).
+            raise HTTPException(
+                status_code=409,
+                detail="رصيد الدفعات المسبقة تالف (قيمة غير منتهية موروثة) — راجع الدعم لإصلاح البيانات",
+            )
+        advance = float(_raw_adv or 0)
         if advance > 0:
             raise HTTPException(
                 status_code=400,
