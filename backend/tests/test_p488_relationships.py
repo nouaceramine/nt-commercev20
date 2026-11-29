@@ -375,7 +375,10 @@ def test_failed_draft_confirmation_rolls_back_claim_and_effects(tenant_h, tenant
     supplier_before = tenant_db.suppliers.find_one({"id": supplier["id"]}, {"_id": 0})
     failed = requests.post(f"{BASE_URL}/purchases/{purchase['id']}/confirm-stock",
                            headers=tenant_h, json={}, timeout=30)
-    assert failed.status_code == 500
+    # p580: the corrupt document now meets an INTENTIONAL fail-closed wall
+    # (409 + transaction abort) instead of the incidental ValueError crash
+    # (500) — the rollback contract below is unchanged.
+    assert failed.status_code == 409
     assert tenant_db.purchases.find_one({"id": purchase["id"]}, {"_id": 0}) == purchase_before
     assert tenant_db.products.find_one({"id": product["id"]}, {"_id": 0}) == product_before
     assert tenant_db.suppliers.find_one({"id": supplier["id"]}, {"_id": 0}) == supplier_before
