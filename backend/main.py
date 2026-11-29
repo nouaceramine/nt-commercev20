@@ -1095,10 +1095,15 @@ except ImportError:
     pass
 
 try:
-    from routes.analytics_routes import router as analytics_router
+    # p581-004: the bare module-level router was included EMPTY — the
+    # /analytics/dashboard & /analytics/summary handlers only exist inside
+    # the factory, which nothing called (both paths 404'd in production).
+    from routes.analytics_routes import create_analytics_routes
+    analytics_router = create_analytics_routes(db, get_current_user, require_tenant)
     app.include_router(analytics_router, prefix="/api", tags=["Analytics"])
-except ImportError:
-    pass
+    print("[INIT] Analytics routes registered")
+except Exception as _e:
+    print(f"[INIT] Analytics routes: {_e}")
 
 try:
     from routes.migration_routes import router as migration_router

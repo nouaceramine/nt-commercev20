@@ -1,5 +1,6 @@
 """Shared money-amount validation for wallet/financial routes (p495c)."""
 import math
+import sys
 
 from fastapi import HTTPException
 
@@ -44,3 +45,13 @@ def sanitize_finite_tree(node):
     if isinstance(node, list):
         return [sanitize_finite_tree(v) for v in node]
     return node
+
+
+# p581-001: aggregation guard band — a $match range that passes every finite
+# number and rejects the rest. BSON comparison order makes it exact: NaN sorts
+# below all numbers (fails $gte), ±Inf exceeds the float64 extremes (fails the
+# other side), and strings/dates/bool-missing sort outside the numeric band
+# ($sum ignores non-numerics anyway). Merge into the $match before any $sum so
+# ONE legacy-poisoned document can no longer NaN the whole aggregate.
+_FIN_MAX = sys.float_info.max
+FINITE_BAND = {"$gte": -_FIN_MAX, "$lte": _FIN_MAX}

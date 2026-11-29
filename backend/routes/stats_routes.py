@@ -2,13 +2,22 @@
 Stats, Reports & Analytics Routes - Extracted from server.py
 Dashboard stats, sales analytics, profit reports, AI predictions
 """
+import math
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from typing import Optional
 from datetime import datetime, timezone, timedelta
 from utils.inventory_queries import low_stock_filter
+from utils.money import FINITE_BAND, finite_or_zero, sanitize_finite_tree  # p581
 from services.reporting import (
     sales_chart_rows, top_products_rows, product_price_map, product_docs_map,
 )
+
+
+def _sound_number(v) -> bool:
+    """p581: True only for real finite numbers (bool excluded). The falsy-`or`
+    idiom cannot be fixed blindly — 0 is a LEGAL snapshot (gift rows, p148)."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
 def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, init_cash_boxes, CURRENCY="DZD", main_db=None) -> dict:
@@ -51,17 +60,19 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
 
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         today_sales = await db.sales.aggregate([
-            {"$match": {"created_at": {"$gte": today}, "status": {"$ne": "returned"}}},
+            {"$match": {"created_at": {"$gte": today}, "status": {"$ne": "returned"},
+                        "total": dict(FINITE_BAND)}},  # p581-001
             {"$group": {"_id": None, "total": {"$sum": "$total"}, "count": {"$sum": 1}}}
         ]).to_list(1)
 
         cash_boxes = await db.cash_boxes.find({}, {"_id": 0}).to_list(100)
-        total_cash = sum(b.get("balance", 0) for b in cash_boxes if b.get("id") != "personal")  # p68: personal money is outside business capital
+        total_cash = sum(finite_or_zero(b.get("balance")) for b in cash_boxes if b.get("id") != "personal")  # p68: personal money is outside business capital; p581-001: NaN box balances read as 0
 
         # ── p162: Real capital ──
         # capital = stock value at purchase cost + business cash boxes (excl. personal)
         #           − today's expenses NOT charged to any box (boxed expenses already reduced balances → no double count)
         stock_val_agg = await db.products.aggregate([
+            {"$match": {"purchase_price": dict(FINITE_BAND), "quantity": dict(FINITE_BAND)}},  # p581-001
             {"$group": {"_id": None, "total": {"$sum": {"$multiply": [
                 {"$convert": {"input": "$purchase_price", "to": "double", "onError": 0, "onNull": 0}},
                 {"$convert": {"input": "$quantity", "to": "double", "onError": 0, "onNull": 0}}
@@ -177,6 +188,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             "supplier_debt_total": supplier_debt_total,
             "currency": CURRENCY
         }
+        response = sanitize_finite_tree(response)  # p581-001: poisoned legacy numbers display as 0
         cache.set(cache_key, response, ttl=60)  # Cache for 1 minute
         return response
 
@@ -195,15 +207,18 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
 
         POS_MATCH = {"source": {"$ne": "webstore"}}  # p87: split POS vs webstore halves
         today_result = await db.sales.aggregate([
-            {"$match": {"created_at": {"$gte": today}, "status": {"$ne": "returned"}, **POS_MATCH}},
+            {"$match": {"created_at": {"$gte": today}, "status": {"$ne": "returned"},
+                        "total": dict(FINITE_BAND), **POS_MATCH}},  # p581-001
             {"$group": {"_id": None, "total": {"$sum": "$total"}, "count": {"$sum": 1}}}
         ]).to_list(1)
         month_result = await db.sales.aggregate([
-            {"$match": {"created_at": {"$gte": month_start}, "status": {"$ne": "returned"}, **POS_MATCH}},
+            {"$match": {"created_at": {"$gte": month_start}, "status": {"$ne": "returned"},
+                        "total": dict(FINITE_BAND), **POS_MATCH}},  # p581-001
             {"$group": {"_id": None, "total": {"$sum": "$total"}, "count": {"$sum": 1}}}
         ]).to_list(1)
         year_result = await db.sales.aggregate([
-            {"$match": {"created_at": {"$gte": year_start}, "status": {"$ne": "returned"}, **POS_MATCH}},
+            {"$match": {"created_at": {"$gte": year_start}, "status": {"$ne": "returned"},
+                        "total": dict(FINITE_BAND), **POS_MATCH}},  # p581-001
             {"$group": {"_id": None, "total": {"$sum": "$total"}, "count": {"$sum": 1}}}
         ]).to_list(1)
 
@@ -211,7 +226,8 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         async def _ecom_sum(gte):
             # p87: web-store orders live in sales as source=webstore docs
             rows = await db.sales.aggregate([
-                {"$match": {"created_at": {"$gte": gte}, "source": "webstore", "status": {"$ne": "returned"}}},
+                {"$match": {"created_at": {"$gte": gte}, "source": "webstore",
+                            "status": {"$ne": "returned"}, "total": dict(FINITE_BAND)}},  # p581-001
                 {"$group": {"_id": None, "total": {"$sum": "$total"}, "count": {"$sum": 1}}},
             ]).to_list(1)
             return {"total": rows[0]["total"] if rows else 0, "count": rows[0]["count"] if rows else 0}
@@ -232,6 +248,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             "year": _merge(pos_year, store_year),
             "store": {"today": store_today, "month": store_month, "year": store_year},
         }
+        _out = sanitize_finite_tree(_out)  # p581-001
         cache.set(_ck, _out, ttl=60)  # p273
         return _out
 
@@ -250,7 +267,8 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         next_month_start = (now.replace(day=1) + timedelta(days=32)).strftime("%Y-%m-01")
 
         sales_result = await db.sales.aggregate([
-            {"$match": {"created_at": {"$gte": month_start}, "status": {"$ne": "returned"}}},
+            {"$match": {"created_at": {"$gte": month_start}, "status": {"$ne": "returned"},
+                        "total": dict(FINITE_BAND)}},  # p581-001
             {"$group": {"_id": None, "total": {"$sum": "$total"}}}
         ]).to_list(1)
         monthly_revenue = sales_result[0]["total"] if sales_result else 0
@@ -262,13 +280,19 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             products_cache = await product_price_map(db, product_ids)
             for sale in monthly_sales:
                 for item in sale.get("items", []):
-                    purchase_price = item.get("purchase_price") or products_cache.get(item.get("product_id"), 0)
-                    monthly_purchase_cost += item.get("quantity", 0) * purchase_price
+                    # p581-003: `or` swallowed the LEGAL 0 snapshot — a 0-cost
+                    # gift line was re-costed at the LIVE product price
+                    # (phantom +300 proven on staging). None/non-finite only.
+                    purchase_price = item.get("purchase_price")
+                    if not _sound_number(purchase_price):
+                        purchase_price = products_cache.get(item.get("product_id"), 0)
+                    monthly_purchase_cost += finite_or_zero(item.get("quantity")) * finite_or_zero(purchase_price)
         except Exception:
             monthly_purchase_cost = 0
 
         expenses_result = await db.expenses.aggregate([
-            {"$match": {"date": {"$gte": month_start, "$lt": next_month_start}}},
+            {"$match": {"date": {"$gte": month_start, "$lt": next_month_start},
+                        "amount": dict(FINITE_BAND)}},  # p581-001
             {"$group": {"_id": None, "total": {"$sum": "$amount"}}}
         ]).to_list(1)
         monthly_expenses = expenses_result[0]["total"] if expenses_result else 0
@@ -281,7 +305,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
                 {"created_at": {"$gte": month_start}, "status": {"$ne": "returned"}, "source": "webstore"},
                 {"_id": 0, "total": 1, "items": 1},
             ).to_list(5000)
-            ecom_revenue = round(sum(float(s.get("total") or 0) for s in ecom_sales), 2)
+            ecom_revenue = round(sum(finite_or_zero(s.get("total")) for s in ecom_sales), 2)  # p581-001
             # p564-010: legacy rows without a purchase_price snapshot fall back
             # to the product cost (the POS loop right above already does) —
             # a zero here silently understated the ecom COGS breakdown
@@ -290,9 +314,9 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             for s in ecom_sales:
                 for it in (s.get("items") or []):
                     _pp = it.get("purchase_price")
-                    if _pp is None:
+                    if not _sound_number(_pp):  # p581-001/003: keep legal 0, drop NaN/string
                         _pp = _ecom_pmap.get(it.get("product_id"), 0)
-                    ecom_cogs += int(it.get("quantity", 0) or 0) * float(_pp or 0)
+                    ecom_cogs += finite_or_zero(it.get("quantity")) * finite_or_zero(_pp)
             ecom_cogs = round(ecom_cogs, 2)
         except Exception:
             ecom_revenue = ecom_cogs = 0
@@ -305,6 +329,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             "ecom_revenue": ecom_revenue,
             "ecom_cogs": ecom_cogs,
         }
+        _out = sanitize_finite_tree(_out)  # p581-001
         cache.set(_ck, _out, ttl=60)  # p273
         return _out
 
@@ -356,7 +381,9 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             # webstore mirror (p87) collapsed into a phantom «زبون المتجر»
             # bucket that topped the chart (proven: 900). Null is not a
             # customer; exclude it with the empty string.
-            {"$match": {"created_at": {"$gte": start_date}, "status": {"$ne": "returned"}, "customer_id": {"$exists": True, "$nin": [None, ""]}}},
+            {"$match": {"created_at": {"$gte": start_date}, "status": {"$ne": "returned"},
+                        "total": dict(FINITE_BAND),  # p581-001
+                        "customer_id": {"$exists": True, "$nin": [None, ""]}}},
             {"$group": {"_id": "$customer_id", "customer_name": {"$first": "$customer_name"}, "total_purchases": {"$sum": "$total"}, "orders_count": {"$sum": 1}}},
             {"$sort": {"total_purchases": -1}},
             {"$limit": limit}
@@ -381,7 +408,10 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             {"$sort": {"total_sales": -1}}
         ]
         result = await db.daily_sessions.aggregate(pipeline).to_list(50)
-        return {"period": period, "employees": result}
+        # p581-001: a legacy-poisoned session NaNs its group's $sums — clamp
+        # non-finite group values to 0 on the way out instead of a 500 (the
+        # sessions collection keeps legacy docs; excluding them would hide rows)
+        return sanitize_finite_tree({"period": period, "employees": result})
 
     # ── Analytics: Sales Prediction ──
     @router.get("/analytics/sales-prediction")
@@ -389,7 +419,8 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         now = datetime.now(timezone.utc)
         start_date = (now - timedelta(days=30)).strftime("%Y-%m-%d")
         pipeline = [
-            {"$match": {"created_at": {"$gte": start_date}, "status": {"$ne": "returned"}}},
+            {"$match": {"created_at": {"$gte": start_date}, "status": {"$ne": "returned"},
+                        "total": dict(FINITE_BAND)}},  # p581-001
             {"$group": {"_id": {"$substr": ["$created_at", 0, 10]}, "total": {"$sum": "$total"}}},
             {"$sort": {"_id": 1}}
         ]
@@ -437,15 +468,22 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             pipeline = [
                 {"$match": {"created_at": {"$gte": start_date}, "status": {"$ne": "returned"}}},
                 {"$unwind": "$items"},
-                {"$match": {"items.product_id": product["id"]}},
+                {"$match": {"items.product_id": product["id"],
+                            "items.quantity": dict(FINITE_BAND)}},  # p581-002
                 {"$group": {"_id": None, "total_sold": {"$sum": "$items.quantity"}}}
             ]
             sales_result = await db.sales.aggregate(pipeline).to_list(1)
             monthly_sales = sales_result[0]["total_sold"] if sales_result else 0
+            if not _sound_number(monthly_sales):  # p581-002: NaN velocity must not reach int()
+                monthly_sales = 0
             daily_velocity = monthly_sales / 30
             current_stock = product.get("quantity", 0)
+            if not _sound_number(current_stock):  # p581-002: NaN stock displays as 0
+                current_stock = 0
             days_until_stockout = current_stock / daily_velocity if daily_velocity > 0 else 999
-            suggested_quantity = max(int(daily_velocity * 60), (product.get("low_stock_threshold") or 10) * 2)
+            _th = product.get("low_stock_threshold")  # p581-002: NaN threshold is truthy
+            _th = _th if _sound_number(_th) and _th > 0 else 10
+            suggested_quantity = max(int(daily_velocity * 60), _th * 2)
             urgency = "critical" if days_until_stockout <= 3 else ("high" if days_until_stockout <= 7 else ("medium" if days_until_stockout <= 14 else "low"))
             suggestions.append({
                 "product_id": product["id"],
@@ -478,14 +516,15 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
     # ── Reports: Top Customers (Legacy) ──
     @router.get("/reports/top-customers")
     async def get_report_top_customers(limit: int = Query(10, ge=1, le=100), admin: dict = Depends(get_tenant_admin)):  # p554
-        return await db.customers.find({}, {"_id": 0}).sort("total_purchases", -1).limit(limit).to_list(limit)
+        rows = await db.customers.find({}, {"_id": 0}).sort("total_purchases", -1).limit(limit).to_list(limit)
+        return sanitize_finite_tree(rows)  # p581-001: poisoned legacy balances display as 0
 
     # ── Reports: Profit ──
     @router.get("/reports/profit")
     async def get_profit_report(days: int = Query(30, ge=1, le=3660), admin: dict = Depends(get_tenant_admin)):  # p554
         start_date = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
         sales = await db.sales.find({"created_at": {"$gte": start_date}, "status": {"$ne": "returned"}}, {"_id": 0, "items": 1, "total": 1}).to_list(10000)
-        total_revenue = sum(s["total"] for s in sales)
+        total_revenue = sum(finite_or_zero(s.get("total")) for s in sales)  # p581-001: "abc"/NaN totals are 0, not a 500
         docs = await product_docs_map(db, (it.get("product_id") for s in sales for it in s.get("items", [])))
         total_cost = 0
         for sale in sales:
@@ -497,9 +536,11 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
                     # a fallback for legacy rows; using it alone made this
                     # report disagree with profit-stats after a price change
                     pp = item.get("purchase_price")
-                    if pp is None:
+                    if not _sound_number(pp):  # p581-001: NaN/string snapshots fall back
                         pp = product.get("purchase_price", 0)
-                    total_cost += pp * item["quantity"]
+                    if not _sound_number(pp):
+                        pp = 0
+                    total_cost += pp * finite_or_zero(item.get("quantity"))
         gross_profit = total_revenue - total_cost
         profit_margin = (gross_profit / total_revenue * 100) if total_revenue > 0 else 0
         return {"total_revenue": total_revenue, "total_cost": total_cost, "gross_profit": gross_profit, "profit_margin": round(profit_margin, 2), "period_days": days}
@@ -518,7 +559,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             if sale_date not in daily_data:
                 daily_data[sale_date] = {"revenue": 0, "cost": 0, "profit": 0, "sales_count": 0}
             daily_data[sale_date]["sales_count"] += 1
-            daily_data[sale_date]["revenue"] += sale.get("total", 0)
+            daily_data[sale_date]["revenue"] += finite_or_zero(sale.get("total"))  # p581-001
             for item in sale.get("items", []):
                 product_id = item.get("product_id")
                 if product_id:
@@ -528,10 +569,21 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
                         # and a sale-time purchase_price snapshot; reading
                         # "price" made every line's profit equal to -cost
                         purchase_price = item.get("purchase_price")
-                        if purchase_price is None:
+                        if not _sound_number(purchase_price):  # p581-001
                             purchase_price = product.get("purchase_price", 0)
-                        sale_price = item.get("unit_price") or item.get("price") or 0
+                        if not _sound_number(purchase_price):
+                            purchase_price = 0
+                        # p581-003: `or` re-read the phantom legacy "price"
+                        # (999) on LEGAL 0-priced gift rows (+1998 phantom
+                        # profit proven on staging) — None-only fallback
+                        sale_price = item.get("unit_price")
+                        if sale_price is None:
+                            sale_price = item.get("price")
+                        if not _sound_number(sale_price):
+                            sale_price = 0
                         quantity = item.get("quantity", 1)
+                        if not _sound_number(quantity):
+                            quantity = 0
                         item_cost = purchase_price * quantity
                         item_profit = (sale_price - purchase_price) * quantity
                         daily_data[sale_date]["cost"] += item_cost
@@ -590,18 +642,33 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         for s in pos_active:
             for it in (s.get("items") or []):
                 pp = it.get("purchase_price")
-                if pp is None:
+                if not _sound_number(pp):  # p581-001: NaN/string snapshot -> product cost
                     pp = (pmap.get(it.get("product_id")) or {}).get("purchase_price", 0)
+                if not _sound_number(pp):
+                    pp = 0
                 # p148: sale items store unit_price (never "price") — wrong field made profit negative
-                pos_profit += ((it.get("unit_price") or it.get("price") or 0) - (pp or 0)) * (it.get("quantity") or 1)
+                # p581-003: `or` re-read the phantom legacy "price" (999) on
+                # LEGAL 0-priced gift rows (+1998 phantom proven) — None-only
+                # fallback; `quantity or 1` counted 0-qty lines as one
+                sp = it.get("unit_price")
+                if sp is None:
+                    sp = it.get("price")
+                if not _sound_number(sp):
+                    sp = 0
+                qty = it.get("quantity")
+                if qty is None:
+                    qty = 1
+                elif not _sound_number(qty):
+                    qty = 0
+                pos_profit += (sp - pp) * qty
         pos = {
             "count": len(pos_active),
-            "total": round(sum(s.get("total") or 0 for s in pos_active), 2),
-            "cash": round(sum(s.get("paid_amount") or 0 for s in pos_active if s.get("payment_method") == "cash"), 2),
-            "debt": round(sum(s.get("debt_amount") or 0 for s in pos_active), 2),
+            "total": round(sum(finite_or_zero(s.get("total")) for s in pos_active), 2),  # p581-001
+            "cash": round(sum(finite_or_zero(s.get("paid_amount")) for s in pos_active if s.get("payment_method") == "cash"), 2),
+            "debt": round(sum(finite_or_zero(s.get("debt_amount")) for s in pos_active), 2),
             "profit": round(pos_profit, 2),
             "returned_count": len(pos_returned),
-            "returned_total": round(sum(s.get("total") or 0 for s in pos_returned), 2),
+            "returned_total": round(sum(finite_or_zero(s.get("total")) for s in pos_returned), 2),
         }
 
         # 2) E-commerce store (status_history drives delivered/cancelled/refunded "today")
@@ -670,7 +737,21 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         cards_profit = 0.0
         for s in card_sale_docs:
             for it in (s.get("items") or []):
-                cards_profit += ((it.get("unit_price") or it.get("price") or 0) - (it.get("purchase_price") or 0)) * (it.get("quantity") or 1)
+                # p581-003: same gift-row doctrine as the POS loop above
+                _csp = it.get("unit_price")
+                if _csp is None:
+                    _csp = it.get("price")
+                if not _sound_number(_csp):
+                    _csp = 0
+                _cpp = it.get("purchase_price")
+                if not _sound_number(_cpp):
+                    _cpp = 0
+                _cq = it.get("quantity")
+                if _cq is None:
+                    _cq = 1
+                elif not _sound_number(_cq):
+                    _cq = 0
+                cards_profit += (_csp - _cpp) * _cq
         cards = {
             "count": len(card_sale_docs),
             "revenue": round(sum(s.get("total") or 0 for s in card_sale_docs), 2),
@@ -697,8 +778,9 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         expenses = {"total": round(exp_agg[0]["total"], 2), "count": exp_agg[0]["count"]} if exp_agg else {"total": 0, "count": 0}
         boxes = await db.cash_boxes.find({}, {"_id": 0, "id": 1, "name": 1, "balance": 1}).to_list(50)
         # p162: unified real-capital formula — stock value at cost + business boxes − unboxed today expenses
-        boxes_total = round(sum(b.get("balance", 0) for b in boxes if b.get("id") != "personal"), 2)
+        boxes_total = round(sum(finite_or_zero(b.get("balance")) for b in boxes if b.get("id") != "personal"), 2)  # p581-001
         stock_val_agg2 = await db.products.aggregate([
+            {"$match": {"purchase_price": dict(FINITE_BAND), "quantity": dict(FINITE_BAND)}},  # p581-001
             {"$group": {"_id": None, "total": {"$sum": {"$multiply": [
                 {"$convert": {"input": "$purchase_price", "to": "double", "onError": 0, "onNull": 0}},
                 {"$convert": {"input": "$quantity", "to": "double", "onError": 0, "onNull": 0}}
@@ -751,6 +833,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             "iptv_panel_balance": iptv_panel2,
             "total_revenue": total_revenue,
         }
+        _out = sanitize_finite_tree(_out)  # p581-001
         _is_today = day == datetime.now(timezone.utc).strftime("%Y-%m-%d")
         cache.set(_ck, _out, ttl=60 if _is_today else 3600)  # p273: past days are immutable
         return _out

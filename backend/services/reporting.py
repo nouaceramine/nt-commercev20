@@ -7,12 +7,15 @@ implementations (verified before/after on the same period, same tenant).
 """
 from typing import Optional
 
+from utils.money import FINITE_BAND  # p581-001
+
 
 async def sales_chart_rows(db, start_date: str, monthly: bool = False):
     """Sales grouped by day (YYYY-MM-DD) or month (YYYY-MM). One row per period."""
     key = {"$substr": ["$created_at", 0, 7 if monthly else 10]}
     pipeline = [
-        {"$match": {"created_at": {"$gte": start_date}, "status": {"$ne": "returned"}}},
+        {"$match": {"created_at": {"$gte": start_date}, "status": {"$ne": "returned"},
+                    "total": dict(FINITE_BAND)}},  # p581-001
         {"$group": {"_id": key, "total": {"$sum": "$total"}, "count": {"$sum": 1}}},
         {"$sort": {"_id": 1}},
     ]
@@ -35,6 +38,9 @@ async def top_products_rows(db, limit: int, start_date: Optional[str] = None,
     pipeline = [
         {"$match": match},
         {"$unwind": "$items"},
+        # p581-001: exclude legacy non-finite item numbers before the $sums —
+        # one NaN item otherwise poisons its whole product group
+        {"$match": {"items.quantity": dict(FINITE_BAND), "items.total": dict(FINITE_BAND)}},
         {"$group": {
             "_id": "$items.product_id",
             "product_name": {"$first": f"$items.{name_field}"},
