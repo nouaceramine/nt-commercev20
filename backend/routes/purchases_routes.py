@@ -183,6 +183,9 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
                 if old_quantity == 0 and qty > 0:
                     await db.notifications.insert_one({
                         "id": str(uuid.uuid4()), "type": "restock",
+                        # p581: uniq_unread_type_ref rejects a second null ref — a
+                        # multi-item restock purchase used to 500 mid-transaction.
+                        "reference_id": f"restock:{ref}:{pid}",
                         "message_en": f"Product '{product.get('name_en')}' is back in stock!",
                         "message_ar": f"المنتج '{product.get('name_ar')}' متوفر مرة أخرى!",
                         "product_id": pid, "read": False, "created_at": now,
