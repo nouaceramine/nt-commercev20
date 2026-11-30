@@ -6,8 +6,11 @@ from fastapi import APIRouter, HTTPException, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional
 from datetime import datetime, timezone, timedelta
+import math
 import uuid
 from pymongo.errors import DuplicateKeyError
+
+from utils.money import finite_or_zero as _fz  # p582
 
 
 def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require_tenant) -> dict:
@@ -16,13 +19,13 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
     router = APIRouter(prefix="/daily-sessions", tags=["daily-sessions"])
 
     class DailySessionCreate(BaseModel):
-        opening_cash: float = Field(ge=0)  # p494: رصيد افتتاح سالب كان يمرر
+        opening_cash: float = Field(ge=0, allow_inf_nan=False)  # p494: سالب كان يمرر; p582-001: inf كانت تعبر ge=0 وتُخزَّن BSON Infinity
         opened_at: str
         status: str = "open"
         code: Optional[str] = ""
 
     class DailySessionClose(BaseModel):
-        closing_cash: float = Field(ge=0)  # p494: عدّ سالب مستحيل
+        closing_cash: float = Field(ge=0, allow_inf_nan=False)  # p494: عدّ سالب مستحيل; p582-001: inf كانت تعبر ge=0 وتسمم الصناديق بـ±inf
         closed_at: str
         notes: Optional[str] = ""
         status: str = "closed"
@@ -146,17 +149,17 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
                 user_stats[uid] = {"user_id": uid, "user_name": uname, "sessions_count": 0, "total_sales": 0, "cash_sales": 0, "credit_sales": 0, "total_difference": 0}
             st = user_stats[uid]
             st["sessions_count"] += 1
-            st["total_sales"] += session.get("total_sales", 0)
-            st["cash_sales"] += session.get("cash_sales", 0)
-            st["credit_sales"] += session.get("credit_sales", 0)
-            expected = session.get("opening_cash", 0) + session.get("cash_sales", 0) + session.get("debt_collections", 0) - session.get("debt_payouts", 0)  # p216
-            st["total_difference"] += (session.get("closing_cash", 0) - expected)
+            st["total_sales"] += _fz(session.get("total_sales"))
+            st["cash_sales"] += _fz(session.get("cash_sales"))
+            st["credit_sales"] += _fz(session.get("credit_sales"))
+            expected = _fz(session.get("opening_cash")) + _fz(session.get("cash_sales")) + _fz(session.get("debt_collections")) - _fz(session.get("debt_payouts"))  # p216/p582
+            st["total_difference"] += (_fz(session.get("closing_cash")) - expected)
         overall = {
             "total_sessions": len(sessions),
-            "total_sales": sum(s.get("total_sales", 0) for s in sessions),
-            "total_cash_sales": sum(s.get("cash_sales", 0) for s in sessions),
-            "total_credit_sales": sum(s.get("credit_sales", 0) for s in sessions),
-            "total_difference": sum((s.get("closing_cash", 0) - (s.get("opening_cash", 0) + s.get("cash_sales", 0) + s.get("debt_collections", 0) - s.get("debt_payouts", 0))) for s in sessions)  # p216
+            "total_sales": sum(_fz(s.get("total_sales")) for s in sessions),
+            "total_cash_sales": sum(_fz(s.get("cash_sales")) for s in sessions),
+            "total_credit_sales": sum(_fz(s.get("credit_sales")) for s in sessions),
+            "total_difference": sum((_fz(s.get("closing_cash")) - (_fz(s.get("opening_cash")) + _fz(s.get("cash_sales")) + _fz(s.get("debt_collections")) - _fz(s.get("debt_payouts")))) for s in sessions)  # p216/p582
         }
         return {"period_days": days, "overall": overall, "by_user": list(user_stats.values())}
 
@@ -199,9 +202,11 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
                          {"employee_id": {"$in": [None, ""]},
                           "created_by": session_user_name}]},
                 {"_id": 0}).to_list(1000)
-            total_sales = sum(s.get("total", 0) for s in sales)
-            cash_sales = sum(s.get("paid_amount", 0) for s in sales if s.get("payment_method") == "cash")
-            credit_sales = sum(s.get("remaining", 0) for s in sales)
+            # p582-001: one legacy-poisoned sale doc (NaN/string numbers) must
+            # not poison the close totals nor the session document itself
+            total_sales = sum(_fz(s.get("total")) for s in sales)
+            cash_sales = sum(_fz(s.get("paid_amount")) for s in sales if s.get("payment_method") == "cash")
+            credit_sales = sum(_fz(s.get("remaining")) for s in sales)
             total_profit = 0
             for sale in sales:
                 for item in sale.get("items", []):
@@ -212,7 +217,7 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
                             # p494: أسطر البيع تخزن unit_price (لا price) — كان الربح
                             # يُحسب (0 - cost) فيظهر سالباً دائماً
                             _sell = item.get("price") if item.get("price") is not None else item.get("unit_price", 0)
-                            total_profit += (_sell - product.get("purchase_price", 0)) * item.get("quantity", 1)
+                            total_profit += (_fz(_sell) - _fz(product.get("purchase_price"))) * _fz(item.get("quantity"))
 
             # p216: debt settlements on the cash drawer within the window count
             # toward expected cash — customer collections add, supplier payments subtract
@@ -221,8 +226,8 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
                 {"reference_type": "debt_payment", "cash_box_id": "cash",
                  "created_by": session_user_name,
                  "created_at": {"$gte": opened_at, "$lte": closed_at}}, {"_id": 0}).to_list(1000)
-            debt_collections = sum(t.get("amount", 0) for t in debt_txs if t.get("type") == "income")
-            debt_payouts = sum(t.get("amount", 0) for t in debt_txs if t.get("type") == "expense")
+            debt_collections = sum(_fz(t.get("amount")) for t in debt_txs if t.get("type") == "income")
+            debt_payouts = sum(_fz(t.get("amount")) for t in debt_txs if t.get("type") == "expense")
 
             update_data = {
                 "closing_cash": closing_data.closing_cash, "closed_at": closing_data.closed_at,
@@ -239,6 +244,11 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
             # تلقائياً (حركة + قيدان في دفتر الحركات). idempotent: حقل
             # cash_transferred_to_safe يمنع التحويل المزدوج عند إعادة الإغلاق/التعديل.
             _transferred = None
+            # p582-001: belt-and-suspenders — the pydantic wall rejects inf
+            # at the edge; if the model ever changes, the money move below must
+            # still never see a non-finite amount.
+            if not math.isfinite(float(closing_data.closing_cash)):
+                raise HTTPException(status_code=400, detail="المبلغ المعدود غير صالح")
             if closing_data.transfer_to_safe and closing_data.closing_cash > 0 \
                     and not session.get("cash_transferred_to_safe"):
                 now_iso = datetime.now(timezone.utc).isoformat()
@@ -275,7 +285,7 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
             # Cash difference notification
             sys_settings = await db.system_settings.find_one({"id": "global"}, {"_id": 0})
             threshold = sys_settings.get("cash_difference_threshold", 1000) if sys_settings else 1000
-            expected_cash = session.get("opening_cash", 0) + cash_sales + debt_collections - debt_payouts  # p216
+            expected_cash = _fz(session.get("opening_cash")) + cash_sales + debt_collections - debt_payouts  # p216/p582
             difference = closing_data.closing_cash - expected_cash
             if abs(difference) >= threshold:
                 emp_name = session.get("user_name", session.get("created_by", "موظف"))

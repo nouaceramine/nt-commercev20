@@ -13,11 +13,26 @@ from pymongo import ReturnDocument
 
 from services.code_generator import generate_code
 from services.wallet_service import PLATFORM_WALLET_ID
-from utils.money import parse_amount
+from utils.money import FINITE_BAND as _FINITE_BAND, finite_or_zero as _fz, parse_amount, sanitize_finite_tree as _sft  # p582
 
 _logger = logging.getLogger(__name__)
 
 DEFAULT_LOW_BALANCE = 1000.0
+
+
+def finite_wallet_ok(wallet: dict) -> bool:
+    """p582: True when every numeric field of the wallet doc is finite."""
+    def _walk(node):
+        if isinstance(node, bool):
+            return True
+        if isinstance(node, float):
+            return math.isfinite(node)
+        if isinstance(node, dict):
+            return all(_walk(v) for v in node.values())
+        if isinstance(node, list):
+            return all(_walk(v) for v in node)
+        return True
+    return _walk(wallet)
 
 
 def create_wallet_core_routes(main_db, get_current_user, get_super_admin, block_cashier) -> dict:
@@ -62,7 +77,15 @@ def create_wallet_core_routes(main_db, get_current_user, get_super_admin, block_
     async def get_wallet(user: dict = Depends(block_cashier)):
         entity_id, entity_type = _entity_ref(user)
         wallet = await _get_or_create_wallet(entity_id, entity_type)
+        # p582-005: a legacy BSON-nan field (pre-wall data) used to kill the
+        # wallet page with a strict-JSON 500 — display 0 and warn (the
+        # P575-001 doctrine); the write walls keep new poison out.
+        if not finite_wallet_ok(wallet):
+            _logger.warning("poisoned wallet doc sanitized on read: entity=%s", entity_id)
+            wallet = _sft(wallet)
         threshold = wallet.get("low_balance_threshold", DEFAULT_LOW_BALANCE)
+        if not isinstance(threshold, (int, float)) or not math.isfinite(threshold):
+            threshold = DEFAULT_LOW_BALANCE
         wallet["low_balance_threshold"] = threshold
         wallet["auto_pay_subscription"] = wallet.get("auto_pay_subscription", False)
         wallet["low_balance"] = wallet.get("balance", 0) < threshold
@@ -92,11 +115,15 @@ def create_wallet_core_routes(main_db, get_current_user, get_super_admin, block_
         platform_purchase_count = 0
         if entity_type == "tenant":
             agg = await main_db.supplier_orders.aggregate([
-                {"$match": {"tenant_id": entity_id, "status": {"$in": ["pending", "unpaid", "credit"]}}},
+                # p582-005: FINITE_BAND before $sum — one legacy NaN order
+                # must not blind the wallet page
+                {"$match": {"tenant_id": entity_id,
+                            "status": {"$in": ["pending", "unpaid", "credit"]},
+                            "total": _FINITE_BAND}},
                 {"$group": {"_id": None, "total": {"$sum": "$total"}, "count": {"$sum": 1}}},
             ]).to_list(1)
             if agg:
-                platform_purchase_debt = float(agg[0].get("total") or 0)
+                platform_purchase_debt = _fz(agg[0].get("total"))
                 platform_purchase_count = int(agg[0].get("count") or 0)
         wallet["platform_purchase_debt"] = platform_purchase_debt
         wallet["platform_purchase_count"] = platform_purchase_count
@@ -210,9 +237,10 @@ def create_wallet_core_routes(main_db, get_current_user, get_super_admin, block_
         wallet_query = {} if is_super else {"entity_id": entity_id}
         transfer_query = {} if is_super else {"$or": [{"from_entity_id": entity_id}, {"to_entity_id": entity_id}]}
         total_wallets = await main_db.wallets.count_documents(wallet_query)
-        balance_pipeline = ([] if is_super else [{"$match": wallet_query}]) + [
-            {"$group": {"_id": None, "total": {"$sum": "$balance"}}}
-        ]
+        # p582-005: one legacy NaN wallet must not NaN the totals — the
+        # FINITE_BAND match excludes it from the sum on every scope
+        balance_pipeline = [{"$match": {**wallet_query, "balance": _FINITE_BAND}},
+                            {"$group": {"_id": None, "total": {"$sum": "$balance"}}}]
         balance_agg = await main_db.wallets.aggregate(balance_pipeline).to_list(1)
         if is_super:
             transaction_query = {}
@@ -229,7 +257,7 @@ def create_wallet_core_routes(main_db, get_current_user, get_super_admin, block_
         total_transfers = await main_db.wallet_transfers.count_documents(transfer_query)
         return {
             "total_wallets": total_wallets,
-            "total_balance": balance_agg[0]["total"] if balance_agg else 0,
+            "total_balance": _fz(balance_agg[0]["total"]) if balance_agg else 0,
             "total_transactions": total_txns,
             "total_transfers": total_transfers,
         }

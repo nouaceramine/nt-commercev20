@@ -13,6 +13,8 @@ import uuid
 
 from pymongo.errors import PyMongoError
 
+from utils.money import FINITE_BAND as _FINITE_BAND, finite_or_zero as _fz, sanitize_finite_tree as _sft  # p582
+
 
 def _bust_report_caches(user: dict) -> None:
     """p548: every money write (sale create/return/delete, expense, ecom
@@ -124,7 +126,8 @@ def create_expenses_routes(
         user: dict = Depends(require_permission("expenses.view")),
     ):
         query = {"category": category} if category else {}
-        return await db.expenses.find(query, {"_id": 0}).sort("date", -1).to_list(1000)
+        items = await db.expenses.find(query, {"_id": 0}).sort("date", -1).to_list(1000)
+        return _sft(items)  # p582-003: a poisoned legacy doc must not blind the list
 
     @router.get("/paginated")
     async def get_expenses_paginated(
@@ -147,21 +150,27 @@ def create_expenses_routes(
                 query["date"]["$lte"] = end_date
             else:
                 query["date"] = {"$lte": end_date}
-        return await paginate(db.expenses, query, page, page_size, sort_field="date")
+        result = await paginate(db.expenses, query, page, page_size, sort_field="date")
+        result["items"] = _sft(result["items"])  # p582-003
+        return result
 
     @router.get("/stats")
     async def get_expenses_stats(
         user: dict = Depends(require_permission("expenses.view")),
     ):
+        # p582-003: FINITE_BAND before every $sum (P581-001 doctrine) — one
+        # legacy-poisoned expense (NaN amount) must not NaN the whole stats
         total_result = await db.expenses.aggregate(
-            [{"$group": {"_id": None, "total": {"$sum": "$amount"}}}]
+            [{"$match": {"amount": _FINITE_BAND}},
+             {"$group": {"_id": None, "total": {"$sum": "$amount"}}}]
         ).to_list(1)
         total = total_result[0]["total"] if total_result else 0
         now = datetime.now(timezone.utc)
         month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         this_month_result = await db.expenses.aggregate(
             [
-                {"$match": {"date": {"$gte": month_start.isoformat()}}},
+                {"$match": {"date": {"$gte": month_start.isoformat()},
+                            "amount": _FINITE_BAND}},
                 {"$group": {"_id": None, "total": {"$sum": "$amount"}}},
             ]
         ).to_list(1)
@@ -177,7 +186,8 @@ def create_expenses_routes(
                         "date": {
                             "$gte": last_month_start.isoformat(),
                             "$lte": last_month_end.isoformat(),
-                        }
+                        },
+                        "amount": _FINITE_BAND,
                     }
                 },
                 {"$group": {"_id": None, "total": {"$sum": "$amount"}}},
@@ -186,6 +196,7 @@ def create_expenses_routes(
         last_month = last_month_result[0]["total"] if last_month_result else 0
         categories = await db.expenses.aggregate(
             [
+                {"$match": {"amount": _FINITE_BAND}},
                 {"$group": {"_id": "$category", "total": {"$sum": "$amount"}}},
                 {"$sort": {"total": -1}},
             ]
@@ -247,7 +258,7 @@ def create_expenses_routes(
                         "expense_id": exp["id"],
                         "title": exp["title"],
                         "category": exp["category"],
-                        "amount": exp["amount"],
+                        "amount": _fz(exp.get("amount")),  # p582-003
                         "due_date": next_due.isoformat(),
                         "days_until_due": days_until,
                         "is_urgent": days_until <= 1,
@@ -268,7 +279,7 @@ def create_expenses_routes(
         daily = 0.0
         monthly = 0.0
         for exp in recurring:
-            amount = float(exp.get("amount") or 0)
+            amount = _fz(exp.get("amount"))  # p582-003: NaN is truthy — `or 0` never saved us; a string crashed the route
             days = per_days.get(exp.get("recurring_period") or "monthly", 30.0)
             daily += amount / days
             monthly += amount * 30.0 / days
@@ -687,20 +698,20 @@ def create_expenses_routes(
         usd_expenses = await db.expenses.find(
             {"currency": "USD"}, {"_id": 0, "amount_usd": 1}
         ).to_list(5000)
-        bought = round(sum(float(p.get("usd_amount") or 0) for p in purchases), 2)
-        spent = round(sum(float(e.get("amount_usd") or 0) for e in usd_expenses), 2)
+        bought = round(sum(_fz(p.get("usd_amount")) for p in purchases), 2)  # p582-003
+        spent = round(sum(_fz(e.get("amount_usd")) for e in usd_expenses), 2)
         # FIFO: consume oldest purchase layers first
         remaining, remaining_cost, to_consume = 0.0, 0.0, spent
         for p in purchases:
-            layer = float(p.get("usd_amount") or 0)
-            rate = float(p.get("rate") or 0)
+            layer = _fz(p.get("usd_amount"))  # p582-003
+            rate = _fz(p.get("rate"))
             use = min(layer, max(to_consume, 0.0))
             to_consume -= use
             left = layer - use
             remaining += left
             remaining_cost += left * rate
         avg_rate = round(remaining_cost / remaining, 2) if remaining > 0 else None
-        last_rate = float(purchases[-1].get("rate") or 0) if purchases else None
+        last_rate = _fz(purchases[-1].get("rate")) if purchases else None  # p582-003
         return {
             "bought_usd": bought,
             "spent_usd": spent,
@@ -708,7 +719,7 @@ def create_expenses_routes(
             "avg_rate": avg_rate,
             "last_rate": last_rate,
             "suggested_rate": avg_rate or last_rate,
-            "purchases": list(reversed(purchases[-20:])),
+            "purchases": _sft(list(reversed(purchases[-20:]))),  # p582-003: the poisoned doc itself rode the response raw
         }
 
     return router

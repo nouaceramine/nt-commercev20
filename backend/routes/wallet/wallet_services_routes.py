@@ -4,6 +4,7 @@ Extracted from wallet_routes.py (Refactoring: Extract Class)
 """
 from fastapi import APIRouter, HTTPException, Depends
 from datetime import datetime, timezone
+import math
 import uuid
 
 from utils.money import parse_amount
@@ -128,7 +129,16 @@ def create_wallet_services_routes(main_db, get_current_user, block_cashier) -> d
             raise HTTPException(status_code=404, detail="الخدمة غير موجودة")
         if not service.get("is_active", True):
             raise HTTPException(status_code=400, detail="الخدمة غير متاحة حالياً")
-        amount = float(service.get("price", 0) or 0)
+        # p582-004: the price comes from a STORED document — legacy poison
+        # (NaN/inf/string, pre-wall data) must be rejected with a truthful 400
+        # here, not crash the route with ValueError or masquerade as
+        # "insufficient balance" (the P553-001 billing layer on this surface).
+        try:
+            amount = float(service.get("price", 0) or 0)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="سعر الخدمة غير صالح")
+        if not math.isfinite(amount):
+            raise HTTPException(status_code=400, detail="سعر الخدمة غير صالح")
         entity_id = user.get("tenant_id", user.get("id", ""))
         entity_type = "tenant" if user.get("tenant_id") else "admin"
         wallet = await _get_or_create_wallet(entity_id, entity_type)

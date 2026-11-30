@@ -17,6 +17,7 @@ from services.accounting_auto import (
     ensure_accounts, _insert_entry, _line, BOX_ACCOUNT, box_account_code,
 )
 from services.code_generator import next_code
+from utils.money import FINITE_BAND as _FINITE_BAND, finite_or_zero as _fz  # p582
 from services.outbox import outbox_write
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
@@ -105,6 +106,18 @@ async def _validated_lines(lines) -> list:
             "credit": round(credit, 2),
         })
     return cleaned
+
+
+# p582-006: one legacy-poisoned journal LINE (NaN debit / string credit,
+# pre-wall data) must not NaN every official report. After each $unwind the
+# line passes only when both sides are finite numbers — or absent/null (the
+# $ifNull in $sum already treats those as 0).
+_FIN_LINE = {
+    "$and": [
+        {"$or": [{"lines.debit": _FINITE_BAND}, {"lines.debit": None}]},
+        {"$or": [{"lines.credit": _FINITE_BAND}, {"lines.credit": None}]},
+    ]
+}
 
 
 async def _tx_retry(fn, *args):
@@ -757,6 +770,7 @@ async def _jl_window_nets(tdb, start: str = None, end: str = None) -> dict:
         date_q["$lte"] = end
     pipeline = ([{"$match": {"date": date_q}}] if date_q else []) + [
         {"$unwind": "$lines"},
+        {"$match": _FIN_LINE},  # p582-006
         {"$group": {"_id": "$lines.account_code",
                     "d": {"$sum": "$lines.debit"}, "c": {"$sum": "$lines.credit"}}},
     ]
@@ -937,6 +951,7 @@ async def get_trial_balance(
     pipeline = [
         {"$match": {"date": {"$lte": as_of_date}}},
         {"$unwind": "$lines"},
+        {"$match": _FIN_LINE},  # p582-006
         {"$group": {
             "_id": "$lines.account_id",
             "account_code": {"$first": "$lines.account_code"},
@@ -1016,6 +1031,7 @@ async def get_income_statement(
     pipeline = [
         {"$match": {"date": {"$gte": start_date, "$lte": end_date}}},
         {"$unwind": "$lines"},
+        {"$match": _FIN_LINE},  # p582-006
         {"$group": {
             "_id": "$lines.account_id",
             "account_code": {"$first": "$lines.account_code"},
@@ -1077,6 +1093,7 @@ async def get_balance_sheet_journal(
     pipeline = [
         {"$match": {"date": {"$lte": as_of_date}}},
         {"$unwind": "$lines"},
+        {"$match": _FIN_LINE},  # p582-006
         {"$group": {
             "_id": "$lines.account_id",
             "account_code": {"$first": "$lines.account_code"},
@@ -1188,6 +1205,7 @@ async def _compute_opening(tdb):
     nets = {}
     async for r in tdb.journal_entries.aggregate([
         {"$unwind": "$lines"},
+        {"$match": _FIN_LINE},  # p582-006
         {"$group": {"_id": "$lines.account_code", "net": {"$sum": {
             "$subtract": [{"$ifNull": ["$lines.debit", 0]}, {"$ifNull": ["$lines.credit", 0]}]}}}},
     ]):
@@ -1324,7 +1342,7 @@ async def get_account_ledger(
         async for row in db.journal_entries.aggregate([
             {"$match": {"date": {"$lt": start_date}}},
             {"$unwind": "$lines"},
-            {"$match": {"lines.account_id": acc_id}},
+            {"$match": {"lines.account_id": acc_id, **_FIN_LINE}},  # p582-006
             {"$group": {"_id": None, "net": {"$sum": {"$subtract": [
                 {"$ifNull": ["$lines.debit", 0]},
                 {"$ifNull": ["$lines.credit", 0]}]}}}},
@@ -1341,8 +1359,11 @@ async def get_account_ledger(
         for line in entry.get("lines", []):
             if line.get("account_id") != acc_id:
                 continue
-            debit = round(float(line.get("debit") or 0), 2)
-            credit = round(float(line.get("credit") or 0), 2)
+            # p582-006: a poisoned legacy line displays as 0 — it must never
+            # crash the ledger (ValueError on "abc") nor poison the running
+            # balance (NaN is truthy, `or 0` never saved us)
+            debit = round(_fz(line.get("debit")), 2)
+            credit = round(_fz(line.get("credit")), 2)
             rows.append({
                 "entry_id": entry.get("id"),
                 "entry_number": entry.get("entry_number"),
@@ -1396,6 +1417,7 @@ async def get_tax_summary(
     pipeline = [
         {"$match": {"date": {"$gte": start, "$lte": end}}},
         {"$unwind": "$lines"},
+        {"$match": _FIN_LINE},  # p582-006
         {"$group": {
             "_id": "$lines.account_code",
             "account_name": {"$first": "$lines.account_name"},
@@ -1507,7 +1529,7 @@ async def _fiscal_year_nets(tdb, year: str) -> dict:
         {"$match": {"date": {"$gte": f"{year}-01-01", "$lte": f"{year}-12-31"},
                     "source_tag": {"$ne": FISCAL_CLOSE_TAG}}},
         {"$unwind": "$lines"},
-        {"$match": {"lines.account_code": {"$regex": "^(6|7)"}}},
+        {"$match": {"lines.account_code": {"$regex": "^(6|7)"}, **_FIN_LINE}},  # p582-006
         {"$group": {"_id": "$lines.account_code",
                     "d": {"$sum": "$lines.debit"}, "c": {"$sum": "$lines.credit"}}},
     ]).to_list(None)

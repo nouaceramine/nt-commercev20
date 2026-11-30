@@ -35,6 +35,7 @@ from pydantic import BaseModel, Field
 from config.database import main_db
 from routes.saas.helpers import get_super_admin
 from services.wallet_service import PLATFORM_WALLET_ID
+from utils.money import FINITE_BAND as _FINITE_BAND, finite_or_zero as _fz  # p582
 
 
 # ── Models ────────────────────────────────────────────────────────────────
@@ -63,19 +64,19 @@ class PurchaseItem(BaseModel):
     catalog_id: Optional[str] = None
     label: str = ""              # human label, e.g. "Mobilis 1000"
     quantity: int = Field(ge=1, le=100000)
-    unit_cost: float = Field(ge=0)
+    unit_cost: float = Field(ge=0, allow_inf_nan=False)  # p582-002: inf كانت تعبر ge=0
 
 
 class PurchaseIn(BaseModel):
     supplier_id: str
     items: List[PurchaseItem]
-    paid_amount: float = 0
+    paid_amount: float = Field(0, ge=0, allow_inf_nan=False)  # p582-002: كان مكشوفًا كليًا (NaN يُبتلع صامتًا وinf يمر)
     notes: str = ""
     purchase_date: Optional[str] = None     # ISO date — defaults to today
 
 
 class PaymentIn(BaseModel):
-    amount: float = Field(gt=0)
+    amount: float = Field(gt=0, allow_inf_nan=False)  # p582-002
     method: str = "cash"                    # cash | transfer | other
     notes: str = ""
     payment_date: Optional[str] = None      # ISO
@@ -90,10 +91,10 @@ async def _recompute_supplier_balance(supplier_id: str) -> float:
     """Re-aggregate balance_due from purchases - payments. Returns new balance."""
     purchases_total = 0.0
     async for p in main_db.supplier_purchases.find({"supplier_id": supplier_id}, {"_id": 0, "total_cost": 1}):
-        purchases_total += float(p.get("total_cost") or 0)
+        purchases_total += _fz(p.get("total_cost"))  # p582: legacy poison reads as 0
     payments_total = 0.0
     async for pmt in main_db.supplier_payments.find({"supplier_id": supplier_id}, {"_id": 0, "amount": 1}):
-        payments_total += float(pmt.get("amount") or 0)
+        payments_total += _fz(pmt.get("amount"))  # p582
     balance_due = round(purchases_total - payments_total, 2)
     await main_db.external_suppliers.update_one(
         {"id": supplier_id},
@@ -183,7 +184,8 @@ def build_financial_router() -> APIRouter:
                 "subtotal": subtotal,
             })
 
-        paid = max(0.0, float(payload.paid_amount or 0))
+        # p582-002: Field(ge=0, allow_inf_nan=False) walls NaN/inf/negative upstream
+        paid = round(float(payload.paid_amount or 0), 2)
         balance_due_for_this = round(total_cost - paid, 2)
 
         doc = {
@@ -302,20 +304,24 @@ def build_financial_router() -> APIRouter:
 
         # Revenue — from supplier_orders.total (completed orders only)
         revenue_pipeline = [
-            {"$match": {"status": "completed", "created_at": {"$gte": cutoff}}},
+            # p582-005: FINITE_BAND before $sum — one legacy NaN order must
+            # not NaN the platform summary
+            {"$match": {"status": "completed", "created_at": {"$gte": cutoff},
+                        "total": _FINITE_BAND}},
             {"$group": {"_id": None, "total": {"$sum": "$total"}, "count": {"$sum": 1}}},
         ]
         rev_doc = await main_db.supplier_orders.aggregate(revenue_pipeline).to_list(1)
-        total_revenue = float(rev_doc[0]["total"]) if rev_doc else 0.0
+        total_revenue = _fz(rev_doc[0]["total"]) if rev_doc else 0.0
         revenue_orders = int(rev_doc[0]["count"]) if rev_doc else 0
 
         # Cost — from supplier_purchases.total_cost
         cost_pipeline = [
-            {"$match": {"purchase_date": {"$gte": cutoff_date}}},
+            {"$match": {"purchase_date": {"$gte": cutoff_date},
+                        "total_cost": _FINITE_BAND}},
             {"$group": {"_id": None, "total": {"$sum": "$total_cost"}, "count": {"$sum": 1}}},
         ]
         cost_doc = await main_db.supplier_purchases.aggregate(cost_pipeline).to_list(1)
-        total_cost = float(cost_doc[0]["total"]) if cost_doc else 0.0
+        total_cost = _fz(cost_doc[0]["total"]) if cost_doc else 0.0
         purchase_count = int(cost_doc[0]["count"]) if cost_doc else 0
 
         gross_profit = round(total_revenue - total_cost, 2)
@@ -325,20 +331,21 @@ def build_financial_router() -> APIRouter:
         wallet = await main_db.wallets.find_one(
             {"entity_id": PLATFORM_WALLET_ID}, {"_id": 0, "balance": 1, "currency": 1},
         ) or {}
-        wallet_balance = float(wallet.get("balance") or 0)
+        wallet_balance = _fz(wallet.get("balance"))  # p582
 
         # Total balance_due to all external suppliers (platform AP)
         ap_pipeline = [
-            {"$match": {"balance_due": {"$gt": 0}}},
+            {"$match": {"balance_due": {"$gt": 0, "$lte": _FINITE_BAND["$lte"]}}},
             {"$group": {"_id": None, "total": {"$sum": "$balance_due"}, "count": {"$sum": 1}}},
         ]
         ap_doc = await main_db.external_suppliers.aggregate(ap_pipeline).to_list(1)
-        total_accounts_payable = float(ap_doc[0]["total"]) if ap_doc else 0.0
+        total_accounts_payable = _fz(ap_doc[0]["total"]) if ap_doc else 0.0
         suppliers_with_debt = int(ap_doc[0]["count"]) if ap_doc else 0
 
         # Top 5 tenants by revenue in range
         top_tenants_pipeline = [
-            {"$match": {"status": "completed", "created_at": {"$gte": cutoff}}},
+            {"$match": {"status": "completed", "created_at": {"$gte": cutoff},
+                        "total": _FINITE_BAND}},
             {"$group": {"_id": "$tenant_id", "revenue": {"$sum": "$total"}, "orders": {"$sum": 1}}},
             {"$sort": {"revenue": -1}},
             {"$limit": 5},
@@ -731,18 +738,20 @@ async def _build_daily_trend(cutoff_iso: str, cutoff_date: str) -> list:
     # Revenue per day
     rev_by_day: dict = {}
     async for row in main_db.supplier_orders.aggregate([
-        {"$match": {"status": "completed", "created_at": {"$gte": cutoff_iso}}},
+        {"$match": {"status": "completed", "created_at": {"$gte": cutoff_iso},
+                    "total": _FINITE_BAND}},  # p582
         {"$group": {"_id": {"$substr": ["$created_at", 0, 10]}, "revenue": {"$sum": "$total"}}},
     ]):
-        rev_by_day[row["_id"]] = round(float(row["revenue"]), 2)
+        rev_by_day[row["_id"]] = round(_fz(row["revenue"]), 2)
 
     # Cost per day
     cost_by_day: dict = {}
     async for row in main_db.supplier_purchases.aggregate([
-        {"$match": {"purchase_date": {"$gte": cutoff_date}}},
+        {"$match": {"purchase_date": {"$gte": cutoff_date},
+                    "total_cost": _FINITE_BAND}},  # p582
         {"$group": {"_id": {"$substr": ["$purchase_date", 0, 10]}, "cost": {"$sum": "$total_cost"}}},
     ]):
-        cost_by_day[row["_id"]] = round(float(row["cost"]), 2)
+        cost_by_day[row["_id"]] = round(_fz(row["cost"]), 2)
 
     all_days = sorted(set(rev_by_day) | set(cost_by_day))
     return [
