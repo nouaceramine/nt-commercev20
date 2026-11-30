@@ -18,6 +18,7 @@ from typing import Optional, List, Dict, Any
 from fastapi import APIRouter, Depends, Query
 
 from config.database import main_db
+from utils.sale_sanitize import finite_or_zero  # p584
 from .helpers import get_super_admin
 
 router = APIRouter(tags=["SaaS Audit Timeline"])
@@ -101,9 +102,11 @@ async def audit_timeline(
                 "summary": (
                     f"بدأت جلسة انتحال على حساب {r.get('tenant_name', r.get('tenant_id', ''))}"
                     if r.get("status") == "active"
-                    else f"انتهت جلسة انتحال على {r.get('tenant_name', r.get('tenant_id', ''))} (المدّة: {r.get('duration_seconds') or 0}ث)"
+                    else f"انتهت جلسة انتحال على {r.get('tenant_name', r.get('tenant_id', ''))} (المدّة: {finite_or_zero(r.get('duration_seconds'))}ث)"
                 ),
-                "details": {"status": r.get("status"), "duration_seconds": r.get("duration_seconds")},
+                # P584-001: a legacy NaN duration blinded the whole feed
+                "details": {"status": r.get("status"),
+                            "duration_seconds": finite_or_zero(r.get("duration_seconds"))},
             })
 
     # ── 2) Debt reminders ──
@@ -115,6 +118,7 @@ async def audit_timeline(
             q["sent_by_admin_id"] = admin_id
         rows = await main_db.tenant_debt_reminders.find(q, {"_id": 0}).sort("created_at", -1).limit(limit).to_list(limit)
         for r in rows:
+            _amt = finite_or_zero(r.get("amount_at_time"))  # P584-001
             events.append({
                 "id": f"rem:{r.get('id')}",
                 "type": "reminder",
@@ -125,12 +129,12 @@ async def audit_timeline(
                 "tenant_id": r.get("tenant_id"),
                 "tenant_email": r.get("tenant_email"),
                 "summary": (
-                    f"أُرسل تذكير بدفع {r.get('amount_at_time', 0):.2f} دج إلى {r.get('tenant_email', '')}"
+                    f"أُرسل تذكير بدفع {_amt:.2f} دج إلى {r.get('tenant_email', '')}"
                     + (" (لم يُسلَّم)" if not r.get("delivered") else "")
                 ),
                 "details": {
                     "channel": r.get("channel"),
-                    "amount_at_time": r.get("amount_at_time"),
+                    "amount_at_time": _amt,
                     "delivered": r.get("delivered"),
                     "delivery_error": r.get("delivery_error"),
                 },
@@ -163,6 +167,9 @@ async def audit_timeline(
                 tid = w.get("entity_id")
                 if tenant_id and tid != tenant_id:
                     continue
+                # P584-001: legacy NaN amounts blinded the entire timeline
+                _amount = finite_or_zero(r.get("amount"))
+                _bal_after = finite_or_zero(r.get("balance_after"))
                 events.append({
                     "id": f"top:{r.get('id')}",
                     "type": "wallet_topup",
@@ -171,14 +178,14 @@ async def audit_timeline(
                     "admin_email": r.get("created_by"),
                     "tenant_id": tid,
                     "summary": (
-                        f"شُحنت محفظة التاجر بمبلغ {r.get('amount', 0):.2f} دج "
+                        f"شُحنت محفظة التاجر بمبلغ {_amount:.2f} دج "
                         f"({'بالدين' if r.get('payment_method') == 'credit' else 'نقداً'})"
                     ),
                     "details": {
                         "code": r.get("code"),
-                        "amount": r.get("amount"),
+                        "amount": _amount,
                         "payment_method": r.get("payment_method"),
-                        "balance_after": r.get("balance_after"),
+                        "balance_after": _bal_after,
                         "description": r.get("description"),
                     },
                 })

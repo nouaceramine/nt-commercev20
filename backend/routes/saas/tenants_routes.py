@@ -1023,9 +1023,13 @@ async def get_tenant_wallet(
         {"_id": 0}
     ).sort("created_at", -1).limit(20).to_list(20)
 
+    # P584-002: this endpoint returns a raw dict (no response_model) — one
+    # legacy NaN balance / transaction amount blinded the whole tenant
+    # wallet view with a strict-JSON 500 (P579-001 sanitize-on-read doctrine).
+    from utils.money import sanitize_finite_tree
     return {
-        "wallet": wallet,
-        "transactions": recent_txns,
+        "wallet": sanitize_finite_tree(wallet),
+        "transactions": sanitize_finite_tree(recent_txns),
     }
 
 

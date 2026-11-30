@@ -311,6 +311,14 @@ def create_auth_users_routes(db, main_db, get_current_user, get_admin_user, get_
                             "credit_limit": agent.get("credit_limit", 0)
                         }
                     }, request)
+            except HTTPException:
+                # P584-007: the disabled-account 403 was swallowed by the
+                # generic handler below — a disabled agent's CORRECT password
+                # fell through to "401 بيانات الدخول غير صحيحة" AND was
+                # recorded as a FAILED login (counter pollution; five correct
+                # passwords locked the account). The tenant branch already
+                # re-raises; mirror it.
+                raise
             except Exception:
                 pass
 

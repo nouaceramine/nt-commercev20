@@ -137,7 +137,11 @@ async def tenant_debt_transactions(
     rows = await main_db.wallet_transactions.find(
         {"wallet_id": wallet["id"]}, {"_id": 0}
     ).sort("created_at", -1).limit(max(1, min(limit, 500))).to_list(500)
-    return {"wallet": wallet, "transactions": rows}
+    # P584-003: P579-001 sanitized the dashboard list but not this
+    # drill-down — one legacy NaN blinded it (strict-JSON 500).
+    from utils.money import sanitize_finite_tree
+    return {"wallet": sanitize_finite_tree(wallet),
+            "transactions": sanitize_finite_tree(rows)}
 
 
 @router.post("/saas/tenant-debts/{tenant_id}/remind")
@@ -155,7 +159,12 @@ async def remind_tenant(
     if not wallet:
         raise HTTPException(status_code=404, detail="المحفظة غير موجودة")
     tenant = await main_db.saas_tenants.find_one({"id": tenant_id}, {"_id": 0}) or {}
-    debt = float(wallet.get("credit_debt") or 0)
+    # P584-004: float(x or 0) keeps NaN (truthy) and crashes on legacy string
+    # values — and `debt <= 0` is always False with NaN (the P579-002
+    # comparison-collapse class), so a poisoned wallet got a reminder
+    # COMMITTED with amount_at_time=NaN plus an email quoting "nan دج".
+    # finite_or_zero makes the guard fail-closed.
+    debt = finite_or_zero(wallet.get("credit_debt"))
     if debt <= 0:
         raise HTTPException(status_code=400, detail="لا يوجد دين على هذا التاجر")
 
@@ -235,8 +244,9 @@ def _build_statement_pdf(
         ["Tenant", tenant.get("name", "")],
         ["Email", tenant.get("email", "")],
         ["Company", tenant.get("company_name", "")],
-        ["Wallet balance", f"{wallet.get('balance', 0):,.2f} {currency}"],
-        ["Outstanding credit-debt", f"{wallet.get('credit_debt', 0):,.2f} {currency}"],
+        # P584-005: NaN printed literally as "nan" into an official statement
+        ["Wallet balance", f"{finite_or_zero(wallet.get('balance')):,.2f} {currency}"],
+        ["Outstanding credit-debt", f"{finite_or_zero(wallet.get('credit_debt')):,.2f} {currency}"],
         ["Generated at", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")],
     ]
     info_table = Table(info_data, colWidths=[5 * cm, 11 * cm])
@@ -266,8 +276,10 @@ def _build_statement_pdf(
                 t.get("code", "") or "",
                 t.get("transaction_type", "") or "",
                 t.get("payment_method", "") or "",
-                f"{float(t.get('amount') or 0):,.2f}",
-                f"{float(t.get('balance_after') or 0):,.2f}",
+                # P584-005: float() crashed on string legacy amounts (500 on
+                # every statement download); finite_or_zero coerces safely
+                f"{finite_or_zero(t.get('amount')):,.2f}",
+                f"{finite_or_zero(t.get('balance_after')):,.2f}",
                 (t.get("description") or "")[:35],
             ])
         tx_table = Table(rows, colWidths=[3 * cm, 2.5 * cm, 2 * cm, 1.8 * cm, 2 * cm, 2.5 * cm, 4 * cm])

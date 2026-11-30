@@ -329,8 +329,18 @@ async def verify_email(request: Request, data: VerifyEmailRequest):
     if doc.get("attempts", 0) >= 5:
         raise HTTPException(status_code=429, detail="تجاوزت عدد المحاولات — اطلب رمزاً جديداً")
     if not _sec.compare_digest(data.code.strip(), doc["code"]):
-        await db.email_verifications.update_one({"_id": doc["_id"]}, {"$inc": {"attempts": 1}})
-        remaining = 4 - doc.get("attempts", 0)
+        # P584-006: atomic attempt accounting (the P560 doctrine — already on
+        # login-2FA, reset-password and PIN). The old read-then-$inc let a
+        # concurrent burst of wrong codes overrun the 5-attempt cap
+        # (measured: 8 concurrent wrong codes -> attempts=6).
+        from pymongo import ReturnDocument as _RD
+        inc = await db.email_verifications.find_one_and_update(
+            {"_id": doc["_id"], "attempts": {"$lt": 5}},
+            {"$inc": {"attempts": 1}},
+            return_document=_RD.AFTER)
+        if inc is None:
+            raise HTTPException(status_code=429, detail="تجاوزت عدد المحاولات — اطلب رمزاً جديداً")
+        remaining = 5 - inc.get("attempts", 1)
         raise HTTPException(status_code=400, detail=f"رمز التحقق غير صحيح — تبقّى {remaining} من المحاولات")
     await db.saas_tenants.update_one(
         {"id": doc["tenant_id"]},
