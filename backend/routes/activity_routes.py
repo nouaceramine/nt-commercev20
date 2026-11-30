@@ -6,6 +6,8 @@ Sources: sales (created_by), cashbox transactions, audit_log, attendance.
 from fastapi import APIRouter, Depends, HTTPException
 from typing import Optional
 
+from utils.money import finite_or_zero as _fz  # p583-003
+
 
 def create_activity_routes(db, get_current_user) -> dict:
     from utils.permissions import create_permission_checker
@@ -242,8 +244,11 @@ def create_activity_routes(db, get_current_user) -> dict:
             qty, amt = 0.0, 0.0
             for it in s.get("items") or []:
                 if it.get("product_id") == product_id:
-                    qty += float(it.get("quantity") or 0)
-                    amt += float(it.get("total") or 0)
+                    # p583-003: legacy NaN/string item numbers — NaN rode
+                    # `or 0` (truthy) and round(NaN) 500'd the timeline;
+                    # a string raised ValueError.
+                    qty += _fz(it.get("quantity"))
+                    amt += _fz(it.get("total"))
             events.append({
                 "type": "sale",
                 "at": s.get("created_at", ""),
@@ -261,8 +266,8 @@ def create_activity_routes(db, get_current_user) -> dict:
             qty, amt = 0.0, 0.0
             for it in p.get("items") or []:
                 if it.get("product_id") == product_id:
-                    qty += float(it.get("quantity") or 0)
-                    amt += float(it.get("total") or it.get("cost") or 0)
+                    qty += _fz(it.get("quantity"))
+                    amt += _fz(it.get("total") or it.get("cost"))
             events.append({
                 "type": "purchase",
                 "at": p.get("created_at", ""),
@@ -281,8 +286,8 @@ def create_activity_routes(db, get_current_user) -> dict:
                 "type": "price_change",
                 "at": ph.get("created_at", ""),
                 "by": ph.get("changed_by", ""),
-                "summary": f"تغيير السعر: {ph.get('old_price', 0)} ← {ph.get('new_price', 0)}",
-                "amount": ph.get("new_price"),
+                "summary": f"تغيير السعر: {_fz(ph.get('old_price')):g} ← {_fz(ph.get('new_price')):g}",
+                "amount": _fz(ph.get("new_price")),
                 "ref": ph.get("id"),
                 "status": "",
             })

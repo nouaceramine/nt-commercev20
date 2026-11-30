@@ -544,7 +544,13 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
             {"$match": low_stock_filter()},
             {"$project": {"_id": 0}}
         ]
-        return await db.products.aggregate(pipeline).to_list(1000)
+        products = await db.products.aggregate(pipeline).to_list(1000)
+        for product in products:
+            # P583-001: this aggregate endpoint bypassed the P576 sanitize
+            # chokepoints — one legacy inf/NaN-priced product below its
+            # threshold blinded the whole alert surface (strict-JSON 500).
+            sanitize_product_numbers(product)
+        return products
 
     # ── p169: Expiry report — lots approaching/past their expiry date ──
     @router.get("/expiring-report")
@@ -604,12 +610,16 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
                 "expiry_date": lot.get("expiry_date"),
                 "remaining_days": remaining,
                 "status": status,
-                "lot_quantity": qty,
-                "received_quantity": float(lot.get("quantity") or 0),
-                "purchase_price": float(product.get("purchase_price") or 0),
-                "retail_price": float(product.get("retail_price") or 0),
-                "stock_value": round(qty * float(product.get("purchase_price") or 0), 2),
-                "alert_days": int(lot.get("alert_days") if lot.get("alert_days") is not None else 30),
+                # P583-002: the NaN class was skipped accidentally (FEFO
+                # zeroes NaN received quantities); the +inf class WAS emitted
+                # raw (500) and a string alert_days crashed int(). Every
+                # emitted number is finite-clamped for the read payload.
+                "lot_quantity": finite_or_zero(qty),
+                "received_quantity": finite_or_zero(lot.get("quantity")),
+                "purchase_price": finite_or_zero(product.get("purchase_price")),
+                "retail_price": finite_or_zero(product.get("retail_price")),
+                "stock_value": round(finite_or_zero(qty) * finite_or_zero(product.get("purchase_price")), 2),
+                "alert_days": int(finite_or_zero(lot.get("alert_days"))) if lot.get("alert_days") is not None else 30,
             })
         rows.sort(key=lambda r: r["remaining_days"])
         summary = {
@@ -705,8 +715,12 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
                         now = datetime.now(timezone.utc).isoformat()
                         changed_by = admin.get("name", admin.get("email", ""))
                         for price_field in ("purchase_price", "wholesale_price", "retail_price", "super_wholesale_price"):
-                            old_price = float(product.get(price_field, 0) or 0)
-                            new_price = float(update_data.get(price_field, old_price) or 0)
+                            # P583-003: a legacy NaN/inf stored price is truthy
+                            # and survived `or 0` — the update then WROTE a new
+                            # price_history row with old_price/change_percent
+                            # = NaN (poison multiplication). Clamp both sides.
+                            old_price = finite_or_zero(product.get(price_field))
+                            new_price = finite_or_zero(update_data.get(price_field, old_price))
                             if new_price == old_price:
                                 continue
                             await db.price_history.insert_one({

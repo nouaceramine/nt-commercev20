@@ -5,6 +5,7 @@ from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 from typing import Optional, List
 from datetime import datetime, timezone, timedelta
+from utils.money import finite_or_zero as _fz  # p583-004
 import uuid
 import logging
 
@@ -94,10 +95,12 @@ def create_utility_routes(db, require_tenant, get_tenant_admin, PriceHistoryResp
                     "supplier_id": purchase.get("supplier_id"),
                     "supplier_name": supplier.get("name") if supplier else "",
                     "supplier_phone": supplier.get("phone") if supplier else "",
-                    "quantity": item_data.get("quantity", 0),
-                    "unit_price": item_data.get("unit_price", 0),
-                    "total": item_data.get("total", 0),
-                    "purchase_total": purchase.get("total", 0),
+                    # p583-004: legacy-poisoned item numbers must not blind
+                    # the product's commercial record (strict-JSON 500)
+                    "quantity": _fz(item_data.get("quantity")),
+                    "unit_price": _fz(item_data.get("unit_price")),
+                    "total": _fz(item_data.get("total")),
+                    "purchase_total": _fz(purchase.get("total")),
                     "payment_status": purchase.get("payment_status", ""),
                     "notes": purchase.get("notes", "")
                 })
@@ -131,11 +134,12 @@ def create_utility_routes(db, require_tenant, get_tenant_admin, PriceHistoryResp
                     "id": sale.get("id"),
                     "date": sale.get("created_at"),
                     "customer_name": customer.get("name") if customer else (_language_ar := "زبون عابر"),
-                    "quantity": item_data.get("quantity", 0),
-                    "unit_price": item_data.get("unit_price", 0),
-                    "discount": item_data.get("discount", 0),
-                    "total": item_data.get("total", 0),
-                    "sale_total": sale.get("total", 0),
+                    # p583-004: same read-side doctrine on sales-history
+                    "quantity": _fz(item_data.get("quantity")),
+                    "unit_price": _fz(item_data.get("unit_price")),
+                    "discount": _fz(item_data.get("discount")),
+                    "total": _fz(item_data.get("total")),
+                    "sale_total": _fz(sale.get("total")),
                     "payment_type": sale.get("payment_type", "cash")
                 })
 

@@ -6,6 +6,7 @@ customer-facing sale price. See the report §3.3 (هوامش أسعار لكل �
 """
 from fastapi import APIRouter, HTTPException, Depends, Query
 from pydantic import BaseModel
+import math  # p583-006
 from typing import Optional
 import logging
 import uuid
@@ -30,7 +31,12 @@ def _validate_rule(data: MarginRuleIn):
         raise HTTPException(status_code=400, detail="فئة الخدمة غير صالحة")
     if data.margin_type not in ("percent", "fixed"):
         raise HTTPException(status_code=400, detail="نوع الهامش يجب أن يكون percent أو fixed")
-    if data.value is None or data.value <= 0:
+    # p583-006: every comparison against NaN is False — a NaN value passed
+    # all three walls, was STORED (write-then-crash 500), and blinded the
+    # rule lists. Explicit finite wall first.
+    if data.value is None or not math.isfinite(data.value):
+        raise HTTPException(status_code=400, detail="قيمة الهامش يجب أن تكون رقمًا منتهيًا")
+    if data.value <= 0:
         raise HTTPException(status_code=400, detail="قيمة الهامش يجب أن تكون أكبر من صفر")
     if data.margin_type == "percent" and data.value > 100:
         raise HTTPException(status_code=400, detail="نسبة الهامش لا يمكن أن تتجاوز 100%")

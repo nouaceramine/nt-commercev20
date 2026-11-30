@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional, List
 from datetime import datetime, timezone
 import math
+from utils.money import FINITE_BAND, finite_or_zero as _fz  # p583-005
 import uuid
 
 
@@ -475,6 +476,9 @@ def create_defective_routes(db, get_current_user, get_tenant_admin) -> dict:
         returned = await db.supplier_returns.count_documents({})
         disposed = await db.disposal_records.count_documents({})
         cost_agg = await db.defective_goods.aggregate([
+            # P583-005: P581-001/P582-003 doctrine — one legacy NaN total_cost
+            # NaN'd the whole aggregate (500). Band the $sum, clamp the read.
+            {"$match": {"total_cost": FINITE_BAND}},
             {"$group": {"_id": None, "total": {"$sum": "$total_cost"}}}
         ]).to_list(1)
         return {
@@ -483,7 +487,7 @@ def create_defective_routes(db, get_current_user, get_tenant_admin) -> dict:
             "confirmed_defective": confirmed,
             "total_returns": returned,
             "total_disposals": disposed,
-            "total_cost": cost_agg[0]["total"] if cost_agg else 0,
+            "total_cost": _fz(cost_agg[0]["total"]) if cost_agg else 0,
         }
 
     return router
