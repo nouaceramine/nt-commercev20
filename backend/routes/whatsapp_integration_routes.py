@@ -237,8 +237,20 @@ def create_whatsapp_integration_routes(db, get_current_user, get_tenant_admin, r
         mode = request.query_params.get("hub.mode")
         token = request.query_params.get("hub.verify_token")
         challenge = request.query_params.get("hub.challenge")
+        # p585-004: ANY token used to pass verification, and int(challenge)
+        # 500'd on a non-numeric challenge. Verify against the env token when
+        # configured, else a configured tenant's whatsapp_config verify token.
         if mode == "subscribe" and token:
-            return int(challenge) if challenge else ""
+            env_token = os.environ.get("WHATSAPP_VERIFY_TOKEN", "")
+            verified = bool(env_token) and token == env_token
+            if not verified:
+                from routes.whatsapp_routes import find_config_by_verify_token
+                verified = bool(await find_config_by_verify_token(db, token))
+            if verified:
+                try:
+                    return int(challenge)
+                except (TypeError, ValueError):
+                    raise HTTPException(status_code=403, detail="Invalid challenge")
         raise HTTPException(status_code=403, detail="Forbidden")
 
     @router.get("/logs")

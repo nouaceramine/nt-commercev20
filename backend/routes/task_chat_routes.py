@@ -3,7 +3,7 @@ Task Management & Internal Chat Routes
 Collections: tasks, task_comments, chat_rooms, chat_messages
 """
 from fastapi import APIRouter, HTTPException, Depends, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional
 from datetime import datetime, timezone
 import math
@@ -16,10 +16,12 @@ def create_task_routes(db, get_current_user, get_tenant_admin) -> dict:
     router = APIRouter(prefix="/tasks", tags=["tasks"])
 
     class TaskCreate(BaseModel):
-        title_ar: str
-        title_fr: str = ""
-        description_ar: str = ""
-        description_fr: str = ""
+        # p585-005: unbounded titles/descriptions grew documents toward the
+        # 16MB BSON cap (the P578-007 class).
+        title_ar: str = Field(max_length=300)
+        title_fr: str = Field(default="", max_length=300)
+        description_ar: str = Field(default="", max_length=5000)
+        description_fr: str = Field(default="", max_length=5000)
         task_type: str = "general"
         priority: str = "medium"
         due_date: Optional[str] = None
@@ -112,6 +114,13 @@ def create_task_routes(db, get_current_user, get_tenant_admin) -> dict:
         clean = {k: v for k, v in data.items() if k in _TASK_UPDATABLE}
         if "title_ar" in clean and not (clean["title_ar"] or "").strip():
             raise HTTPException(status_code=400, detail="عنوان المهمة مطلوب")
+        # p585-005: same caps as POST — the raw-dict PUT bypassed them.
+        for key in ("title_ar", "title_fr"):
+            if key in clean and len(str(clean[key])) > 300:
+                raise HTTPException(status_code=400, detail="العنوان طويل جداً")
+        for key in ("description_ar", "description_fr"):
+            if key in clean and len(str(clean[key])) > 5000:
+                raise HTTPException(status_code=400, detail="الوصف طويل جداً")
         if "status" in clean and clean["status"] not in _TASK_STATUSES:
             raise HTTPException(status_code=400, detail="حالة غير صالحة")
         if "priority" in clean and clean["priority"] not in _TASK_PRIORITIES:

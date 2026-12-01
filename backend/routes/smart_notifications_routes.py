@@ -1,7 +1,7 @@
 """
 Smart Notifications Routes — robot alerts view over the unified notifications store (channel=smart).
 """
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from typing import Optional
 from datetime import datetime, timezone
 
@@ -15,7 +15,7 @@ def create_smart_notifications_routes(db, main_db, get_current_user) -> dict:
     async def get_notifications(
         severity: Optional[str] = None,
         read: Optional[bool] = None,
-        limit: int = 50,
+        limit: int = Query(50, ge=1, le=200),  # p585-003: negative limits crashed pymongo (500)
         user: dict = Depends(block_cashier)  # p531
     ):
         query = {"channel": "smart"}

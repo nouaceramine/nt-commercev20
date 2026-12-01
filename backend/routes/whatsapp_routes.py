@@ -2,8 +2,8 @@
 WhatsApp Business API Integration Routes
 Handles incoming/outgoing WhatsApp messages for accounting tasks
 """
-from fastapi import APIRouter, HTTPException, Depends, Request
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException, Depends, Request, Query
+from pydantic import BaseModel, Field
 from typing import Optional, List
 from datetime import datetime, timezone
 import uuid
@@ -66,6 +66,25 @@ def parse_whatsapp_command(text: str) -> dict:
         return {"command": "unknown", "args": text, "raw": text}
 
     return {"command": command, "args": args, "raw": text}
+
+
+async def find_config_by_verify_token(db, token):
+    """p585-004: look up a webhook verify token. The webhook proxy falls back
+    to main_db where tenant configs never live — scan per-tenant DBs too, so
+    Meta verification can actually succeed for a configured tenant."""
+    cfg = await db.whatsapp_config.find_one({"verify_token": token}, {"_id": 0})
+    if cfg:
+        return cfg
+    from config.database import client, main_db
+    tenants = await main_db.saas_tenants.find(
+        {"is_active": {"$ne": False}}, {"_id": 0, "id": 1, "db_name": 1}).to_list(500)
+    for t in tenants:
+        dbn = t.get("db_name") or "tenant_" + t["id"].replace("-", "_")
+        cfg = await client[dbn].whatsapp_config.find_one(
+            {"verify_token": token}, {"_id": 0})
+        if cfg:
+            return cfg
+    return None
 
 
 async def resolve_tenant_by_phone_id(phone_number_id: str):
@@ -198,10 +217,15 @@ def create_whatsapp_routes(db, get_current_user) -> dict:
         token = params.get("hub.verify_token")
         challenge = params.get("hub.challenge")
 
-        # Find config with this verify token
-        config = await db.whatsapp_config.find_one({"verify_token": token})
+        # p585-004: tenant configs live in per-tenant DBs, not the fallback
+        # proxy DB — a CORRECT token used to fail verification (403), and
+        # int(challenge) 500'd on a non-numeric challenge.
+        config = await find_config_by_verify_token(db, token) if token else None
         if mode == "subscribe" and config:
-            return int(challenge) if challenge else 0
+            try:
+                return int(challenge)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=403, detail="Invalid challenge")
         raise HTTPException(status_code=403, detail="Verification failed")
 
     @router.post("/webhook")
@@ -264,7 +288,7 @@ def create_whatsapp_routes(db, get_current_user) -> dict:
 
     @router.get("/messages")
     async def get_messages(
-        limit: int = 50,
+        limit: int = Query(50, ge=1, le=200),  # p585-003: negative limits crashed pymongo (500)
         direction: Optional[str] = None,
         current_user: dict = Depends(block_cashier)  # p531,
     ):
@@ -309,10 +333,12 @@ def create_whatsapp_routes(db, get_current_user) -> dict:
 
     # ── Message templates (قوالب الرسائل) ──
     class TemplateBody(BaseModel):
-        name: str
-        category: str = "general"
-        body: str
-        variables: List[str] = []
+        # p585-005: unbounded name/body/variables grew documents toward the
+        # 16MB BSON cap (the P578-007 / P577-009 class).
+        name: str = Field(max_length=200)
+        category: str = Field(default="general", max_length=50)
+        body: str = Field(max_length=2000)
+        variables: List[str] = Field(default=[], max_length=20)
         is_active: bool = True
 
     @router.get("/templates")

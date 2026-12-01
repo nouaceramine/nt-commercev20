@@ -7,6 +7,8 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from utils.sale_sanitize import finite_or_zero
+
 
 def create_commissions_routes(db, get_current_user) -> dict:
     from utils.permissions import create_permission_checker
@@ -107,6 +109,12 @@ def create_commissions_routes(db, get_current_user) -> dict:
         if dq:
             q["created_at"] = dq
         items = await db.commissions.find(q, {"_id": 0}).sort("created_at", -1).to_list(limit)
+        # p585-006: one legacy NaN amount blinded the whole ledger via
+        # strict-JSON 500 (the P584-002 read-path class). Sanitize on read;
+        # write paths stay walled.
+        for it in items:
+            if "amount" in it:
+                it["amount"] = finite_or_zero(it["amount"])
         return {"total": len(items), "items": items}
 
     @router.get("/report")
@@ -124,7 +132,9 @@ def create_commissions_routes(db, get_current_user) -> dict:
             b = row["_id"]["beneficiary"] or "—"
             st = row["_id"]["status"]
             entry = out.setdefault(b, {"beneficiary": b, "pending": 0.0, "paid": 0.0, "cancelled": 0.0, "count": 0})
-            entry[st if st in ("pending", "paid", "cancelled") else "pending"] = round(row["amount"], 2)
+            # p585-006: a legacy NaN row made the $sum NaN and the whole
+            # report 500'd on strict JSON. Clamp to a finite number.
+            entry[st if st in ("pending", "paid", "cancelled") else "pending"] = round(finite_or_zero(row["amount"]), 2)
             entry["count"] += row["count"]
         return {"items": sorted(out.values(), key=lambda x: -(x["pending"] + x["paid"]))}
 

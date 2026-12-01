@@ -16,7 +16,8 @@ def create_push_notification_routes(db, get_current_user, get_tenant_admin, requ
     router = APIRouter(prefix="/push", tags=["push-notifications"])
 
     class PushSubscription(BaseModel):
-        endpoint: str
+        # p585-005: unbounded endpoint grew documents (the P578-007 class).
+        endpoint: str = Field(max_length=2000)
         keys: dict
 
     class PushNotificationRequest(BaseModel):

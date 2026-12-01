@@ -204,6 +204,12 @@ def create_payroll_routes(db, get_current_user, get_tenant_admin, require_tenant
         p = await db.payslips.find_one({"id": payslip_id}, {"_id": 0})
         if not p:
             raise HTTPException(status_code=404, detail="القسيمة غير موجودة")
+        # p585-001: P578-001 sanitized the LIST but not this drill-down — one
+        # legacy NaN payslip 500'd the detail view (the P584-002/003 class).
+        for k in ("base_salary", "commission", "crm_commission", "advances",
+                  "net_salary", "total_sales", "commission_rate"):
+            if k in p:
+                p[k] = finite_or_zero(p[k])
         return p
 
     # ── Pay a draft payslip ──

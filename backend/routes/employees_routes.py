@@ -230,17 +230,21 @@ def create_employees_routes(db, get_current_user, get_tenant_admin, require_tena
                 alert_settings = {"discount_threshold_percent": 80, "debt_threshold_percent": 80, "enable_discount_alert": True, "enable_debt_alert": True}
             if emp.get("max_discount_percent", 0) > 0 and alert_settings.get("enable_discount_alert", True):
                 sales = await db.sales.find({"employee_id": emp_id, "created_at": {"$gte": month_start.isoformat()}}).to_list(1000)
-                total_disc = sum(s.get("discount", 0) for s in sales)
-                total_s = sum(s.get("subtotal", 0) for s in sales)
+                # p585-002: raw sums crashed on string-typed legacy rows (500)
+                # and NaN collapsed `pct >= threshold` False — a REAL breach
+                # was silently suppressed (the P579-002 comparison-collapse
+                # class). Sanitize every operand (P578-001 doctrine).
+                total_disc = sum(_f0(s.get("discount", 0)) for s in sales)
+                total_s = sum(_f0(s.get("subtotal", 0)) for s in sales)
                 if total_s > 0:
                     pct = (total_disc / total_s) * 100
-                    mx = emp.get("max_discount_percent", 0)
+                    mx = _f0(emp.get("max_discount_percent", 0))
                     if pct >= (mx * alert_settings.get("discount_threshold_percent", 80) / 100):
                         alerts.append({"type": "discount_limit", "severity": "high" if pct >= mx else "warning", "employee_id": emp_id, "employee_name": emp_name, "current_value": round(pct, 2), "max_value": mx})
             if emp.get("max_debt_amount", 0) > 0 and alert_settings.get("enable_debt_alert", True):
                 debts = await db.debts.find({"created_by": emp_id, "paid": False}).to_list(1000)
-                total_debt = sum(d.get("remaining_amount", 0) for d in debts)
-                mx = emp.get("max_debt_amount", 0)
+                total_debt = sum(_f0(d.get("remaining_amount", 0)) for d in debts)  # p585-002
+                mx = _f0(emp.get("max_debt_amount", 0))
                 if total_debt >= (mx * alert_settings.get("debt_threshold_percent", 80) / 100):
                     alerts.append({"type": "debt_limit", "severity": "high" if total_debt >= mx else "warning", "employee_id": emp_id, "employee_name": emp_name, "current_value": total_debt, "max_value": mx})
         return alerts
