@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import Optional, List
 
 from fastapi import APIRouter, HTTPException, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
@@ -45,7 +45,8 @@ def create_digital_services_routes(db, main_db, get_current_user, get_tenant_adm
         product_id: str
         target_phone: str = ""
         payment_method: str = "wallet"
-        quantity: int = 1
+        # p589-006: uncapped quantity — price x 10**307 raised OverflowError (500)
+        quantity: int = Field(1, ge=1, le=1000)
 
     class DepositBody(BaseModel):
         amount: float
@@ -312,6 +313,15 @@ def create_digital_services_routes(db, main_db, get_current_user, get_tenant_adm
         if not product:
             raise HTTPException(status_code=404, detail="المنتج غير موجود")
         amount = product["price"] * data.quantity
+        # p589-006: a legacy-poisoned product price (pre-p506 data) made amount
+        # NaN/Inf — fail closed with a truthful 400, never a phantom order
+        try:
+            _amount_f = float(amount)
+        except (TypeError, ValueError, OverflowError):
+            _amount_f = float("nan")
+        if not math.isfinite(_amount_f):
+            raise HTTPException(status_code=400, detail="سعر المنتج غير صالح")
+        amount = _amount_f
         # p549-006: atomic counter — count+1 duplicated DIG- numbers under races
         from services.code_generator import next_code as _next_code
         order_number = await _next_code(db, "digital_orders", "DIG-", 6,
@@ -401,7 +411,9 @@ def create_digital_services_routes(db, main_db, get_current_user, get_tenant_adm
             query["user_id"] = user.get("id")
         if status:
             query["status"] = status
-        return await db.digital_orders.find(query, {"_id": 0}).sort("created_at", -1).to_list(500)
+        rows = await db.digital_orders.find(query, {"_id": 0}).sort("created_at", -1).to_list(500)
+        from utils.money import sanitize_finite_tree as _sft  # p589-004
+        return _sft(rows)
 
     @router.get("/orders/{order_id}/codes")
     async def get_order_codes(order_id: str, user: dict = Depends(block_cashier)):
@@ -490,6 +502,9 @@ def create_digital_services_routes(db, main_db, get_current_user, get_tenant_adm
     async def wallet_deposit(data: DepositBody, user: dict = Depends(block_cashier)):
         if not math.isfinite(data.amount) or data.amount <= 0:
             raise HTTPException(status_code=400, detail="المبلغ غير صالح")
+        if data.amount > 1e8:
+            # p589-005: ceiling — uncapped deposits overflowed the balance to +Inf
+            raise HTTPException(status_code=400, detail="المبلغ يتجاوز الحد المسموح")
         await _get_wallet(user.get("id"))
         # p549-005: atomic read-modify-write — the old read-then-$inc broke the
         # ledger chain (two concurrent deposits both logged before=X/after=X+amt)
@@ -603,14 +618,16 @@ def create_digital_services_routes(db, main_db, get_current_user, get_tenant_adm
             if snap is None:
                 snap = product_cost.get(o.get("product_id"), 0)
             return snap * o.get("quantity", 1)
-        revenue = sum(o.get("amount", 0) for o in orders)
-        cost = sum(_line_cost(o) for o in orders)
+        # p589-004: one legacy NaN order used to NaN the whole report
+        from utils.money import finite_or_zero as _fz
+        revenue = sum(_fz(o.get("amount")) for o in orders)
+        cost = sum(_fz(_line_cost(o)) for o in orders)
         by_product = {}
         for o in orders:
             bp = by_product.setdefault(o.get("product_name", ""), {"orders": 0, "revenue": 0, "cost": 0})
             bp["orders"] += o.get("quantity", 1)
-            bp["revenue"] += o.get("amount", 0)
-            bp["cost"] += _line_cost(o)
+            bp["revenue"] += _fz(o.get("amount"))
+            bp["cost"] += _fz(_line_cost(o))
         for v in by_product.values():
             v["profit"] = v["revenue"] - v["cost"]
         pending = await db.digital_orders.count_documents({"status": "PENDING"})

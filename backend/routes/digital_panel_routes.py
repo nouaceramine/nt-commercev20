@@ -141,7 +141,9 @@ def create_digital_panel_routes(db, main_db, require_tenant, get_tenant_admin) -
     # ============================================================
     @router.get("/resellers")
     async def list_resellers(user: dict = Depends(block_cashier)):
-        return await db.resellers.find({}, {"_id": 0}).sort("created_at", -1).to_list(1000)
+        rows = await db.resellers.find({}, {"_id": 0}).sort("created_at", -1).to_list(1000)
+        from utils.money import sanitize_finite_tree as _sft  # p589-004
+        return _sft(rows)
 
     @router.post("/resellers", status_code=201)
     async def create_reseller(payload: dict, user: dict = Depends(block_cashier)):
@@ -203,6 +205,10 @@ def create_digital_panel_routes(db, main_db, require_tenant, get_tenant_admin) -
         amount = _to_float(payload.get("amount"))
         if txn_type not in ("credit", "debit") or amount <= 0:
             raise HTTPException(status_code=400, detail="نوع أو مبلغ غير صالح")
+        if amount > 1e8:
+            # p589-005: ceiling — two max-float credits overflowed the reseller
+            # balance to +Inf (unlimited purchase power) and blinded the list
+            raise HTTPException(status_code=400, detail="المبلغ يتجاوز الحد المسموح")
         new_balance, txn = await _move_reseller_balance(
             reseller_id, txn_type, amount,
             payload.get("reason") or ("شحن رصيد" if txn_type == "credit" else "سحب رصيد"),
@@ -214,6 +220,10 @@ def create_digital_panel_routes(db, main_db, require_tenant, get_tenant_admin) -
         reseller = await db.resellers.find_one({"id": reseller_id}, {"_id": 0})
         if not reseller:
             raise HTTPException(status_code=404, detail="الموزّع غير موجود")
+        _bal = reseller.get("balance", 0)
+        if isinstance(_bal, float) and not math.isfinite(_bal):
+            # p589-005: never move money against a poisoned ledger (P587-002)
+            raise HTTPException(status_code=409, detail="رصيد الموزّع تالف — راجع الدعم")
         if txn_type == "debit":
             updated = await db.resellers.find_one_and_update(
                 {"id": reseller_id, "balance": {"$gte": amount}},
@@ -318,6 +328,8 @@ def create_digital_panel_routes(db, main_db, require_tenant, get_tenant_admin) -
         if customer_id:
             query["customer_id"] = customer_id
         subs = await db.digital_subscriptions.find(query, {"_id": 0}).sort("created_at", -1).to_list(2000)
+        from utils.money import sanitize_finite_tree as _sft  # p589-004
+        subs = [_sft(s) for s in subs]
         for s in subs:
             s["status"] = _sub_status(s.get("end_date"))
         if status:
@@ -330,11 +342,12 @@ def create_digital_panel_routes(db, main_db, require_tenant, get_tenant_admin) -
         horizon = now + timedelta(days=max(0, days))
         subs = await db.digital_subscriptions.find({}, {"_id": 0}).to_list(2000)
         out = []
+        from utils.money import sanitize_finite_tree as _sft  # p589-004
         for s in subs:
             end = _parse_dt(s.get("end_date"))
             if now <= end <= horizon:
                 s["status"] = _sub_status(s.get("end_date"))
-                out.append(s)
+                out.append(_sft(s))
         out.sort(key=lambda x: x.get("end_date") or "")
         return out
 
@@ -343,6 +356,8 @@ def create_digital_panel_routes(db, main_db, require_tenant, get_tenant_admin) -
         sub = await db.digital_subscriptions.find_one({"id": sub_id}, {"_id": 0})
         if not sub:
             raise HTTPException(status_code=404, detail="الاشتراك غير موجود")
+        from utils.money import sanitize_finite_tree as _sft  # p589-004
+        sub = _sft(sub)
         sub["status"] = _sub_status(sub.get("end_date"))
         return sub
 
@@ -680,6 +695,10 @@ def create_digital_panel_routes(db, main_db, require_tenant, get_tenant_admin) -
         amount = _to_float(payload.get("amount"))
         if amount <= 0:
             raise HTTPException(status_code=400, detail="المبلغ يجب أن يكون أكبر من صفر")
+        if amount > 1e8:
+            # p589-005: ceiling — two max-float topups overflowed the prepaid
+            # asset to +Inf and drove the funding cash box to -Inf (measured)
+            raise HTTPException(status_code=400, detail="المبلغ يتجاوز الحد المسموح")
         pm = payload.get("payment_method") or "cash"
         now = datetime.now(timezone.utc).isoformat()
         topup_id = str(uuid.uuid4())

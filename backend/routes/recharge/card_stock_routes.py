@@ -39,10 +39,12 @@ def build_card_stock_router(db, main_db=None, require_tenant=None, get_tenant_ad
         kind: str = "scratch_card"        # scratch_card | idoom_card | other_card
         operator: str = "other"           # mobilis | djezzy | ooredoo | idoom | other
         name: str
-        denomination: float = Field(default=0, ge=0)   # face value
-        sell_price: float = Field(default=0, ge=0)
-        quantity: float = Field(default=0, ge=0)       # opening stock (no cash movement)
-        unit_cost: float = Field(default=0, ge=0)      # opening stock unit cost
+        # p589-002: bare ge=0 passes +Inf (inf >= 0 is True) — one poisoned
+        # doc used to blind GET /cards/stock forever (raw sums -> strict-JSON 500)
+        denomination: float = Field(default=0, ge=0, le=1e9, allow_inf_nan=False)   # face value
+        sell_price: float = Field(default=0, ge=0, le=1e9, allow_inf_nan=False)
+        quantity: float = Field(default=0, ge=0, le=1e7, allow_inf_nan=False)       # opening stock (no cash movement)
+        unit_cost: float = Field(default=0, ge=0, le=1e9, allow_inf_nan=False)      # opening stock unit cost
 
     class CardTypeUpdate(BaseModel):
         kind: Optional[str] = None
@@ -71,8 +73,16 @@ def build_card_stock_router(db, main_db=None, require_tenant=None, get_tenant_ad
     @router.get("/cards/stock")
     async def list_card_stock(user: dict = Depends(require_tenant)):
         items = await db.card_stock.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
-        total_qty = sum(float(i.get("quantity", 0) or 0) for i in items)
-        stock_value = round(sum(float(i.get("quantity", 0) or 0) * float(i.get("unit_cost", 0) or 0) for i in items), 2)
+        # p589-004: one legacy-poisoned doc (NaN/Inf written before the walls)
+        # used to blind the whole list — sanitize on read (P587 doctrine)
+        from utils.money import finite_or_zero as _fz, sanitize_finite_tree as _sft
+        items = [_sft(i) for i in items]
+        total_qty = sum(_fz(i.get("quantity")) for i in items)
+        stock_value = round(sum(_fz(i.get("quantity")) * _fz(i.get("unit_cost")) for i in items), 2)
+        if not math.isfinite(total_qty):
+            total_qty = 0
+        if not math.isfinite(stock_value):
+            stock_value = 0
         return {"items": items, "total_quantity": total_qty, "stock_value": stock_value}
 
     # ============ CARD TYPES CRUD ============
@@ -119,8 +129,15 @@ def build_card_stock_router(db, main_db=None, require_tenant=None, get_tenant_ad
             if not update["name"]:
                 raise HTTPException(status_code=400, detail="اسم البطاقة مطلوب")
         for _num_field in ("denomination", "sell_price"):
-            if _num_field in update and float(update[_num_field]) < 0:
-                raise HTTPException(status_code=400, detail="القيم السالبة غير مقبولة")
+            if _num_field in update:
+                # p589-002: the bare `< 0` check passed NaN/+Inf into the document
+                try:
+                    _fv = float(update[_num_field])
+                except (TypeError, ValueError):
+                    raise HTTPException(status_code=400, detail="قيمة رقمية غير صالحة")
+                if not math.isfinite(_fv) or _fv < 0 or _fv > 1e9:
+                    raise HTTPException(status_code=400, detail="القيمة الرقمية خارج النطاق المسموح")
+                update[_num_field] = _fv
         update["updated_at"] = datetime.now(timezone.utc).isoformat()
         res = await db.card_stock.update_one({"id": card_id}, {"$set": update})
         if res.matched_count == 0:
@@ -155,11 +172,19 @@ def build_card_stock_router(db, main_db=None, require_tenant=None, get_tenant_ad
         # stock += NaN poisons the card — silent asset corruption.
         if not math.isfinite(qty) or qty <= 0:
             raise HTTPException(status_code=400, detail="الكمية يجب أن تكون أكبر من صفر")
+        if qty > 1e6:
+            raise HTTPException(status_code=400, detail="الكمية تتجاوز الحد المسموح")
         if not math.isfinite(cost) or cost < 0:
             raise HTTPException(status_code=400, detail="سعر الشراء غير صالح")
+        if cost > 1e9:
+            raise HTTPException(status_code=400, detail="سعر الشراء يتجاوز الحد المسموح")
 
         now = datetime.now(timezone.utc).isoformat()
         total = round(qty * cost, 2)
+        # p589-001: finite inputs still OVERFLOW to inf in the product — an inf
+        # total used to $inc the cash box to -inf (measured at baseline)
+        if not math.isfinite(total):
+            raise HTTPException(status_code=400, detail="الإجمالي خارج النطاق المسموح")
         purchase_id = str(uuid.uuid4())
         result = None
 
@@ -252,6 +277,8 @@ def build_card_stock_router(db, main_db=None, require_tenant=None, get_tenant_ad
         # p555-001: NaN slips past `qty <= 0` and $inc poisons the stock forever
         if not math.isfinite(qty) or qty <= 0:
             raise HTTPException(status_code=400, detail="الكمية يجب أن تكون أكبر من صفر")
+        if qty > 1e6:
+            raise HTTPException(status_code=400, detail="الكمية تتجاوز الحد المسموح")
 
         # p492: validate the money/debt counterpart BEFORE claiming stock — a ghost
         # cash box recorded a "paid" sale with no cash, and a ghost customer
@@ -278,10 +305,13 @@ def build_card_stock_router(db, main_db=None, require_tenant=None, get_tenant_ad
         now = datetime.now(timezone.utc).isoformat()
         unit_cost = float(card.get("unit_cost", 0) or 0)
         sell_price = float(payload.sell_price) if payload.sell_price else float(card.get("sell_price") or card.get("denomination") or 0)
-        if not math.isfinite(sell_price) or sell_price <= 0:  # p555-001: NaN/Inf wall
+        if not math.isfinite(sell_price) or sell_price <= 0 or sell_price > 1e9:  # p555-001 + p589-001 ceiling
             await db.card_stock.update_one({"id": payload.card_id}, {"$inc": {"quantity": qty}})
-            raise HTTPException(status_code=400, detail="أدخل سعر بيع صالحًا")
+            raise HTTPException(status_code=400, detail="أدخل سعر بيع صالحًا ضمن النطاق")
         total = round(sell_price * qty, 2)
+        if not math.isfinite(total):  # p589-001: overflow guard (finite x finite -> inf)
+            await db.card_stock.update_one({"id": payload.card_id}, {"$inc": {"quantity": qty}})
+            raise HTTPException(status_code=400, detail="الإجمالي خارج النطاق المسموح")
         profit = round((sell_price - unit_cost) * qty, 2)
         is_credit = payload.payment_method == "credit"
 

@@ -1,6 +1,6 @@
 """Delivery wilayas reference + tenant system settings."""
 from fastapi import APIRouter, HTTPException, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 def build_delivery_settings_router(db, require_tenant, get_tenant_admin):
@@ -103,8 +103,10 @@ def build_delivery_settings_router(db, require_tenant, get_tenant_admin):
     # ============ SYSTEM SETTINGS ============
 
     class SystemSettingsUpdate(BaseModel):
-        cash_difference_threshold: float = 1000  # حد التنبيه للعجز/الفائض
-        low_stock_threshold: int = 10  # حد المخزون المنخفض
+        # p589-007: bare floats accept NaN — a stored NaN blinded the settings
+        # read (strict-JSON 500) and silently killed the cash-difference alert
+        cash_difference_threshold: float = Field(1000, ge=0, le=1e12, allow_inf_nan=False)  # حد التنبيه للعجز/الفائض
+        low_stock_threshold: int = Field(10, ge=0, le=10000000)  # حد المخزون المنخفض
         currency_symbol: str = "دج"
         business_name: str = "NT"
 

@@ -72,10 +72,14 @@ def build_core_router(db, main_db, require_tenant, get_tenant_admin, RECHARGE_CO
         start_date = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
 
         # Total by operator
+        # p589-004: FINITE_BAND before the sums — one legacy NaN recharge
+        # used to NaN the whole aggregate (strict-JSON 500)
+        from utils.money import FINITE_BAND as _FINITE_BAND
         pipeline = [
             {"$match": {"created_at": {"$gte": start_date},
                         # p555-005: failed (wallet-refunded) recharges are not revenue
-                        "status": {"$ne": "failed"}}},
+                        "status": {"$ne": "failed"},
+                        "amount": _FINITE_BAND, "profit": _FINITE_BAND}},
             {"$group": {
                 "_id": "$operator",
                 "count": {"$sum": 1},
@@ -88,7 +92,8 @@ def build_core_router(db, main_db, require_tenant, get_tenant_admin, RECHARGE_CO
         # Today's stats
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         today_stats = await db.recharges.aggregate([
-            {"$match": {"created_at": {"$gte": today}, "status": {"$ne": "failed"}}},  # p555-005
+            {"$match": {"created_at": {"$gte": today}, "status": {"$ne": "failed"},  # p555-005
+                        "amount": _FINITE_BAND, "profit": _FINITE_BAND}},  # p589-004
             {"$group": {
                 "_id": None,
                 "count": {"$sum": 1},

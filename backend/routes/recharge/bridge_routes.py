@@ -188,6 +188,7 @@ def build_bridge_router(db, main_db, require_tenant, get_tenant_admin, get_tenan
         task_id: str,
         body: BridgeTaskResult,
         tenant_db=Depends(verify_bridge),
+        x_tenant_id: Optional[str] = Header(None, alias="X-Tenant-ID"),
     ):
         """Bridge reports the outcome of a recharge task.
         Idempotent: calling again with the same terminal status returns early.
@@ -224,16 +225,24 @@ def build_bridge_router(db, main_db, require_tenant, get_tenant_admin, get_tenan
         # If failed → compensate tenant wallet (credit back cost) — only once, guarded above
         if body.status == "failed" and recharge:
             from services.wallet_service import credit_wallet
-            # entity_id and wallet_txn_id stored on recharge doc at creation time (reliable)
-            entity_id = recharge.get("entity_id", "") or task_doc.get("entity_id", "")
+            # p589-008: entity falls back to the VERIFIED X-Tenant-ID — legacy
+            # recharge docs (pre entity_id era) used to skip the refund silently
+            # and TERMINALLY (no refund_pending -> the recovery robot never
+            # retried; the debit was lost for good — measured end-to-end).
+            entity_id = (recharge.get("entity_id", "") or task_doc.get("entity_id", "")
+                         or (x_tenant_id or ""))
             wallet_txn_id = recharge.get("wallet_txn_id", "") or task_doc.get("wallet_txn_id", recharge_id)
             cost = recharge.get("cost", 0)
-            if cost > 0 and entity_id:
+            cost_ok = isinstance(cost, (int, float)) and not isinstance(cost, bool) \
+                and math.isfinite(cost) and cost > 0
+            refunded = False
+            if cost_ok and entity_id:
                 try:
                     await credit_wallet(
                         main_db, entity_id, cost, "recharge_refund", wallet_txn_id,
                         f"استرجاع شحن فاشل {recharge.get('code', recharge_id)}", "bridge",
                     )
+                    refunded = True
                 except Exception:
                     logger.exception("Bridge: failed to compensate wallet for recharge %s", recharge_id)
                 try:
@@ -244,6 +253,19 @@ def build_bridge_router(db, main_db, require_tenant, get_tenant_admin, get_tenan
                     )
                 except Exception:
                     logger.exception("Bridge: failed to reverse commission for recharge %s", recharge_id)
+            if not refunded and (cost_ok or wallet_txn_id):
+                # p589-008: hand the compensation to the recovery robot's
+                # guaranteed-retry net (refund_pending two-pass doctrine) and
+                # backfill the fields it needs — never lose money silently.
+                try:
+                    await tenant_db.mobile_recharge_tasks.update_one(
+                        {"id": task_id},
+                        {"$set": {"refund_pending": True,
+                                  "entity_id": entity_id,
+                                  "wallet_txn_id": wallet_txn_id}},
+                    )
+                except Exception:
+                    logger.exception("Bridge: failed to flag refund_pending for task %s", task_id)
 
         return {"ok": True, "task_id": task_id, "status": body.status}
 

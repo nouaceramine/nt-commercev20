@@ -42,7 +42,8 @@ def build_sim_router(db, main_db=None, require_tenant=None, get_tenant_admin=Non
     @router.get("/sim/slots")
     async def get_sim_slots(admin: dict = Depends(get_tenant_admin)):
         """Get all SIM slots with their balances"""
-        return await _seed_default_slots()
+        from utils.money import sanitize_finite_tree as _sft  # p589-004
+        return _sft(await _seed_default_slots())
 
     @router.put("/sim/slots/{slot_id}")
     async def update_sim_slot(slot_id: int, slot_data: dict, admin: dict = Depends(get_tenant_admin)):
@@ -74,9 +75,15 @@ def build_sim_router(db, main_db=None, require_tenant=None, get_tenant_admin=Non
         if not math.isfinite(balance_data.balance):  # p555-001: NaN/Inf wall
             raise HTTPException(status_code=400, detail="الرصيد غير صالح")
 
-        # Get current slot
+        # Get current slot — p589-011: a missing slot used to return 200 and
+        # write a GHOST balance-log line for a slot that never changed
         slot = await db.sim_slots.find_one({"slot_id": slot_id})
-        old_balance = slot.get("balance", 0) if slot else 0
+        if not slot:
+            raise HTTPException(status_code=404, detail="الشريحة غير موجودة")
+        old_balance = slot.get("balance", 0)
+        if not isinstance(old_balance, (int, float)) or isinstance(old_balance, bool) or not math.isfinite(old_balance):
+            # p589-003: refuse to derive a NaN change row from a poisoned balance
+            raise HTTPException(status_code=409, detail="رصيد الشريحة الحالي تالف — راجع الدعم")
 
         await db.sim_slots.update_one(
             {"slot_id": slot_id},
@@ -102,7 +109,8 @@ def build_sim_router(db, main_db=None, require_tenant=None, get_tenant_admin=Non
     async def get_sim_balance_logs(slot_id: int, admin: dict = Depends(get_tenant_admin)):
         """Get balance change history for a SIM slot"""
         logs = await db.sim_balance_logs.find({"slot_id": slot_id}, {"_id": 0}).sort("created_at", -1).to_list(50)
-        return logs
+        from utils.money import sanitize_finite_tree as _sft  # p589-004
+        return _sft(logs)
 
     # ============ p165: POS balances (flexy wallet + SIM slots) ============
 
@@ -114,14 +122,17 @@ def build_sim_router(db, main_db=None, require_tenant=None, get_tenant_admin=Non
         seeding lived only in GET /sim/slots — a fresh tenant saw an empty SIM
         tab. Seed here too (idempotent)."""
         slots = await _seed_default_slots()
-        sim_total = round(sum(float(s.get("balance", 0) or 0) for s in slots), 2)
-        bonus_total = round(sum(float(s.get("bonus_balance", 0) or 0) for s in slots), 2)
+        # p589-004: sanitize legacy poison on read instead of NaN-ing the sums
+        from utils.money import finite_or_zero as _fz, sanitize_finite_tree as _sft
+        slots = [_sft(s) for s in slots]
+        sim_total = round(sum(_fz(s.get("balance")) for s in slots), 2)
+        bonus_total = round(sum(_fz(s.get("bonus_balance")) for s in slots), 2)
         wallet_balance = 0.0
         try:
             if main_db is not None:
                 entity_id = user.get("tenant_id") or user.get("id", "")
                 w = await main_db.wallets.find_one({"entity_id": entity_id}, {"_id": 0, "balance": 1})
-                wallet_balance = round(float((w or {}).get("balance", 0) or 0), 2)
+                wallet_balance = round(_fz((w or {}).get("balance")), 2)
         except Exception:
             wallet_balance = 0.0
         return {
@@ -170,11 +181,17 @@ def build_sim_router(db, main_db=None, require_tenant=None, get_tenant_admin=Non
         qty = int(qty_raw)
         if qty <= 0:
             raise HTTPException(status_code=400, detail="الكمية يجب أن تكون أكبر من صفر")
+        if qty > 100000:
+            raise HTTPException(status_code=400, detail="الكمية تتجاوز الحد المسموح")
         if cost < 0:
             raise HTTPException(status_code=400, detail="سعر الشراء غير صالح")
+        if cost > 1e9:
+            raise HTTPException(status_code=400, detail="سعر الشراء يتجاوز الحد المسموح")
 
         now = datetime.now(timezone.utc).isoformat()
         total = round(qty * cost, 2)
+        if not math.isfinite(total):  # p589-001: overflow guard
+            raise HTTPException(status_code=400, detail="الإجمالي خارج النطاق المسموح")
         result = None
 
         from config.database import client as _client
@@ -240,9 +257,16 @@ def build_sim_router(db, main_db=None, require_tenant=None, get_tenant_admin=Non
         amount = float(payload.amount or 0)
         if not math.isfinite(amount) or amount <= 0:  # p555-001: NaN/Inf wall
             raise HTTPException(status_code=400, detail="المبلغ يجب أن يكون أكبر من صفر")
+        if amount > 1e8:  # p589-005: ceiling (overflow class)
+            raise HTTPException(status_code=400, detail="المبلغ يتجاوز الحد المسموح")
         slot = await db.sim_slots.find_one({"slot_id": slot_id}, {"_id": 0})
         if not slot:
             raise HTTPException(status_code=404, detail="الشريحة غير موجودة")
+        # p589-003: fail closed on a legacy-poisoned balance — the old flow took
+        # the money (cash box debited) while the slot stayed NaN forever
+        _cur = slot.get("balance", 0)
+        if isinstance(_cur, float) and not math.isfinite(_cur):
+            raise HTTPException(status_code=409, detail="رصيد الشريحة الحالي تالف — راجع الدعم")
 
         now = datetime.now(timezone.utc).isoformat()
         # p492: the money leg never validated the cash box — a ghost
@@ -304,8 +328,25 @@ def build_sim_router(db, main_db=None, require_tenant=None, get_tenant_admin=Non
         amount = float(payload.amount or 0)
         if not math.isfinite(amount) or amount <= 0:  # p555-001: NaN/Inf wall
             raise HTTPException(status_code=400, detail="المبلغ يجب أن يكون أكبر من صفر")
+        if amount > 1e8:  # p589-005: ceiling
+            raise HTTPException(status_code=400, detail="المبلغ يتجاوز الحد المسموح")
         if payload.from_kind not in ("slot", "wallet") or payload.to_kind not in ("slot", "wallet"):
             raise HTTPException(status_code=400, detail="نوع الطرف غير صالح")
+        # p589-003: fail closed BEFORE any money moves when a slot side carries
+        # a legacy-poisoned balance — the old flow debited the source and the
+        # NaN destination absorbed the credit into nothing (measured: 1200->900)
+        if payload.from_kind == "slot":
+            _src = await db.sim_slots.find_one({"slot_id": payload.from_slot_id}, {"_id": 0, "balance": 1})
+            if not _src:
+                raise HTTPException(status_code=404, detail="الشريحة المصدر غير موجودة")
+            if isinstance(_src.get("balance"), float) and not math.isfinite(_src["balance"]):
+                raise HTTPException(status_code=409, detail="رصيد الشريحة المصدر تالف — راجع الدعم")
+        if payload.to_kind == "slot":
+            _dst = await db.sim_slots.find_one({"slot_id": payload.to_slot_id}, {"_id": 0, "balance": 1})
+            if not _dst:
+                raise HTTPException(status_code=404, detail="الشريحة الوجهة غير موجودة")
+            if isinstance(_dst.get("balance"), float) and not math.isfinite(_dst["balance"]):
+                raise HTTPException(status_code=409, detail="رصيد الشريحة الوجهة تالف — راجع الدعم")
         if payload.from_kind == payload.to_kind == "wallet":
             raise HTTPException(status_code=400, detail="لا يمكن التحويل من المحفظة إلى نفسها")
         if payload.from_kind == "slot" and payload.to_kind == "slot" and payload.from_slot_id == payload.to_slot_id:

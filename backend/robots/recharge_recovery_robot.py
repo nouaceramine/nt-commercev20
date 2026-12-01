@@ -13,6 +13,7 @@ This ensures a transient wallet error never leaves a task permanently uncompensa
 Runs every 5 minutes across all tenant databases.
 """
 import asyncio
+import math
 import uuid
 from datetime import datetime, timezone, timedelta
 import logging
@@ -79,7 +80,20 @@ class RechargeRecoveryRobot:
             logger.exception("RechargeRecoveryRobot: could not list databases")
             return self._summary(0, 0, 0)
 
-        for db_name in [d for d in db_names if d.startswith("tenant_")]:
+        # p589-009: the old startswith("tenant_") filter was blind to the
+        # whole nt_* db-name era (core/db_naming.resolve_db_name, p347) — every
+        # CURRENT tenant's stuck tasks were never recovered (production: 39/39
+        # tenants are nt_*). Authoritative scope: every tenant doc's db_name,
+        # plus legacy tenant_* databases.
+        try:
+            tenant_db_names = await self.main_db.saas_tenants.distinct("db_name")
+        except Exception:
+            logger.exception("RechargeRecoveryRobot: could not list tenant db_names")
+            tenant_db_names = []
+        _known = set(db_names)
+        scan = {d for d in db_names if d.startswith("tenant_")}
+        scan.update(d for d in tenant_db_names if d and d in _known)
+        for db_name in sorted(scan):
             tdb = self.client[db_name]
             r, f, rf = await self._process_tenant(tdb, now, pending_cutoff, failed_cutoff)
             reset_count  += r
@@ -207,7 +221,6 @@ class RechargeRecoveryRobot:
                 wallet_txn_id = task.get("wallet_txn_id", "")
                 operator_name = task.get("operator_name", task.get("operator", ""))
                 phone         = task.get("phone_number", "")
-                amount        = task.get("amount", 0)
 
                 if not entity_id or not wallet_txn_id:
                     # No wallet data stored — nothing to refund; clear the flag.
@@ -254,7 +267,7 @@ class RechargeRecoveryRobot:
 
                 try:
                     from services.wallet_service import credit_wallet
-                    refund_amount = await self._get_original_debit_amount(wallet_txn_id, amount)
+                    refund_amount = await self._resolve_refund_amount(tdb, task)
                     await credit_wallet(
                         self.main_db,
                         entity_id,
@@ -271,6 +284,20 @@ class RechargeRecoveryRobot:
                          "$unset": {"refund_claimed_at": "", "refund_claim_token": ""}},
                     )
                     refund_count += 1
+                except LookupError:
+                    # p589-010: fail closed — the original debit is unresolvable
+                    # (no txn, no recharge cost). Release the claim so the next
+                    # cycle retries; refund_pending stays True (never over-refund).
+                    await tdb.mobile_recharge_tasks.update_one(
+                        {"id": task_id, "refund_claim_token": claim_token},
+                        {"$unset": {"refund_claimed_at": "", "refund_claim_token": ""}},
+                    )
+                    logger.critical(
+                        "RechargeRecoveryRobot: REFUND BLOCKED for task %s — original "
+                        "debit unresolvable (no debit txn, no recharge cost). "
+                        "Manual reconciliation required.",
+                        task_id,
+                    )
                 except Exception:
                     # p562-002: release the claim so the next cycle retries at
                     # once; refund_pending stays True (crash-safe).
@@ -311,21 +338,57 @@ class RechargeRecoveryRobot:
             )
             return False
 
-    async def _get_original_debit_amount(self, wallet_txn_id: str, fallback_amount: float) -> float:
-        """Look up the original debit transaction to get the exact cost that was debited."""
-        try:
-            txn = await self.main_db.wallet_transactions.find_one(
-                {"reference_id": wallet_txn_id, "transaction_type": "debit"},
-                {"_id": 0, "amount": 1},
-            )
-            if txn and txn.get("amount"):
-                return float(txn["amount"])
-        except Exception:
-            logger.exception(
-                "RechargeRecoveryRobot: could not look up wallet txn %s; using fallback",
-                wallet_txn_id,
-            )
-        return fallback_amount
+    async def _resolve_refund_amount(self, tdb, task) -> float:
+        """p589-010: the exact refund = what was ACTUALLY debited. The old
+        fallback refunded the task's FACE amount when the debit txn was missing
+        — more than the cost ever taken (the platform commission became a gift;
+        money created from nothing — measured: +1000 on a 950 cost).
+
+        Resolution order: the original debit txn -> the linked recharge's cost
+        -> raise LookupError (the caller releases the claim and retries; the
+        refund is never guessed)."""
+        wallet_txn_id = task.get("wallet_txn_id", "")
+        if wallet_txn_id:
+            try:
+                txn = await self.main_db.wallet_transactions.find_one(
+                    {"reference_id": wallet_txn_id, "transaction_type": "debit"},
+                    {"_id": 0, "amount": 1},
+                )
+            except Exception:
+                logger.exception(
+                    "RechargeRecoveryRobot: could not look up wallet txn %s",
+                    wallet_txn_id,
+                )
+                txn = None
+            if txn and txn.get("amount") is not None:
+                try:
+                    amt = float(txn["amount"])
+                except (TypeError, ValueError):
+                    amt = float("nan")
+                if math.isfinite(amt) and amt > 0:
+                    return amt
+        recharge_id = task.get("recharge_id", "")
+        if recharge_id:
+            try:
+                doc = await tdb.recharges.find_one(
+                    {"id": recharge_id}, {"_id": 0, "cost": 1})
+            except Exception:
+                logger.exception(
+                    "RechargeRecoveryRobot: could not look up recharge %s",
+                    recharge_id,
+                )
+                doc = None
+            if doc and doc.get("cost") is not None:
+                try:
+                    cost = float(doc["cost"])
+                except (TypeError, ValueError):
+                    cost = float("nan")
+                if math.isfinite(cost) and cost > 0:
+                    return cost
+        raise LookupError(
+            "cannot resolve the original debit for task %s "
+            "(wallet_txn_id=%r, recharge_id=%r)"
+            % (task.get("id"), wallet_txn_id, recharge_id))
 
     def _summary(self, reset_count, failed_count, refund_count) -> dict:
         return {
