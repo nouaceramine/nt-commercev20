@@ -136,6 +136,13 @@ def create_supplier_tracking_routes(db, get_current_user, get_tenant_admin) -> d
             raise HTTPException(status_code=404, detail="المورد غير موجود")
         _validate_items(data.items)
         _validate_delivery_date(data.expected_delivery)
+        # p588-008: a ghost product_id used to be accepted here and then
+        # silently SKIPPED at receive — the order went "received" with zero
+        # stock moved. Refuse it at the door.
+        for _it in data.items:
+            _pid = _it.get("product_id") if isinstance(_it, dict) else None
+            if _pid and not await db.products.find_one({"id": _pid}, {"_id": 0, "id": 1}):
+                raise HTTPException(status_code=404, detail=f"المنتج غير موجود: {_pid}")
         # p493: atomic counter — count+1 raced concurrent creates and collided
         # after deletions
         from services.code_generator import next_code
@@ -236,17 +243,42 @@ def create_supplier_tracking_routes(db, get_current_user, get_tenant_admin) -> d
                                 session=_tx)
                             if not claim:
                                 raise _AlreadyReceived()
-                            for it in current.get("items", []):
-                                pid, qty = it.get("product_id"), float(it.get("quantity", 0) or 0)
+                            # p588-005: apply stock from the CLAIMED snapshot
+                            # (transaction-consistent), never from the stale
+                            # pre-transaction read.
+                            for it in claim.get("items", []):
+                                if not isinstance(it, dict):
+                                    continue
+                                pid = it.get("product_id")
+                                # p588-001: a legacy-poisoned line (NaN slips
+                                # past `qty <= 0` — NaN comparisons are False)
+                                # $inc'd the product stock to NaN and a truthy
+                                # NaN unit_price $set purchase_price to NaN.
+                                # Fail closed; raising aborts the claim too.
+                                try:
+                                    qty = float(it.get("quantity", 0) or 0)
+                                    uprice = float(it.get("unit_price", 0) or 0)
+                                except (TypeError, ValueError):
+                                    raise HTTPException(
+                                        status_code=400,
+                                        detail="بنود الطلبية تحمل قيماً غير صالحة (بيانات موروثة تالفة) — يلزم إصلاح البيانات")
+                                if not (math.isfinite(qty) and math.isfinite(uprice)):
+                                    raise HTTPException(
+                                        status_code=400,
+                                        detail="بنود الطلبية تحمل قيماً غير منتهية (بيانات موروثة تالفة) — يلزم إصلاح البيانات")
                                 if not pid or qty <= 0:
                                     continue
                                 product = await db.products.find_one({"id": pid}, {"_id": 0}, session=_tx)
                                 if not product:
-                                    continue
+                                    # p588-008: the silent skip used to mark
+                                    # the order received with zero stock.
+                                    raise HTTPException(
+                                        status_code=400,
+                                        detail=f"منتج الطلبية غير موجود: {pid} — يلزم إصلاح البيانات")
                                 field = "quantity" if "quantity" in product else "stock"
                                 upd = {"$inc": {field: qty}}
-                                if it.get("unit_price"):
-                                    upd["$set"] = {"purchase_price": float(it["unit_price"])}
+                                if uprice > 0:
+                                    upd["$set"] = {"purchase_price": uprice}
                                 await db.products.update_one({"id": pid}, upd, session=_tx)
                     break
                 except _AlreadyReceived:
@@ -261,7 +293,19 @@ def create_supplier_tracking_routes(db, get_current_user, get_tenant_admin) -> d
                 updates["status_history"] = (current.get("status_history") or []) + [
                     {"status": new_status, "at": now, "by": admin.get("name", "")}
                 ]
-            await db.supplier_goods_orders.update_one({"id": order_id}, {"$set": updates})
+            if "items" in updates:
+                # p588-005: claim the still-unreceived state atomically — a
+                # receive committing between the read above and this write
+                # used to leave stored items != applied stock (TOCTOU).
+                claimed = await db.supplier_goods_orders.find_one_and_update(
+                    {"id": order_id, "status": {"$ne": "received"}},
+                    {"$set": updates})
+                if not claimed:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="طلبية مستلمة لا يمكن تعديل بنودها")
+            else:
+                await db.supplier_goods_orders.update_one({"id": order_id}, {"$set": updates})
         return sanitize_finite_tree(await db.supplier_goods_orders.find_one({"id": order_id}, {"_id": 0}))  # p580-001
 
     @router.delete("/orders/{order_id}")

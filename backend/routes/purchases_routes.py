@@ -65,9 +65,18 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
         pid = product.get("id")
         # p171: canonical price field is retail_price; legacy selling_price payloads map onto it
         rp = item.get("retail_price") if item.get("retail_price") else item.get("selling_price")
-        if rp is not None and float(rp) > 0:
+        # p588-002: a legacy draft may carry retail_price=+Inf — `inf > 0` is
+        # True and used to write Inf onto the PRODUCT's sale price (plus an
+        # Inf price_history row). Only finite prices sync.
+        try:
+            rp_f = float(rp) if rp is not None else None
+        except (TypeError, ValueError):
+            rp_f = None
+        if rp_f is not None and not math.isfinite(rp_f):
+            rp_f = None
+        if rp_f is not None and rp_f > 0:
             old_rp = float(product.get("retail_price") or 0)
-            new_rp = float(rp)
+            new_rp = rp_f
             if new_rp != old_rp:
                 await db.products.update_one(
                     {"id": pid}, {"$set": {"retail_price": new_rp, "updated_at": now}}, session=session
@@ -86,7 +95,10 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
                     "reference": ref,
                     "created_at": now,
                 }, session=session)
-        exp = (item.get("expiry_date") or "").strip()
+        # p588-002: a non-string legacy expiry (e.g. int) crashed .strip()
+        # AFTER the claim and dead-locked the confirm in a persistent 500.
+        _exp_raw = item.get("expiry_date")
+        exp = _exp_raw.strip() if isinstance(_exp_raw, str) else ""
         if exp:
             # A purchase lot is part of the purchase effect, not an independent
             # notification. A stable id makes reconfirmation exactly once.
@@ -95,7 +107,14 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
                 "product_id": pid, "lot_number": ref, "id": {"$ne": lot_id},
                 "$or": [{"source": {"$exists": False}}, {"source": "purchase"}],
             }, session=session)
-            alert_days = item.get("alert_days") if item.get("alert_days") is not None else 30
+            # p588-002: a non-numeric legacy alert_days ("abc") crashed
+            # int() into the same persistent 500 — fall back to the default.
+            try:
+                alert_days = int(item.get("alert_days")) if item.get("alert_days") is not None else 30
+            except (TypeError, ValueError):
+                alert_days = 30
+            if not 0 <= alert_days <= 36500:
+                alert_days = 30
             await db.product_lots.update_one(
                 {"id": lot_id},
                 {
@@ -112,7 +131,10 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
 
     async def _reverse_item_extras(product, item: dict, ref: str, item_index: int = 0, session=None):
         """Reverse only purchase-created lots, preserving independent manual lots."""
-        exp = (item.get("expiry_date") or "").strip()
+        # p588-002: same non-string guard as _sync_item_extras — a poisoned
+        # expiry used to dead-lock reopen/delete in a persistent 500.
+        _exp_raw = item.get("expiry_date")
+        exp = _exp_raw.strip() if isinstance(_exp_raw, str) else ""
         if not exp:
             return
         pid = product.get("id")
@@ -181,15 +203,23 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
                     }, session=session)
                 await _sync_item_extras(product, item, ref, now, admin_name, item_index=item_index, session=session)
                 if old_quantity == 0 and qty > 0:
-                    await db.notifications.insert_one({
-                        "id": str(uuid.uuid4()), "type": "restock",
-                        # p581: uniq_unread_type_ref rejects a second null ref — a
-                        # multi-item restock purchase used to 500 mid-transaction.
-                        "reference_id": f"restock:{ref}:{pid}",
-                        "message_en": f"Product '{product.get('name_en')}' is back in stock!",
-                        "message_ar": f"المنتج '{product.get('name_ar')}' متوفر مرة أخرى!",
-                        "product_id": pid, "read": False, "created_at": now,
-                    }, session=session)
+                    # p588-004: insert_one died on uniq_unread_type_ref when a
+                    # purchase was confirmed, reopened (the unread notification
+                    # survives) and re-confirmed — DuplicateKeyError, 5
+                    # retries, then a persistent 500 with the purchase stuck
+                    # unconfirmable. Upsert on the unique key instead: the
+                    # unread notification is kept and the re-confirm succeeds.
+                    await db.notifications.update_one(
+                        {"type": "restock", "reference_id": f"restock:{ref}:{pid}",
+                         "read": False},
+                        {"$setOnInsert": {
+                            "id": str(uuid.uuid4()), "type": "restock",
+                            "reference_id": f"restock:{ref}:{pid}",
+                            "message_en": f"Product '{product.get('name_en')}' is back in stock!",
+                            "message_ar": f"المنتج '{product.get('name_ar')}' متوفر مرة أخرى!",
+                            "product_id": pid, "read": False, "created_at": now,
+                        }},
+                        upsert=True, session=session)
             else:
                 await _reverse_item_extras(product, item, ref, item_index=item_index, session=session)
         if price_changes:
@@ -211,6 +241,16 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
         paid = float(purchase_doc.get("paid_amount", 0) or 0)
         if paid > 0:
             method = purchase_doc.get("payment_method", "cash")
+            # p588-003: tenants provisioned before p68/p86 have no
+            # "personal"/"ecom_store" box — a paid purchase used to commit
+            # (201) with the mirror updated, a ghost transaction row and the
+            # accounting event, and ZERO money movement (P586-E2 doctrine:
+            # refuse — the money would vanish). Raising aborts the create /
+            # confirm transaction with every effect.
+            if not await db.cash_boxes.find_one({"id": method}, {"_id": 0, "id": 1}, session=session):
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"الصندوق '{method}' غير موجود لدى هذا المستأجر — راجع الدعم لتهيئة الصناديق")
             await db.cash_boxes.update_one(
                 {"id": method},
                 {"$inc": {"balance": -paid}, "$set": {"updated_at": purchase_doc.get("updated_at") or purchase_doc.get("created_at")}},
@@ -694,6 +734,14 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
                 )
                 if abs(payment_diff) > 1e-9:
                     method = purchase.get("payment_method", "cash")
+                    # p588-003: same ghost-box wall on the adjust path — a
+                    # legacy purchase whose method has no box used to adjust
+                    # the mirror and store a ghost transaction row with zero
+                    # money movement.
+                    if not await db.cash_boxes.find_one({"id": method}, {"_id": 0, "id": 1}, session=session):
+                        raise HTTPException(
+                            status_code=404,
+                            detail=f"الصندوق '{method}' غير موجود لدى هذا المستأجر — راجع الدعم لتهيئة الصناديق")
                     adjustment_id = str(uuid.uuid4())
                     await db.cash_boxes.update_one(
                         {"id": method}, {"$inc": {"balance": -payment_diff}, "$set": {"updated_at": now}},

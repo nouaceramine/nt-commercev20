@@ -97,6 +97,10 @@ def create_suppliers_routes(db, get_current_user, get_tenant_admin, require_tena
                 raise HTTPException(status_code=400, detail="اسم المورد مطلوب")
             update_data["name"] = nm[:255]
         if "family_id" in update_data:
+            # p588-007: a dict/list family_id ({"$ne": ""}) matched an
+            # arbitrary family and the DICT itself was stored as family_id.
+            if not isinstance(update_data["family_id"], str):
+                raise HTTPException(status_code=400, detail="معرّف عائلة الموردين غير صالح")
             if update_data["family_id"]:
                 family = await db.supplier_families.find_one({"id": update_data["family_id"]}, {"_id": 0, "name": 1})
                 if not family:

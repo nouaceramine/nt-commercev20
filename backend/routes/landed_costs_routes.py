@@ -261,13 +261,28 @@ def create_landed_costs_routes(db, get_current_user, get_tenant_admin) -> dict:
             lines = ((landed.get("allocation") or {}).get("lines")) or []
             expected = {ln.get("product_id"): ln.get("landed_unit_cost") for ln in lines}
             for pid, price in prev_costs.items():
+                # p588-009: legacy-poisoned prev_costs (NaN) used to be
+                # written straight back onto the product — the p580 wall
+                # covered only the apply side. Skip non-finite restore values.
+                try:
+                    price_f = float(price)
+                except (TypeError, ValueError):
+                    skipped += 1
+                    continue
+                if not math.isfinite(price_f):
+                    skipped += 1
+                    continue
                 prod = await db.products.find_one({"id": pid}, session=session)
                 if not prod:
                     skipped += 1
                     continue
                 current = float(prod.get("purchase_price", 0) or 0)
                 exp = expected.get(pid)
-                if exp is None or abs(current - float(exp)) > 0.01:
+                try:
+                    exp_f = float(exp) if exp is not None else None
+                except (TypeError, ValueError):
+                    exp_f = None
+                if exp_f is None or not math.isfinite(exp_f) or abs(current - exp_f) > 0.01:
                     # p552: the live price no longer equals what this document
                     # applied — a newer purchase/manual edit owns it now.
                     # Stale prev_costs must never stomp it.
@@ -275,11 +290,11 @@ def create_landed_costs_routes(db, get_current_user, get_tenant_admin) -> dict:
                     continue
                 await db.products.update_one(
                     {"id": pid},
-                    {"$set": {"purchase_price": float(price), "updated_at": now}},
+                    {"$set": {"purchase_price": price_f, "updated_at": now}},
                     session=session,
                 )
-                if abs(float(price) - current) > 1e-9:
-                    await _price_history(pid, prod, current, float(price),
+                if abs(price_f - current) > 1e-9:
+                    await _price_history(pid, prod, current, price_f,
                                          invoice, admin_name, now, session)
                 reverted += 1
         await db.purchases.update_one({"id": purchase_id}, {"$unset": {"landed": ""}}, session=session)

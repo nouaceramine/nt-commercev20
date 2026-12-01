@@ -80,7 +80,7 @@ def create_suppliers_routes(db, get_current_user):
         # p492: was any-authenticated-user hard delete with no guards — an agent
         # could delete a supplier that has purchases history or a prepaid
         # advance balance, orphaning both. Guards mirror delete_customer.
-        supplier = await db["suppliers"].find_one({"id": id}, {"_id": 0, "name": 1, "advance_balance": 1})
+        supplier = await db["suppliers"].find_one({"id": id}, {"_id": 0, "name": 1, "advance_balance": 1, "balance": 1})
         if not supplier:
             raise HTTPException(status_code=404, detail="المورد غير موجود")
         _raw_adv = supplier.get("advance_balance")
@@ -97,6 +97,21 @@ def create_suppliers_routes(db, get_current_user):
             raise HTTPException(
                 status_code=400,
                 detail=f"لا يمكن حذف '{supplier.get('name', '')}': له رصيد دفعات مسبقة قائم ({advance})",
+            )
+        # p588-006: the guard covered only the advance — a legacy supplier
+        # with a non-zero DEBT mirror (balance) but no purchase rows was
+        # deleted 200 and the debt evaporated (P563 doctrine); NaN bypassed
+        # the comparison entirely (P580-002 doctrine: fail closed).
+        _raw_bal = supplier.get("balance")
+        if isinstance(_raw_bal, float) and not math.isfinite(_raw_bal):
+            raise HTTPException(
+                status_code=409,
+                detail="رصيد المورد تالف (قيمة غير منتهية موروثة) — راجع الدعم لإصلاح البيانات",
+            )
+        if abs(float(_raw_bal or 0)) > 0.005:
+            raise HTTPException(
+                status_code=400,
+                detail=f"لا يمكن حذف '{supplier.get('name', '')}': له رصيد دين قائم ({_raw_bal})",
             )
         purchases_count = await db["purchases"].count_documents({"supplier_id": id})
         if purchases_count:
