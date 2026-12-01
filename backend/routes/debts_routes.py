@@ -8,7 +8,10 @@ p64: merge live customer/supplier balances as virtual debts so totals reflect re
 from fastapi import APIRouter, HTTPException, Depends
 from typing import Optional
 from datetime import datetime, timezone
+import math
 import uuid
+
+from utils.money import FINITE_BAND as _FINITE_BAND, finite_or_zero as _fz, sanitize_finite_tree as _sft  # p587
 
 
 def create_debts_routes(db, get_current_user, get_tenant_admin, require_tenant) -> dict:
@@ -74,6 +77,7 @@ def create_debts_routes(db, get_current_user, get_tenant_admin, require_tenant) 
             await db.debts.find(query, {"_id": 0}).sort("created_at", -1).to_list(1000)
         )
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        debts = _sft(debts)  # p587-009: one legacy NaN row blinded the list
         for debt in debts:
             if (
                 debt.get("due_date")
@@ -91,7 +95,9 @@ def create_debts_routes(db, get_current_user, get_tenant_admin, require_tenant) 
                 not party_type or party_type == "customer"
             ):
                 customers = await db.customers.find(
-                    {"balance": {"$gt": 0}},
+                    # p587-009: $gt:0 alone MATCHES +Inf — the virtual row then
+                    # carried inf into the response (strict-JSON 500)
+                    {"balance": {"$gt": 0, "$lte": _FINITE_BAND["$lte"]}},
                     {
                         "_id": 0,
                         "id": 1,
@@ -109,9 +115,9 @@ def create_debts_routes(db, get_current_user, get_tenant_admin, require_tenant) 
                             "party_type": "customer",
                             "party_id": c["id"],
                             "party_name": c.get("name", ""),
-                            "original_amount": c["balance"],
+                            "original_amount": _fz(c["balance"]),
                             "paid_amount": 0,
-                            "remaining_amount": c["balance"],
+                            "remaining_amount": _fz(c["balance"]),
                             "due_date": "",
                             "status": "pending",
                             "notes": "",
@@ -126,7 +132,7 @@ def create_debts_routes(db, get_current_user, get_tenant_admin, require_tenant) 
                 not party_type or party_type == "supplier"
             ):
                 suppliers = await db.suppliers.find(
-                    {"balance": {"$gt": 0}},
+                    {"balance": {"$gt": 0, "$lte": _FINITE_BAND["$lte"]}},
                     {
                         "_id": 0,
                         "id": 1,
@@ -144,9 +150,9 @@ def create_debts_routes(db, get_current_user, get_tenant_admin, require_tenant) 
                             "party_type": "supplier",
                             "party_id": s["id"],
                             "party_name": s.get("name", ""),
-                            "original_amount": s["balance"],
+                            "original_amount": _fz(s["balance"]),
                             "paid_amount": 0,
-                            "remaining_amount": s["balance"],
+                            "remaining_amount": _fz(s["balance"]),
                             "due_date": "",
                             "status": "pending",
                             "notes": "",
@@ -203,6 +209,11 @@ def create_debts_routes(db, get_current_user, get_tenant_admin, require_tenant) 
             if not party:
                 raise HTTPException(status_code=404, detail="Party not found")
             current_balance = party.get("balance", 0)
+            if not isinstance(current_balance, (int, float)) or not math.isfinite(current_balance):
+                # p587-002: NaN slips past EVERY comparison below — collecting
+                # real cash against a poisoned balance never extinguishes the
+                # debt. Fail closed (P580-002 doctrine).
+                raise HTTPException(status_code=409, detail="رصيد الطرف تالف (قيمة غير منتهية موروثة) — راجع الدعم لإصلاح البيانات")
             if current_balance <= 0:
                 raise HTTPException(status_code=400, detail="No outstanding balance")
             if p.amount > current_balance:
@@ -242,7 +253,14 @@ def create_debts_routes(db, get_current_user, get_tenant_admin, require_tenant) 
                             _party = await coll.find_one({"id": v_party_id}, session=_tx)
                             if not _party:
                                 raise HTTPException(status_code=404, detail="Party not found")
-                            _bal = float(_party.get("balance", 0) or 0)
+                            _bal_raw = _party.get("balance", 0)
+                            try:
+                                _bal = float(_bal_raw or 0)
+                            except (TypeError, ValueError):
+                                _bal = float("nan")
+                            if not math.isfinite(_bal):
+                                # p587-002: fail closed on legacy poison
+                                raise HTTPException(status_code=409, detail="رصيد الطرف تالف (قيمة غير منتهية موروثة) — راجع الدعم لإصلاح البيانات")
                             if _bal <= 0:
                                 raise HTTPException(status_code=400, detail="No outstanding balance")
                             if p.amount > _bal:
@@ -346,6 +364,11 @@ def create_debts_routes(db, get_current_user, get_tenant_admin, require_tenant) 
         debt = await db.debts.find_one({"id": debt_id})
         if not debt:
             raise HTTPException(status_code=404, detail="Debt not found")
+        _rem0 = debt.get("remaining_amount")
+        if not isinstance(_rem0, (int, float)) or not math.isfinite(_rem0):
+            # p587-002: NaN remaining made every guard False — cash moved
+            # while the debt stayed NaN forever
+            raise HTTPException(status_code=409, detail="رصيد الدين تالف (قيمة غير منتهية موروثة) — راجع الدعم لإصلاح البيانات")
         if p.amount > debt["remaining_amount"]:
             raise HTTPException(status_code=400, detail="Payment exceeds remaining")
         payment_id = str(uuid.uuid4())
@@ -374,6 +397,9 @@ def create_debts_routes(db, get_current_user, get_tenant_admin, require_tenant) 
                         debt = await db.debts.find_one({"id": debt_id}, session=_tx)
                         if not debt:
                             raise HTTPException(status_code=404, detail="Debt not found")
+                        _rem = debt.get("remaining_amount")
+                        if not isinstance(_rem, (int, float)) or not math.isfinite(_rem):
+                            raise HTTPException(status_code=409, detail="رصيد الدين تالف (قيمة غير منتهية موروثة) — راجع الدعم لإصلاح البيانات")
                         if p.amount > debt["remaining_amount"]:
                             raise HTTPException(status_code=400, detail="Payment exceeds remaining")
                         new_paid = debt["paid_amount"] + p.amount
@@ -471,10 +497,8 @@ def create_debts_routes(db, get_current_user, get_tenant_admin, require_tenant) 
             _debt = await db.debts.find_one({"id": debt_id}, {"_id": 0, "id": 1})
             if not _debt:
                 raise HTTPException(status_code=404, detail="Debt not found")
-        return (
-            await db.debt_payments.find({"debt_id": debt_id}, {"_id": 0})
-            .sort("created_at", -1)
-            .to_list(100)
-        )
+        rows = await db.debt_payments.find({"debt_id": debt_id}, {"_id": 0}) \
+            .sort("created_at", -1).to_list(100)
+        return _sft(rows)  # p587-009
 
     return router

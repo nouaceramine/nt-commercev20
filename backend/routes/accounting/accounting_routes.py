@@ -17,7 +17,7 @@ from services.accounting_auto import (
     ensure_accounts, _insert_entry, _line, BOX_ACCOUNT, box_account_code,
 )
 from services.code_generator import next_code
-from utils.money import FINITE_BAND as _FINITE_BAND, finite_or_zero as _fz  # p582
+from utils.money import FINITE_BAND as _FINITE_BAND, finite_or_zero as _fz, sanitize_finite_tree as _sft  # p582/p587
 from services.outbox import outbox_write
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
@@ -150,7 +150,7 @@ async def get_accounts(
         query["is_active"] = is_active
     
     accounts = await db.accounts.find(query, {"_id": 0}).sort("code", 1).to_list(500)
-    return accounts
+    return _sft(accounts)  # p587-006: one legacy NaN balance blinded the chart
 
 @router.post("/accounts", status_code=201)
 async def create_account(account: dict, user=Depends(require_finance)):
@@ -207,8 +207,9 @@ async def get_journal_entries(
     skip = (page - 1) * limit
     entries = await db.journal_entries.find(query, {"_id": 0}).sort("date", -1).skip(skip).limit(limit).to_list(limit)
     total = await db.journal_entries.count_documents(query)
-    
-    return {"items": entries, "total": total, "page": page, "limit": limit}
+
+    # p587-006: one legacy-poisoned line blinded the whole journal list
+    return {"items": _sft(entries), "total": total, "page": page, "limit": limit}
 
 @router.post("/journal-entries", status_code=201)
 async def create_journal_entry(entry: dict, user=Depends(require_finance)):
@@ -324,8 +325,8 @@ async def get_invoices(
     skip = (page - 1) * limit
     invoices = await db.invoices.find(query, {"_id": 0}).sort("issue_date", -1).skip(skip).limit(limit).to_list(limit)
     total = await db.invoices.count_documents(query)
-    
-    return {"items": invoices, "total": total, "page": page, "limit": limit}
+
+    return {"items": _sft(invoices), "total": total, "page": page, "limit": limit}  # p587-006
 
 @router.post("/invoices", status_code=201)
 async def create_invoice(invoice: dict, user=Depends(require_finance)):
@@ -522,8 +523,8 @@ async def get_payments(
     skip = (page - 1) * limit
     payments = await db.payments.find(query, {"_id": 0}).sort("payment_date", -1).skip(skip).limit(limit).to_list(limit)
     total = await db.payments.count_documents(query)
-    
-    return {"items": payments, "total": total, "page": page, "limit": limit}
+
+    return {"items": _sft(payments), "total": total, "page": page, "limit": limit}  # p587-006
 
 @router.post("/payments", status_code=201)
 async def create_payment(payment: dict, user=Depends(require_finance)):
@@ -535,6 +536,14 @@ async def create_payment(payment: dict, user=Depends(require_finance)):
         raise HTTPException(status_code=400, detail="نوع الدفعة غير صالح")
     amount = _money(payment.get("amount"), "مبلغ الدفعة")
     pay_date = _iso_date(payment.get("payment_date"), "تاريخ الدفعة")
+    # p587-001: the auto journal entry below is dated pay_date — a payment
+    # dated inside a CLOSED fiscal year used to mutate the locked books
+    # (the p209 guard covered only manual entries and approve). Reject it
+    # before the box, the document or the ledger move.
+    _yr = pay_date[:4]
+    if _yr in await _closed_fiscal_years(db):
+        raise HTTPException(status_code=403,
+                            detail=f"السنة المالية {_yr} مقفلة — لا يمكن تسجيل دفعة بتاريخ داخلها")
     method = (payment.get("payment_method") or "cash")
     method = method.strip() if isinstance(method, str) else ""
     if not await db.cash_boxes.find_one({"id": method}, {"_id": 0, "id": 1}):
@@ -683,8 +692,8 @@ async def get_expenses(
     skip = (page - 1) * limit
     expenses = await db.expenses.find(query, {"_id": 0}).sort("expense_date", -1).skip(skip).limit(limit).to_list(limit)
     total = await db.expenses.count_documents(query)
-    
-    return {"items": expenses, "total": total, "page": page, "limit": limit}
+
+    return {"items": _sft(expenses), "total": total, "page": page, "limit": limit}  # p587-006
 
 @router.post("/expenses", status_code=201)
 async def create_expense(expense: dict, user=Depends(require_finance)):

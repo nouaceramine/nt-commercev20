@@ -7,6 +7,8 @@ from pydantic import BaseModel
 from typing import Optional
 from datetime import datetime, timezone
 import math
+
+from utils.money import FINITE_BAND as _FINITE_BAND, finite_or_zero as _fz  # p587
 import uuid
 import logging
 
@@ -142,7 +144,8 @@ def create_tax_routes(db, get_current_user, block_cashier) -> dict:  # p524: cas
         sales_pipeline = [
             {"$match": {
                 "created_at": {"$gte": start_date, "$lte": end_date},
-                "status": {"$nin": _excluded}
+                "status": {"$nin": _excluded},
+                "total": _FINITE_BAND,  # p587-005: one poisoned sale NaN'd the report
             }},
             {"$group": {
                 "_id": None,
@@ -158,7 +161,8 @@ def create_tax_routes(db, get_current_user, block_cashier) -> dict:  # p524: cas
         purchases_pipeline = [
             {"$match": {
                 "created_at": {"$gte": start_date, "$lte": end_date},
-                "status": {"$ne": "cancelled"}
+                "status": {"$ne": "cancelled"},
+                "total": _FINITE_BAND,  # p587-005
             }},
             {"$group": {
                 "_id": None,
@@ -173,7 +177,8 @@ def create_tax_routes(db, get_current_user, block_cashier) -> dict:  # p524: cas
         # Get expenses data
         expenses_pipeline = [
             {"$match": {
-                "created_at": {"$gte": start_date, "$lte": end_date}
+                "created_at": {"$gte": start_date, "$lte": end_date},
+                "amount": _FINITE_BAND,  # p587-005
             }},
             {"$group": {
                 "_id": None,
@@ -184,13 +189,17 @@ def create_tax_routes(db, get_current_user, block_cashier) -> dict:  # p524: cas
         expenses_result = await db.expenses.aggregate(expenses_pipeline).to_list(1)
         expenses_data = expenses_result[0] if expenses_result else {"total_expenses": 0, "count": 0}
 
-        total_sales = sales_data.get("total_sales", 0)
-        total_purchases = purchases_data.get("total_purchases", 0)
-        total_expenses = expenses_data.get("total_expenses", 0)
+        total_sales = _fz(sales_data.get("total_sales"))
+        total_purchases = _fz(purchases_data.get("total_purchases"))
+        total_expenses = _fz(expenses_data.get("total_expenses"))  # p587-005
 
         # Get active VAT rate
         vat_rate = await db.tax_rates.find_one({"type": "vat", "is_active": True, "name": "VAT Standard"})
-        vat_pct = vat_rate["rate"] if vat_rate else 19
+        # p587-005: a legacy-poisoned stored rate NaN'd every figure
+        # downstream — fall back to the system default (P575-001 doctrine)
+        vat_pct = _fz(vat_rate.get("rate")) if vat_rate else 19
+        if vat_rate is not None and vat_pct == 0 and vat_rate.get("rate") is not None:
+            vat_pct = 19
 
         # Calculate VAT
         vat_collected = total_sales * (vat_pct / (100 + vat_pct))
@@ -202,12 +211,16 @@ def create_tax_routes(db, get_current_user, block_cashier) -> dict:  # p524: cas
 
         # Get income tax rate
         income_rate = await db.tax_rates.find_one({"type": "income", "is_active": True})
-        income_pct = income_rate["rate"] if income_rate else 26
+        income_pct = _fz(income_rate.get("rate")) if income_rate else 26
+        if income_rate is not None and income_pct == 0 and income_rate.get("rate") is not None:
+            income_pct = 26
         tax_amount = max(0, taxable_income * (income_pct / 100))
 
         # TAP calculation
         tap_rate = await db.tax_rates.find_one({"type": "professional", "is_active": True})
-        tap_pct = tap_rate["rate"] if tap_rate else 2
+        tap_pct = _fz(tap_rate.get("rate")) if tap_rate else 2
+        if tap_rate is not None and tap_pct == 0 and tap_rate.get("rate") is not None:
+            tap_pct = 2
         tap_amount = total_sales * (tap_pct / 100)
 
         report = {

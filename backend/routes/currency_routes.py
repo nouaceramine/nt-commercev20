@@ -10,6 +10,8 @@ import math
 import uuid
 import logging
 
+from utils.money import sanitize_finite_tree as _sft  # p587-008
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/currencies", tags=["Currencies"])
@@ -79,7 +81,7 @@ def create_currency_routes(db, get_current_user) -> dict:
                 except Exception:
                     pass  # concurrent seed lost the race — winner's row stands
             currencies = await db.currencies.find({}, {"_id": 0}).to_list(50)
-        return currencies
+        return _sft(currencies)  # p587-008: a legacy NaN rate blinded the list
 
     @router.put("/rates")
     async def update_exchange_rates(
@@ -180,9 +182,12 @@ def create_currency_routes(db, get_current_user) -> dict:
         current_user: dict = Depends(block_cashier),
     ):
         """Get exchange rate history for a currency"""
+        # p587-008: limit wall (P575-006 class) + sanitized rows
+        if limit < 1 or limit > 200:
+            raise HTTPException(status_code=400, detail="حدّ الصفوف غير صالح (1..200)")
         history = await db.currency_rate_history.find(
             {"code": code}, {"_id": 0}
         ).sort("created_at", -1).limit(limit).to_list(limit)
-        return history
+        return _sft(history)
 
     return router

@@ -228,7 +228,8 @@ def create_wallet_core_routes(main_db, get_current_user, get_super_admin, block_
 
     @router.get("/all")
     async def get_all_wallets(admin: dict = Depends(get_super_admin)):
-        return await main_db.wallets.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
+        rows = await main_db.wallets.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
+        return _sft(rows)  # p587-003: one legacy NaN wallet blinded the list
 
     @router.get("/stats")
     async def get_wallet_stats(user: dict = Depends(block_cashier)):
@@ -287,7 +288,8 @@ def create_wallet_core_routes(main_db, get_current_user, get_super_admin, block_
         query = {"entity_id": entity_id}
         if unread_only:
             query["read"] = False
-        return await main_db.wallet_alerts.find(query, {"_id": 0}).sort("created_at", -1).limit(100).to_list(100)
+        rows = await main_db.wallet_alerts.find(query, {"_id": 0}).sort("created_at", -1).limit(100).to_list(100)
+        return _sft(rows)  # p587-003
 
     @router.put("/alerts/{alert_id}/read")
     async def mark_alert_read(alert_id: str, user: dict = Depends(block_cashier)):

@@ -8,6 +8,7 @@ import uuid
 
 from services.code_generator import generate_code
 from services.wallet_service import PLATFORM_WALLET_ID
+from utils.money import sanitize_finite_tree as _sft  # p587-003
 
 
 def create_wallet_requests_routes(main_db, get_current_user, get_super_admin, block_cashier) -> dict:
@@ -111,7 +112,8 @@ def create_wallet_requests_routes(main_db, get_current_user, get_super_admin, bl
             query["entity_id"] = user.get("tenant_id", user.get("id", ""))
         if status:
             query["status"] = status
-        return await main_db.wallet_requests.find(query, {"_id": 0}).sort("created_at", -1).limit(200).to_list(200)
+        rows = await main_db.wallet_requests.find(query, {"_id": 0}).sort("created_at", -1).limit(200).to_list(200)
+        return _sft(rows)  # p587-003
 
     @router.post("/requests/{request_id}/approve")
     async def approve_wallet_request(request_id: str, admin: dict = Depends(get_super_admin)):

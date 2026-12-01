@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import uuid
 
 from services.wallet_service import enrich_transfers
+from utils.money import sanitize_finite_tree as _sft  # p587-003
 
 
 def create_wallet_transactions_routes(main_db, get_current_user, get_super_admin, block_cashier) -> dict:
@@ -41,7 +42,8 @@ def create_wallet_transactions_routes(main_db, get_current_user, get_super_admin
         query = {"wallet_id": wallet["id"]}
         if transaction_type:
             query["transaction_type"] = transaction_type
-        return await main_db.wallet_transactions.find(query, {"_id": 0}).sort("created_at", -1).limit(limit).to_list(limit)
+        rows = await main_db.wallet_transactions.find(query, {"_id": 0}).sort("created_at", -1).limit(limit).to_list(limit)
+        return _sft(rows)  # p587-003
 
     @router.get("/transactions/paginated")
     async def get_transactions_paginated(
@@ -59,7 +61,9 @@ def create_wallet_transactions_routes(main_db, get_current_user, get_super_admin
         query = {"wallet_id": wallet["id"]}
         if transaction_type:
             query["transaction_type"] = transaction_type
-        return await paginate(main_db.wallet_transactions, query, page, page_size)
+        result = await paginate(main_db.wallet_transactions, query, page, page_size)
+        result["items"] = _sft(result["items"])  # p587-003
+        return result
 
     @router.get("/transfers")
     async def get_transfers(
@@ -104,6 +108,7 @@ def create_wallet_transactions_routes(main_db, get_current_user, get_super_admin
         skip = max(0, (page - 1) * page_size)
         rows = await main_db.wallet_transfers.find(query, {"_id": 0}).sort("created_at", -1).skip(skip).limit(page_size).to_list(page_size)
         rows = await enrich_transfers(main_db, rows)
+        rows = _sft(rows)  # p587-003
         return {
             "items": rows,
             "total": total,

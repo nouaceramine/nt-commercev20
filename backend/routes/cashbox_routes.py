@@ -20,8 +20,10 @@ def create_cashbox_routes(db, get_current_user, get_tenant_admin, require_tenant
 
     @router.get("/cash-boxes")
     async def get_cash_boxes(admin: dict = Depends(require_permission("pos"))):
+        from utils.money import sanitize_finite_tree as _sft
         await init_cash_boxes()
-        return await db.cash_boxes.find({}, {"_id": 0}).to_list(100)
+        boxes = await db.cash_boxes.find({}, {"_id": 0}).to_list(100)
+        return _sft(boxes)  # p587-007: one legacy NaN balance blinded the page
 
     # ============ p167: custom cash boxes linked to workers ============
 
@@ -199,6 +201,11 @@ def create_cashbox_routes(db, get_current_user, get_tenant_admin, require_tenant
                         if not box:
                             raise HTTPException(status_code=404, detail="صندوق غير موجود")
                         old_balance = box.get("balance", 0)
+                        # p587-007: a legacy NaN balance committed the new
+                        # balance, stored a NaN ledger row and THEN 500'd the
+                        # response (write-then-crash) — fail closed first
+                        if not isinstance(old_balance, (int, float)) or not math.isfinite(old_balance):
+                            raise HTTPException(status_code=409, detail="رصيد الصندوق تالف (قيمة غير منتهية موروثة) — راجع الدعم لإصلاح البيانات")
                         await db.cash_boxes.update_one(
                             {"id": box_id},
                             {"$set": {"balance": new_balance, "updated_at": now}},
@@ -287,7 +294,9 @@ def create_cashbox_routes(db, get_current_user, get_tenant_admin, require_tenant
             query["cash_box_id"] = cash_box_id
         if type:
             query["type"] = type
+        from utils.money import sanitize_finite_tree as _sft
         transactions = await db.transactions.find(query, {"_id": 0}).sort("created_at", -1).to_list(1000)
+        transactions = _sft(transactions)  # p587-007
         cash_boxes = {b["id"]: b["name"] for b in await db.cash_boxes.find({}, {"_id": 0}).to_list(100)}
         for t in transactions:
             t["cash_box_name"] = cash_boxes.get(t.get("cash_box_id"), t.get("cash_box_id", ""))
@@ -306,7 +315,9 @@ def create_cashbox_routes(db, get_current_user, get_tenant_admin, require_tenant
             query["cash_box_id"] = cash_box_id
         if type:
             query["type"] = type
+        from utils.money import sanitize_finite_tree as _sft
         result = await paginate(db.transactions, query, page, page_size)
+        result["items"] = _sft(result["items"])  # p587-007
         cash_boxes = {b["id"]: b["name"] for b in await db.cash_boxes.find({}, {"_id": 0}).to_list(100)}
         for t in result["items"]:
             t["cash_box_name"] = cash_boxes.get(t.get("cash_box_id"), t.get("cash_box_id", ""))

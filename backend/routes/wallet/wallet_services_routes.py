@@ -76,7 +76,9 @@ def create_wallet_services_routes(main_db, get_current_user, block_cashier) -> d
         query = {}
         if active_only or user.get("role") != "super_admin":
             query["is_active"] = True
-        return await main_db.wallet_services.find(query, {"_id": 0}).sort("created_at", -1).to_list(500)
+        rows = await main_db.wallet_services.find(query, {"_id": 0}).sort("created_at", -1).to_list(500)
+        from utils.money import sanitize_finite_tree as _sft
+        return _sft(rows)  # p587-003
 
     @router.post("/services")
     async def create_service(data: dict, admin: dict = Depends(_super_admin)):
@@ -170,6 +172,8 @@ def create_wallet_services_routes(main_db, get_current_user, block_cashier) -> d
         query = {}
         if user.get("role") != "super_admin":
             query["entity_id"] = user.get("tenant_id", user.get("id", ""))
-        return await main_db.wallet_service_purchases.find(query, {"_id": 0}).sort("created_at", -1).limit(200).to_list(200)
+        rows = await main_db.wallet_service_purchases.find(query, {"_id": 0}).sort("created_at", -1).limit(200).to_list(200)
+        from utils.money import sanitize_finite_tree as _sft
+        return _sft(rows)  # p587-003
 
     return router

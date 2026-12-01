@@ -13,6 +13,8 @@ import logging
 
 from pymongo.errors import PyMongoError
 
+from utils.money import FINITE_BAND as _FINITE_BAND, finite_or_zero as _fz, sanitize_finite_tree as _sft  # p587
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/banking", tags=["Banking"])
@@ -59,7 +61,7 @@ def create_banking_routes(db, get_current_user) -> dict:
         tenant_id = current_user.get("tenant_id")
         query = {"tenant_id": tenant_id} if tenant_id else {}
         accounts = await db.bank_accounts.find(query, {"_id": 0}).to_list(50)
-        return accounts
+        return _sft(accounts)  # p587-004: one legacy NaN balance blinded the list
 
     @router.post("/accounts")
     async def create_bank_account(
@@ -127,6 +129,10 @@ def create_banking_routes(db, get_current_user) -> dict:
         current_user: dict = Depends(block_cashier),
     ):
         """Get bank transactions"""
+        # p587-008: limit wall (P575-006 class) — a negative limit hit the
+        # driver's quirk (500), an unbounded one read the whole collection
+        if limit < 1 or limit > 500:
+            raise HTTPException(status_code=400, detail="حدّ الصفوف غير صالح (1..500)")
         tenant_id = current_user.get("tenant_id")
         query = {"tenant_id": tenant_id} if tenant_id else {}
         if account_id:
@@ -134,7 +140,7 @@ def create_banking_routes(db, get_current_user) -> dict:
         transactions = await db.bank_transactions.find(
             query, {"_id": 0}
         ).sort("created_at", -1).limit(limit).to_list(limit)
-        return transactions
+        return _sft(transactions)  # p587-004
 
     @router.post("/transactions")
     async def create_transaction(
@@ -196,12 +202,14 @@ def create_banking_routes(db, get_current_user) -> dict:
         query = {"tenant_id": tenant_id} if tenant_id else {}
         accounts = await db.bank_accounts.find(query, {"_id": 0}).to_list(50)
 
-        total_balance = sum(a.get("current_balance", 0) for a in accounts)
+        # p587-004: python-sum over RAW balances NaN'd on one legacy doc
+        total_balance = sum(_fz(a.get("current_balance")) for a in accounts)
         active_accounts = sum(1 for a in accounts if a.get("is_active"))
 
         # Get recent transaction stats
         pipeline = [
-            {"$match": {**query}},
+            # p587-004: FINITE_BAND before $sum (P581-001 doctrine)
+            {"$match": {**query, "amount": _FINITE_BAND}},
             {"$group": {
                 "_id": "$type",
                 "total": {"$sum": "$amount"},
@@ -215,8 +223,8 @@ def create_banking_routes(db, get_current_user) -> dict:
             "total_accounts": len(accounts),
             "active_accounts": active_accounts,
             "total_balance": round(total_balance, 2),
-            "accounts": accounts,
-            "transaction_summary": tx_summary,
+            "accounts": _sft(accounts),  # p587-004
+            "transaction_summary": _sft(tx_summary),
         }
 
     @router.post("/reconcile")
@@ -234,6 +242,10 @@ def create_banking_routes(db, get_current_user) -> dict:
         if not math.isfinite(float(req.statement_balance)):
             raise HTTPException(status_code=400, detail="رصيد كشف الحساب غير صالح")
         system_balance = account.get("current_balance", 0)
+        # p587-004: a legacy-poisoned stored balance used to WRITE a NaN
+        # reconciliation row and then 500 AFTER the commit — fail closed first
+        if not isinstance(system_balance, (int, float)) or not math.isfinite(system_balance):
+            raise HTTPException(status_code=409, detail="رصيد الحساب تالف (قيمة غير منتهية موروثة) — راجع الدعم لإصلاح البيانات")
         difference = round(req.statement_balance - system_balance, 2)
 
         reconciliation = {
