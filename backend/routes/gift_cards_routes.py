@@ -14,12 +14,14 @@ Design decisions (documented):
 """
 from datetime import datetime, timezone
 from typing import Optional
+import re
 import secrets
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from utils.ids import new_id
+from utils.sale_sanitize import sanitize_gift_card_numbers, finite_or_zero  # P586
 
 CARD_STATUSES = ("active", "depleted", "disabled", "expired")
 TX_TYPES = ("issue", "topup", "redeem", "adjust")
@@ -28,14 +30,15 @@ TX_TYPES = ("issue", "topup", "redeem", "adjust")
 class IssueIn(BaseModel):
     balance: float = Field(gt=0, le=10_000_000)
     customer_id: Optional[str] = None
-    customer_name: str = ""
+    # P586-008: bounded payloads (P585-005 class)
+    customer_name: str = Field("", max_length=200)
     expires_at: Optional[str] = None  # ISO date; None = no expiry
-    notes: str = ""
+    notes: str = Field("", max_length=2000)
 
 
 class TopupIn(BaseModel):
     amount: float = Field(gt=0, le=10_000_000)
-    notes: str = ""
+    notes: str = Field("", max_length=2000)  # P586-008
 
 
 class RedeemIn(BaseModel):
@@ -138,13 +141,17 @@ def create_gift_cards_routes(db, get_current_user, get_tenant_admin, require_ten
                 raise HTTPException(status_code=400, detail="حالة غير معروفة")
             query["status"] = status
         if search:
-            query["$or"] = [{"code": {"$regex": search, "$options": "i"}},
-                            {"customer_name": {"$regex": search, "$options": "i"}}]
+            # P586-005: escape the needle — a raw "[" was a MongoServerError
+            safe = re.escape(search)
+            query["$or"] = [{"code": {"$regex": safe, "$options": "i"}},
+                            {"customer_name": {"$regex": safe, "$options": "i"}}]
         page = max(1, page)
         page_size = max(1, min(page_size, 200))
         total = await db.gift_cards.count_documents(query)
         items = await db.gift_cards.find(query, {"_id": 0}) \
             .sort("created_at", -1).skip((page - 1) * page_size).limit(page_size).to_list(page_size)
+        # P586-007: a legacy NaN balance must not blind the list
+        items = [sanitize_gift_card_numbers(i) for i in items]
         return {"items": items, "total": total, "page": page, "page_size": page_size}
 
     # ── Stats ──
@@ -154,8 +161,10 @@ def create_gift_cards_routes(db, get_current_user, get_tenant_admin, require_ten
             {"$group": {"_id": "$status", "n": {"$sum": 1},
                         "balance": {"$sum": "$balance"}, "issued": {"$sum": "$initial_balance"}}},
         ]).to_list(None)
-        by_status = {r["_id"]: {"count": r["n"], "balance": round(r["balance"], 2),
-                                "issued": round(r["issued"], 2)} for r in rows}
+        # P586-007: one legacy NaN balance poisons the whole group sum —
+        # clamp the aggregate (reads 0, never NaN -> strict-JSON 500)
+        by_status = {r["_id"]: {"count": r["n"], "balance": round(finite_or_zero(r["balance"]), 2),
+                                "issued": round(finite_or_zero(r["issued"]), 2)} for r in rows}
         outstanding = round(sum(v["balance"] for k, v in by_status.items()
                                 if k in ("active",)), 2)
         return {"by_status": by_status, "outstanding_liability": outstanding,
@@ -167,6 +176,7 @@ def create_gift_cards_routes(db, get_current_user, get_tenant_admin, require_ten
         card = await db.gift_cards.find_one({"code": code.strip().upper()}, {"_id": 0})
         if not card:
             raise HTTPException(status_code=404, detail="البطاقة غير موجودة")
+        card = sanitize_gift_card_numbers(card)  # P586-007
         card["status"] = _fresh_status(card)
         return {"code": card["code"], "balance": card["balance"], "status": card["status"],
                 "customer_name": card.get("customer_name", ""), "expires_at": card.get("expires_at")}

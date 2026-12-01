@@ -29,6 +29,11 @@ CUSTOMER_NUMBER_FIELDS = (
     "special_discount", "loyalty_points",
 )
 INSTALLMENT_NUMBER_FIELDS = ("amount", "principal_share", "interest_share")
+# P586: quotation & gift-card read surfaces (list/detail/stats/check) — the
+# same legacy-poison doctrine as the sale/customer surfaces (P577)
+QUOTE_NUMBER_FIELDS = ("subtotal", "discount", "total")
+QUOTE_ITEM_NUMBER_FIELDS = ("quantity", "price", "discount", "total")
+GIFT_CARD_NUMBER_FIELDS = ("balance", "initial_balance")
 
 
 def _clamp_fields(doc, fields):
@@ -57,3 +62,16 @@ def sanitize_customer_numbers(doc):
 
 def sanitize_installment_numbers(doc):
     return _clamp_fields(doc, INSTALLMENT_NUMBER_FIELDS)
+
+
+def sanitize_quotation_numbers(doc):
+    """In-place: clamp legacy non-finite floats on a quotation doc for READs."""
+    _clamp_fields(doc, QUOTE_NUMBER_FIELDS)
+    if isinstance(doc, dict):
+        for item in doc.get("items") or []:
+            _clamp_fields(item, QUOTE_ITEM_NUMBER_FIELDS)
+    return doc
+
+
+def sanitize_gift_card_numbers(doc):
+    return _clamp_fields(doc, GIFT_CARD_NUMBER_FIELDS)

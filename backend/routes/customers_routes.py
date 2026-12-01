@@ -314,7 +314,9 @@ def create_customers_routes(db, get_current_user, get_tenant_admin, require_tena
             updated["family_id"] = ""
         if not updated.get("family_name"):
             updated["family_name"] = ""
-        return updated
+        # P586-006: the mutation response is a READ surface too — a legacy
+        # NaN row used to 500 a name-only update AFTER the write committed
+        return sanitize_customer_numbers(updated)
 
     # ── Delete Customer ──
     @router.delete("/{customer_id}")

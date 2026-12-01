@@ -191,6 +191,19 @@ def create_sales_routes(db, get_current_user, get_tenant_admin, require_tenant) 
                             if payment_amount > current_remaining + 0.01:
                                 raise HTTPException(status_code=400,
                                                     detail=f"المبلغ يتجاوز المتبقي على الفاتورة ({current_remaining})")
+                            # P586-001: a payment without a REAL destination box
+                            # moved paid/remaining and the customer mirror but
+                            # credited NOTHING — the money vanished from every
+                            # ledger (the UI sends no cash_box_id when no box is
+                            # picked). p216 doctrine reaches this path too.
+                            cash_box_id = data.get("cash_box_id")
+                            if not cash_box_id:
+                                raise HTTPException(status_code=400,
+                                                    detail="يجب اختيار صندوق حقيقي لإيداع الدفعة")
+                            # p216 parity: the destination must be a REAL cash box
+                            box = await db.cash_boxes.find_one({"id": cash_box_id}, {"_id": 0, "id": 1}, session=_tx)
+                            if not box:
+                                raise HTTPException(status_code=400, detail="صندوق غير موجود — اختر صندوقاً من الصناديق المتوفرة")
                             new_paid = float(sale.get("paid_amount", 0)) + payment_amount
                             new_remaining = max(0.0, float(sale.get("total", 0)) - new_paid)
                             updates["paid_amount"] = new_paid
@@ -205,26 +218,38 @@ def create_sales_routes(db, get_current_user, get_tenant_admin, require_tenant) 
                             if cust_id:
                                 await adjust_customer_mirror(db, cust_id, balance=-payment_amount, total_debt=-payment_amount, session=_tx)  # p58
 
-                            cash_box_id = data.get("cash_box_id")
-                            if cash_box_id:
-                                # p216 parity: the destination must be a REAL cash box
-                                box = await db.cash_boxes.find_one({"id": cash_box_id}, {"_id": 0, "id": 1}, session=_tx)
-                                if not box:
-                                    raise HTTPException(status_code=400, detail="صندوق غير موجود — اختر صندوقاً من الصناديق المتوفرة")
-                                # p67/p508: log which box this additional payment used (resolved box)
-                                await db.sales.update_one({"id": sale_id}, {"$push": {"payments": {"amount": payment_amount, "method": cash_box_id, "cash_box_id": cash_box_id, "at": now}}}, session=_tx)
-                                await db.cash_boxes.update_one(
-                                    {"id": cash_box_id},
-                                    {"$inc": {"balance": payment_amount}, "$set": {"updated_at": now}},
-                                    session=_tx
-                                )
-                                await db.transactions.insert_one({
-                                    "id": str(uuid.uuid4()), "cash_box_id": cash_box_id,
-                                    "type": "income", "amount": payment_amount,
-                                    "description": f"دفعة إضافية - فاتورة {sale.get('invoice_number', '')}",
-                                    "reference_type": "sale_payment", "reference_id": sale_id,
-                                    "created_at": now, "created_by": user.get("name", "")
-                                }, session=_tx)
+                            # P586-002: every payment row carries a unique id and
+                            # emits customer.payment_received in the SAME
+                            # transaction — the auto journal (Dr box / Cr 411)
+                            # used to stay blind to additional payments while
+                            # the box balance moved (books/drawer divergence)
+                            _pay_id = str(uuid.uuid4())
+                            await db.sales.update_one({"id": sale_id}, {"$push": {"payments": {"id": _pay_id, "amount": payment_amount, "method": cash_box_id, "cash_box_id": cash_box_id, "at": now}}}, session=_tx)
+                            await db.cash_boxes.update_one(
+                                {"id": cash_box_id},
+                                {"$inc": {"balance": payment_amount}, "$set": {"updated_at": now}},
+                                session=_tx
+                            )
+                            await db.transactions.insert_one({
+                                "id": str(uuid.uuid4()), "cash_box_id": cash_box_id,
+                                "type": "income", "amount": payment_amount,
+                                "description": f"دفعة إضافية - فاتورة {sale.get('invoice_number', '')}",
+                                "reference_type": "sale_payment", "reference_id": sale_id,
+                                "created_at": now, "created_by": user.get("name", "")
+                            }, session=_tx)
+                            from services.outbox import outbox_write as _outbox_write
+                            from config.database import main_db as _main_db
+                            await _outbox_write(
+                                _main_db, "customer.payment_received",
+                                {"payment_id": _pay_id,
+                                 "customer_id": cust_id,
+                                 "customer_name": sale.get("customer_name", ""),
+                                 "amount": payment_amount,
+                                 "payment_method": cash_box_id,
+                                 "sale_id": sale_id,
+                                 "invoice_number": sale.get("invoice_number", "")},
+                                tenant_id=user.get("tenant_id") or "platform",
+                                source="sales_routes", session=_tx)
 
                         if updates:
                             await db.sales.update_one({"id": sale_id}, {"$set": updates}, session=_tx)
@@ -234,7 +259,9 @@ def create_sales_routes(db, get_current_user, get_tenant_admin, require_tenant) 
                     raise
                 await asyncio.sleep(0.02 * (2 ** _attempt))
         updated = await db.sales.find_one({"id": sale_id}, {"_id": 0})
-        return updated
+        # P586-006: the mutation response is a READ surface too — a legacy
+        # NaN row used to 500 a notes-only update AFTER the write committed
+        return sanitize_sale_numbers(updated)
 
     # ── Delete Sale (permission-gated, with audit log) ──
     @router.delete("/{sale_id}")
