@@ -740,6 +740,29 @@ def create_auth_users_routes(db, main_db, get_current_user, get_admin_user, get_
             pass
         return {"items": items, "email_provider": provider}
 
+    # p584: the 2FA management endpoints looked up main_db.users (platform
+    # users), db.users (the SAME handle — db is the main db here), and
+    # main_db.tenants (a collection that does not exist — the real one is
+    # saas_tenants). Tenant accounts were therefore never found: setup saved
+    # nothing silently, verify/disable 404'd, status always said disabled.
+    # The login 2FA gate reads the TENANT-DB user record (saas_tenants is only
+    # a legacy fallback), so these endpoints must target the same record.
+    async def _find_2fa_account(current_user: dict):
+        """Return (record, collection) for the account the login 2FA gate reads."""
+        u = await main_db.users.find_one({"id": current_user["id"]}, {"_id": 0})
+        if u:
+            return u, main_db.users
+        tid = current_user.get("tenant_id")
+        if tid:
+            tdb = get_tenant_db(tid)
+            tu = await tdb.users.find_one({"id": current_user["id"]}, {"_id": 0})
+            if tu:
+                return tu, tdb.users
+        t = await main_db.saas_tenants.find_one({"id": current_user["id"]}, {"_id": 0})
+        if t:
+            return t, main_db.saas_tenants
+        return None, None
+
     @router.post("/auth/2fa/setup")
     async def setup_2fa(current_user: dict = Depends(get_current_user)):
         """Generate 2FA secret and QR code for user"""
@@ -755,23 +778,15 @@ def create_auth_users_routes(db, main_db, get_current_user, get_admin_user, get_
         import hashlib as _hl2
         backup_codes = [pyotp.random_base32()[:8] for _ in range(6)]
         _hashes = [_hl2.sha256(c.encode()).hexdigest() for c in backup_codes]
-        # Save secret - check both main_db and tenant db
-        user_db = main_db
-        user = await main_db.users.find_one({"id": current_user["id"]})
+        # p584: save on the record the login gate actually reads
+        user, coll = await _find_2fa_account(current_user)
         if not user:
-            user_db = db
-            user = await db.users.find_one({"id": current_user["id"]})
-        if not user:
-            # Try looking up tenants
-            user_db = main_db
-            user = await main_db.tenants.find_one({"id": current_user["id"]})
-        if user:
-            coll = main_db.tenants if user.get("plan_name") or user.get("plan_id") else user_db.users
-            await coll.update_one(
-                {"id": current_user["id"]},
-                {"$set": {"two_fa_secret_pending": secret,
-                          "two_fa_backup_hashes_pending": _hashes}}
-            )
+            raise HTTPException(status_code=404, detail="المستخدم غير موجود")
+        await coll.update_one(
+            {"id": current_user["id"]},
+            {"$set": {"two_fa_secret_pending": secret,
+                      "two_fa_backup_hashes_pending": _hashes}}
+        )
         return {
             "secret": secret,
             "qr_code": f"data:image/png;base64,{qr_base64}",
@@ -783,15 +798,8 @@ def create_auth_users_routes(db, main_db, get_current_user, get_admin_user, get_
     async def verify_2fa(data: dict, current_user: dict = Depends(get_current_user)):
         """Verify and activate 2FA with a code"""
         code = data.get("code", "")
-        # Look up user in multiple locations
-        user = await main_db.users.find_one({"id": current_user["id"]}, {"_id": 0})
-        user_coll = main_db.users
-        if not user:
-            user = await db.users.find_one({"id": current_user["id"]}, {"_id": 0})
-            user_coll = db.users
-        if not user:
-            user = await main_db.tenants.find_one({"id": current_user["id"]}, {"_id": 0})
-            user_coll = main_db.tenants
+        # p584: same record the login gate reads
+        user, user_coll = await _find_2fa_account(current_user)
         if not user:
             raise HTTPException(status_code=404, detail="المستخدم غير موجود")
         secret = user.get("two_fa_secret_pending") or user.get("two_fa_secret")
@@ -818,14 +826,7 @@ def create_auth_users_routes(db, main_db, get_current_user, get_admin_user, get_
     async def disable_2fa(data: dict, current_user: dict = Depends(get_current_user)):
         """Disable 2FA"""
         code = data.get("code", "")
-        user = await main_db.users.find_one({"id": current_user["id"]}, {"_id": 0})
-        user_coll = main_db.users
-        if not user:
-            user = await db.users.find_one({"id": current_user["id"]}, {"_id": 0})
-            user_coll = db.users
-        if not user:
-            user = await main_db.tenants.find_one({"id": current_user["id"]}, {"_id": 0})
-            user_coll = main_db.tenants
+        user, user_coll = await _find_2fa_account(current_user)  # p584
         if not user or not user.get("two_fa_secret"):
             raise HTTPException(status_code=400, detail="2FA غير مفعل")
         _lock = await tfa_locked_minutes(current_user["id"])
@@ -848,12 +849,8 @@ def create_auth_users_routes(db, main_db, get_current_user, get_admin_user, get_
     @router.get("/auth/2fa/status")
     async def get_2fa_status(current_user: dict = Depends(get_current_user)):
         """Check if 2FA is enabled for current user"""
-        user = await main_db.users.find_one({"id": current_user["id"]}, {"_id": 0, "two_fa_enabled": 1})
-        if not user:
-            user = await db.users.find_one({"id": current_user["id"]}, {"_id": 0, "two_fa_enabled": 1})
-        if not user:
-            user = await main_db.tenants.find_one({"id": current_user["id"]}, {"_id": 0, "two_fa_enabled": 1})
-        return {"enabled": user.get("two_fa_enabled", False) if user else False}
+        user, _coll = await _find_2fa_account(current_user)  # p584
+        return {"enabled": bool(user.get("two_fa_enabled")) if user else False}
 
     # ============ USER MANAGEMENT ============
 
