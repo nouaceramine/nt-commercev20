@@ -40,6 +40,15 @@ const AddProductPage = lazy(() => import("./pages/AddProductPage"));  // p273
 const EditProductPage = lazy(() => import("./pages/EditProductPage"));  // p273
 const UsersPage = lazy(() => import("./pages/UsersPage"));  // p273
 const POSPage = lazy(() => import("./pages/POSPage"));  // p273
+
+// p583: restaurant/pizzeria tenants — the general POS is replaced by the
+// restaurant POS everywhere; deep links to /pos follow too.
+const PosSectorRedirect = () => {
+  const { user } = useAuth();
+  const bt = ((user && user.business_type) || '').toLowerCase();
+  if (bt === 'restaurant' || bt === 'pizzeria') return <Navigate to="/restaurant-pos" replace />;
+  return <POSPage />;
+};
 const CustomersPage = lazy(() => import("./pages/CustomersPage"));  // p273
 const SuppliersPage = lazy(() => import("./pages/SuppliersPage"));  // p273
 const CashManagementPage = lazy(() => import("./pages/CashManagementPage"));  // p273
@@ -787,7 +796,7 @@ function AppRoutes() {
         path="/pos"
         element={
           <ProtectedRoute featureKey="pos">
-            <POSPage />
+            <PosSectorRedirect />
           </ProtectedRoute>
         }
       />

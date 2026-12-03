@@ -3,14 +3,14 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { Home, ShoppingCart, Receipt, Package, Menu } from 'lucide-react';
 
 // p276 — شريط تنقل سفلي للجوال فقط (md:hidden). سطح المكتب لا يتأثر إطلاقاً.
-export function MobileBottomBar({ onMore, language, isCashier }) {
+export function MobileBottomBar({ onMore, language, isCashier, posPath = '/pos' }) {  // p583: posPath — restaurant sector uses /restaurant-pos
   const navigate = useNavigate();
   const location = useLocation();
   const ar = language === 'ar';
 
   const items = [
     { path: '/dashboard', icon: Home, ar: 'الرئيسية', fr: 'Accueil', testid: 'bottom-nav-home', cashierOk: false },
-    { path: '/pos', icon: ShoppingCart, ar: 'الكاشير', fr: 'Caisse', testid: 'bottom-nav-pos', cashierOk: true },
+    { path: posPath, icon: ShoppingCart, ar: 'الكاشير', fr: 'Caisse', testid: 'bottom-nav-pos', cashierOk: true },
     { path: '/sales', icon: Receipt, ar: 'المبيعات', fr: 'Ventes', testid: 'bottom-nav-sales', cashierOk: false },
     { path: '/products', icon: Package, ar: 'المنتجات', fr: 'Produits', testid: 'bottom-nav-products', cashierOk: true },
   ];

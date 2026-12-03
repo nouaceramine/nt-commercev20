@@ -357,11 +357,17 @@ def create_auth_users_routes(db, main_db, get_current_user, get_admin_user, get_
                         _feats = {**((_plan or {}).get("features") or {}), **(tenant.get("features_override") or {})}
                         _lims = {**((_plan or {}).get("limits") or {}), **(tenant.get("limits_override") or {})}
                         emp_user["_tid"] = directory["tenant_id"]  # p560: backup-code lookup
+                        # p583: restaurant/pizzeria tenants — POS roles land on the
+                        # restaurant POS, and business_type rides along so the
+                        # frontend can simplify the sidebar.
+                        _btype = (tenant.get("business_type") or "").lower()
+                        _is_resto = _btype in ("restaurant", "pizzeria")
                         return await _2fa_gate(emp_user, {
                             "access_token": access_token,
                             "user_type": "tenant",
                             # p530-B2: POS-facing roles land directly on /pos
-                            "redirect_to": ("/pos" if emp_user.get("role") in ("seller", "cashier")
+                            "redirect_to": (("/restaurant-pos" if _is_resto else "/pos")
+                                            if emp_user.get("role") in ("seller", "cashier")
                                             else "/tenant/dashboard"),
                             "user": {
                                 "id": emp_user["id"],
@@ -369,6 +375,7 @@ def create_auth_users_routes(db, main_db, get_current_user, get_admin_user, get_
                                 "name": emp_user.get("name", ""),
                                 "role": emp_user.get("role", "seller"),
                                 "company_name": tenant.get("company_name", ""),
+                                "business_type": tenant.get("business_type", ""),
                                 "permissions": emp_user.get("permissions", {}),
                                 "is_employee": True,
                                 "features": _feats,
@@ -504,6 +511,7 @@ def create_auth_users_routes(db, main_db, get_current_user, get_admin_user, get_
                             "email": tenant["email"],
                             "name": tenant["name"],
                             "company_name": tenant.get("company_name", ""),
+                            "business_type": tenant.get("business_type", ""),  # p583
                             "plan_name": plan.get("name_ar", "") if plan else "",
                             "is_trial": tenant.get("is_trial", False),
                             "subscription_ends_at": tenant.get("subscription_ends_at"),

@@ -112,6 +112,9 @@ export const Layout = ({ children }) => {
   const { t, language, toggleLanguage, isRTL } = useLanguage();
   // Get user type and features
   const { user, logout, isAdmin, isSuperAdmin, isEffectiveSuperAdmin, isImpersonating, stopImpersonation, isTenant, isCashier, isFeatureEnabled } = useAuth();
+  // p583: restaurant/pizzeria sector — simplified sidebar + restaurant POS replaces the general POS
+  const isRestoSector = ['restaurant', 'pizzeria'].includes(((user && user.business_type) || '').toLowerCase());
+  const posPath = isRestoSector ? '/restaurant-pos' : '/pos';
   // p56: subscription / trial expiry notice for tenants
   const subEnd = user && user.subscription_ends_at ? new Date(user.subscription_ends_at) : null;
   const subDaysLeft = subEnd && !isNaN(subEnd.getTime()) ? Math.ceil((subEnd.getTime() - Date.now()) / 86400000) : null;
@@ -725,6 +728,84 @@ export const Layout = ({ children }) => {
     }
   ];
 
+  // p583: simplified sidebar for the restaurant/pizzeria sector — only what a
+  // restaurant needs daily. Section ids intentionally match the defaults so a
+  // saved custom sidebar order still maps cleanly (and cannot re-add removed
+  // items: items resolve against THESE lists).
+  const restoNavSections = [
+    {
+      id: 'home',
+      featureKey: null,
+      title: language === 'ar' ? 'الرئيسية' : 'Accueil',
+      icon: LayoutDashboard,
+      items: [
+        { path: '/', icon: LayoutDashboard, label: t.dashboard },
+      ]
+    },
+    {
+      id: 'sales',
+      featureKey: null,
+      title: language === 'ar' ? 'نقطة البيع' : 'Caisse',
+      icon: ShoppingCart,
+      items: [
+        { path: '/restaurant-pos', icon: UtensilsCrossed, label: language === 'ar' ? 'نقطة البيع' : 'Point de vente', featureKey: 'restaurant' },
+        { path: '/tables', icon: UtensilsCrossed, label: language === 'ar' ? 'الطاولات' : 'Tables', featureKey: 'restaurant' },
+        { path: '/kitchen', icon: ChefHat, label: language === 'ar' ? 'شاشة المطبخ' : 'Cuisine', featureKey: 'restaurant' },
+        { path: '/waiter', icon: ChefHat, label: language === 'ar' ? 'واجهة النادل' : 'Serveur', featureKey: 'restaurant' },
+        { path: '/delivery', icon: Bike, label: language === 'ar' ? 'طلبات التوصيل' : 'Livraisons', featureKey: 'restaurant' },
+        { path: '/sales', icon: Receipt, label: language === 'ar' ? 'سجل المبيعات' : 'Ventes' },
+      ]
+    },
+    {
+      id: 'products',
+      featureKey: 'inventory',
+      title: language === 'ar' ? 'المنيو والمخزون' : 'Menu & Stock',
+      icon: Package,
+      items: [
+        { path: '/products', icon: Package, label: language === 'ar' ? 'المنتجات والمنيو' : 'Produits & menu', subFeature: 'products' },
+        { path: '/product-families', icon: FolderTree, label: t.productFamilies, subFeature: 'categories' },
+        { path: '/inventory-count', icon: ClipboardList, label: language === 'ar' ? 'جرد المخزون' : 'Inventaire', subFeature: 'inventory_count' },
+        { path: '/price-history', icon: History, label: language === 'ar' ? 'سجل الأسعار' : 'Historique prix' },
+      ]
+    },
+    {
+      id: 'purchases',
+      featureKey: null,
+      title: language === 'ar' ? 'المشتريات' : 'Achats',
+      icon: ShoppingBag,
+      items: [
+        { path: '/purchases', icon: ShoppingBag, label: t.purchases, subFeature: 'purchase_orders' },
+        { path: '/suppliers', icon: Truck, label: t.suppliers, subFeature: 'suppliers' },
+      ]
+    },
+    {
+      id: 'finance',
+      featureKey: null,
+      title: language === 'ar' ? 'المالية' : 'Finance',
+      icon: Wallet,
+      items: [
+        { path: '/cash', icon: Wallet, label: t.cashManagement },
+        { path: '/expenses', icon: Receipt, label: language === 'ar' ? 'المصاريف' : 'Dépenses' },
+        { path: '/daily-report', icon: Calendar, label: language === 'ar' ? 'التقرير اليومي' : 'Rapport journalier' },
+        { path: '/reports', icon: BarChart3, label: language === 'ar' ? 'التقارير' : 'Rapports', featureKey: 'reports' },
+      ]
+    },
+    {
+      id: 'settings',
+      featureKey: null,
+      title: language === 'ar' ? 'الإعدادات' : 'Paramètres',
+      icon: Settings,
+      items: [
+        ...(isAdmin ? [
+          { path: '/settings', icon: Settings, label: t.settings },
+          { path: '/screens', icon: Tv, label: language === 'ar' ? 'شاشات العرض' : 'Ecrans TV' },
+          { path: '/users', icon: Shield, label: language === 'ar' ? 'المستخدمين' : 'Utilisateurs' },
+          { path: '/settings/sidebar', icon: LayoutDashboard, label: language === 'ar' ? 'ترتيب القائمة' : 'Ordre menu' },
+        ] : [])
+      ]
+    },
+  ];
+
   // Derive cashier-allowed paths from sidebarMenu.js (single source of truth via minRole)
   const CASHIER_ALLOWED_PATHS = new Set(
     defaultMenuSections.flatMap(section =>
@@ -733,6 +814,10 @@ export const Layout = ({ children }) => {
         .map(item => item.path)
     )
   );
+  // p583: restaurant-sector cashiers work on the restaurant POS screens
+  if (isRestoSector) {
+    ['/restaurant-pos', '/tables', '/kitchen', '/waiter', '/delivery'].forEach(p => CASHIER_ALLOWED_PATHS.add(p));
+  }
 
   // Filter sections based on feature flags.
   // Supports three levels of filtering:
@@ -777,11 +862,13 @@ export const Layout = ({ children }) => {
   };
 
   // Select navigation based on user type
+  // p583: restaurant/pizzeria tenants get the simplified section set
+  const tenantBaseSections = isRestoSector ? restoNavSections : tenantNavSections;
   const defaultNavSections = isSuperAdmin
     ? superAdminNavSections
     : isCashier
-      ? filterNavSectionsForCashier(tenantNavSections)
-      : filterNavSections(tenantNavSections);
+      ? filterNavSectionsForCashier(tenantBaseSections)
+      : filterNavSections(tenantBaseSections);
 
   // Build navSections from customSidebarOrder if available
   const navSections = (() => {
@@ -941,7 +1028,7 @@ export const Layout = ({ children }) => {
               )}
             </button>
             <button
-              onClick={() => navigate('/pos')}
+              onClick={() => navigate(posPath)}
               className="p-2 hover:bg-muted rounded-lg"
               data-testid="mobile-header-pos-btn"
               title={language === 'ar' ? 'نقطة البيع' : 'Point de vente'}
@@ -1200,7 +1287,7 @@ export const Layout = ({ children }) => {
 
             {/* p175: POS quick icon — نقطة البيع بجانب مبدّل اللغة */}
             <button
-              onClick={() => navigate('/pos')}
+              onClick={() => navigate(posPath)}
               className="p-2 rounded-lg hover:bg-muted transition-colors"
               data-testid="header-pos-btn"
               title={language === 'ar' ? 'نقطة البيع' : 'Point de vente'}
@@ -1290,7 +1377,7 @@ export const Layout = ({ children }) => {
       </div>
 
       {/* p276: mobile bottom navigation */}
-      <MobileBottomBar language={language} isCashier={isCashier} onMore={() => setSidebarOpen(true)} />
+      <MobileBottomBar language={language} isCashier={isCashier} posPath={posPath} onMore={() => setSidebarOpen(true)} />
 
       {/* Global Search Modal (Ctrl+K) */}
       <GlobalSearchModal

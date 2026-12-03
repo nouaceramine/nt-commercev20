@@ -114,10 +114,11 @@ def create_auth_routes(db, get_current_user, get_admin_user):
         # session restore (AuthContext rebuilds the user from /auth/me).
         if out["tenant_id"]:
             from config.database import main_db as _mdb2
-            _t = await _mdb2.saas_tenants.find_one({"id": out["tenant_id"]}, {"_id": 0, "is_trial": 1, "subscription_ends_at": 1})
+            _t = await _mdb2.saas_tenants.find_one({"id": out["tenant_id"]}, {"_id": 0, "is_trial": 1, "subscription_ends_at": 1, "business_type": 1})
             if _t:
                 out["is_trial"] = _t.get("is_trial", False)
                 out["subscription_ends_at"] = _t.get("subscription_ends_at")
+                out["business_type"] = _t.get("business_type", "")  # p583: sidebar simplification / resto POS routing
         return out
 
     return router
