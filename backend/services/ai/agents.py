@@ -3,6 +3,7 @@ AI Agents Service for NT Commerce
 Implements 8 intelligent accounting agents
 """
 import logging
+import math
 from typing import Dict, Any, List
 from datetime import datetime, timezone, timedelta
 
@@ -115,7 +116,8 @@ class FinancialAnalyzerAgent:
     async def _get_revenue(self, start: str, end: str) -> Dict[str, Any]:
         """Get revenue data"""
         pipeline = [
-            {"$match": {"created_at": {"$gte": start, "$lte": end}}},
+            {"$match": {"created_at": {"$gte": start, "$lte": end},
+                        "total": {"$gte": -1e15, "$lte": 1e15}}},  # p590-006
             {"$group": {"_id": None, "total": {"$sum": "$total"}, "count": {"$sum": 1}}}
         ]
         result = await self.db.sales.aggregate(pipeline).to_list(1)
@@ -124,7 +126,8 @@ class FinancialAnalyzerAgent:
     async def _get_expenses(self, start: str, end: str) -> Dict[str, Any]:
         """Get expenses data"""
         pipeline = [
-            {"$match": {"created_at": {"$gte": start, "$lte": end}}},
+            {"$match": {"created_at": {"$gte": start, "$lte": end},
+                        "amount": {"$gte": -1e15, "$lte": 1e15}}},  # p590-006
             {"$group": {"_id": None, "total": {"$sum": "$amount"}, "count": {"$sum": 1}}}
         ]
         result = await self.db.expenses.aggregate(pipeline).to_list(1)
@@ -219,21 +222,25 @@ class SmartReporterAgent:
         """Generate Profit & Loss statement"""
         # Get revenue
         revenue_pipeline = [
-            {"$match": {"created_at": {"$gte": start, "$lte": end}}},
+            {"$match": {"created_at": {"$gte": start, "$lte": end},
+                        "total": {"$gte": -1e15, "$lte": 1e15}}},  # p590-006
             {"$group": {"_id": None, "total": {"$sum": "$total"}}}
         ]
         revenue = await self.db.sales.aggregate(revenue_pipeline).to_list(1)
         
         # Get cost of goods sold
         cogs_pipeline = [
-            {"$match": {"created_at": {"$gte": start, "$lte": end}}},
+            {"$match": {"created_at": {"$gte": start, "$lte": end},
+                        "total": {"$gte": -1e15, "$lte": 1e15}}},  # p590-006
             {"$group": {"_id": None, "total": {"$sum": "$total"}}}
         ]
         cogs = await self.db.purchases.aggregate(cogs_pipeline).to_list(1)
         
         # Get expenses
         expenses_pipeline = [
-            {"$match": {"expense_date": {"$gte": start, "$lte": end}}},
+            # p590-001: ghost expense_date → real `date` (+p590-006 band)
+            {"$match": {"date": {"$gte": start, "$lte": end},
+                        "amount": {"$gte": -1e15, "$lte": 1e15}}},
             {"$group": {"_id": "$category", "total": {"$sum": "$amount"}}}
         ]
         expenses = await self.db.expenses.aggregate(expenses_pipeline).to_list(100)
@@ -321,7 +328,9 @@ class SmartReporterAgent:
         ]).to_list(1)
         
         expenses_cash = await self.db.expenses.aggregate([
-            {"$match": {"expense_date": {"$gte": start, "$lte": end}}},
+            # p590-001: ghost expense_date → real `date` (+p590-006 band)
+            {"$match": {"date": {"$gte": start, "$lte": end},
+                        "amount": {"$gte": -1e15, "$lte": 1e15}}},
             {"$group": {"_id": None, "total": {"$sum": "$amount"}}}
         ]).to_list(1)
         
@@ -369,13 +378,17 @@ class TaxAssistantAgent:
         
         # Get total revenue
         revenue = await self.db.sales.aggregate([
-            {"$match": {"created_at": {"$regex": f"^{year}"}}},
+            {"$match": {"created_at": {"$regex": f"^{year}"},
+                        "total": {"$gte": -1e15, "$lte": 1e15}}},  # p590-006
             {"$group": {"_id": None, "total": {"$sum": "$total"}}}
         ]).to_list(1)
         
         # Get total expenses (deductible)
         expenses = await self.db.expenses.aggregate([
-            {"$match": {"expense_date": {"$regex": f"^{year}"}}},
+            # p590-001: ghost expense_date → real `date` — the AI tax
+            # assistant silently reported ZERO deductible expenses
+            {"$match": {"date": {"$regex": f"^{year}"},
+                        "amount": {"$gte": -1e15, "$lte": 1e15}}},
             {"$group": {"_id": None, "total": {"$sum": "$amount"}}}
         ]).to_list(1)
         
@@ -418,6 +431,7 @@ class ForecastingAgent:
         """Forecast future revenue"""
         # Get historical data
         historical = await self.db.sales.aggregate([
+            {"$match": {"total": {"$gte": -1e15, "$lte": 1e15}}},  # p590-006
             {"$group": {
                 "_id": {"$substr": ["$created_at", 0, 7]},
                 "total": {"$sum": "$total"},
@@ -446,6 +460,7 @@ class ForecastingAgent:
         """Forecast future cash flow"""
         # Get historical cash flow data
         cash_in = await self.db.sales.aggregate([
+            {"$match": {"paid_amount": {"$gte": -1e15, "$lte": 1e15}}},  # p590-006
             {"$group": {
                 "_id": {"$substr": ["$created_at", 0, 7]},
                 "total": {"$sum": "$paid_amount"}
@@ -455,8 +470,10 @@ class ForecastingAgent:
         ]).to_list(12)
         
         cash_out = await self.db.expenses.aggregate([
+            # p590-001: ghost expense_date → coalesce the real `date`
+            {"$match": {"amount": {"$gte": -1e15, "$lte": 1e15}}},  # p590-006
             {"$group": {
-                "_id": {"$substr": ["$expense_date", 0, 7]},
+                "_id": {"$substr": [{"$ifNull": ["$expense_date", "$date"]}, 0, 7]},
                 "total": {"$sum": "$amount"}
             }},
             {"$sort": {"_id": 1}},
@@ -549,14 +566,23 @@ class DailyAutomationAgent:
         ).to_list(1000)
         
         # Get today's expenses
+        # p590-001: ghost expense_date → real `date` — the daily summary
+        # silently reported ZERO expenses (cached into daily_reports!)
         expenses = await self.db.expenses.find(
-            {"expense_date": {"$regex": f"^{date}"}},
+            {"date": {"$regex": f"^{date}"}},
             {"_id": 0, "amount": 1}
         ).to_list(1000)
-        
-        total_revenue = sum(s.get("total", 0) for s in sales)
-        total_cash_in = sum(s.get("paid_amount", 0) for s in sales)
-        total_expenses = sum(e.get("amount", 0) for e in expenses)
+
+        # p590-006: finite-only sums — a poisoned doc must not poison the cache
+        total_revenue = sum(s["total"] for s in sales
+                            if isinstance(s.get("total"), (int, float))
+                            and math.isfinite(s["total"]))
+        total_cash_in = sum(s["paid_amount"] for s in sales
+                            if isinstance(s.get("paid_amount"), (int, float))
+                            and math.isfinite(s["paid_amount"]))
+        total_expenses = sum(e["amount"] for e in expenses
+                             if isinstance(e.get("amount"), (int, float))
+                             and math.isfinite(e["amount"]))
         
         data = {
             "date": date,

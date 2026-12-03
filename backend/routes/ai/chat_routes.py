@@ -2,7 +2,9 @@
 AI Accounting Routes for NT Commerce
 Handles AI chat, insights, and agent endpoints
 """
+import json
 import logging
+import math
 import re
 from datetime import datetime, timezone
 from typing import Optional
@@ -74,8 +76,10 @@ def create_ai_routes(db, get_current_user) -> dict:
 
     async def _sum_coll(coll: str, field: str, match: dict = None):
         pipeline = []
-        if match:
-            pipeline.append({"$match": match})
+        # p590-006: NaN/Inf never reaches the sum (strict-JSON 500)
+        _m = dict(match or {})
+        _m[field] = {"$gte": -1e15, "$lte": 1e15}
+        pipeline.append({"$match": _m})
         pipeline.append({"$group": {"_id": None, "total": {"$sum": f"${field}"}, "count": {"$sum": 1}}})
         rows = await db[coll].aggregate(pipeline).to_list(1)
         if not rows:
@@ -130,6 +134,10 @@ def create_ai_routes(db, get_current_user) -> dict:
                         "total_open": sum(float(s.get("remaining", 0)) for s in open_sales)}
             if query_type == "get_cash_balance":
                 boxes = await db.cash_boxes.find({}, {"_id": 0, "id": 1, "name": 1, "balance": 1}).to_list(20)
+                # p590-006: drop poisoned balances from the payload AND the sum
+                boxes = [b for b in boxes
+                         if isinstance(b.get("balance"), (int, float))
+                         and math.isfinite(b["balance"])]
                 business_total = sum(float(b.get("balance", 0)) for b in boxes if b.get("id") != "personal")
                 return {"kind": query_type, "boxes": boxes, "business_total": business_total}
             return None
@@ -190,6 +198,13 @@ def create_ai_routes(db, get_current_user) -> dict:
     @router.post("/chat", response_model=ChatResponse)
     async def chat_with_accountant(request: ChatRequest, user=Depends(block_cashier)):  # p523
         """Chat with AI accountant"""
+        # p590-009: bound the message (stored + forwarded to the LLM) — an
+        # unbounded $push used to cross the 16MB doc limit and 500 the
+        # user's chat forever
+        if len(request.message or "") > 4000:
+            raise HTTPException(status_code=400, detail="الرسالة أطول من الحد المسموح (4000 حرف)")
+        if len(request.session_id or "") > 120:
+            raise HTTPException(status_code=400, detail="معرف الجلسة غير صالح")
         # p523: a provided session_id must belong to the caller — otherwise any
         # user could append messages into another user's chat session.
         if request.session_id:
@@ -244,10 +259,12 @@ def create_ai_routes(db, get_current_user) -> dict:
                 {
                     "$setOnInsert": {"id": chat_id, "user_id": user["id"], "created_at": datetime.now(timezone.utc).isoformat()},
                     "$push": {"messages": {
-                        "role": "user",
-                        "content": request.message,
-                        "timestamp": datetime.now(timezone.utc).isoformat()
-                    }},
+                        "$each": [{
+                            "role": "user",
+                            "content": request.message,
+                            "timestamp": datetime.now(timezone.utc).isoformat()
+                        }],
+                        "$slice": -50}},
                     "$set": {"last_message_at": datetime.now(timezone.utc).isoformat()}
                 },
                 upsert=True
@@ -257,10 +274,12 @@ def create_ai_routes(db, get_current_user) -> dict:
             await db.chat_sessions.update_one(
                 {"id": chat_id},
                 {"$push": {"messages": {
-                    "role": "assistant",
-                    "content": result.get("response", ""),
-                    "timestamp": datetime.now(timezone.utc).isoformat()
-                }}}
+                    "$each": [{
+                        "role": "assistant",
+                        "content": result.get("response", ""),
+                        "timestamp": datetime.now(timezone.utc).isoformat()
+                    }],
+                    "$slice": -50}}}
             )
             
             return ChatResponse(
@@ -302,6 +321,11 @@ def create_ai_routes(db, get_current_user) -> dict:
             {"is_dismissed": False},
             {"_id": 0}
         ).sort("created_at", -1).to_list(20)
+        # p590-006: one poisoned insight doc used to blind the whole surface
+        for _d in insights:
+            for _k, _v in list(_d.items()):
+                if isinstance(_v, float) and not math.isfinite(_v):
+                    _d[_k] = None
         
         # Generate financial health
         _manager = AIAgentsManager(db)
@@ -311,12 +335,18 @@ def create_ai_routes(db, get_current_user) -> dict:
         month_start = today[:7] + "-01"
         
         revenue = await db.sales.aggregate([
-            {"$match": {"created_at": {"$gte": month_start}}},
+            # p590-006: a NaN/inf sale total poisons the sum → 500
+            {"$match": {"created_at": {"$gte": month_start},
+                        "total": {"$gte": -1e15, "$lte": 1e15}}},
             {"$group": {"_id": None, "total": {"$sum": "$total"}}}
         ]).to_list(1)
         
         expenses = await db.expenses.aggregate([
-            {"$match": {"expense_date": {"$gte": month_start}}},
+            # p590-001: the matcher hit the ghost field `expense_date` —
+            # every real expense carries `date` (production scan: 53/53),
+            # so the AI money surfaces silently reported ZERO expenses
+            {"$match": {"date": {"$gte": month_start},
+                        "amount": {"$gte": -1e15, "$lte": 1e15}}},
             {"$group": {"_id": None, "total": {"$sum": "$amount"}}}
         ]).to_list(1)
         
@@ -324,7 +354,12 @@ def create_ai_routes(db, get_current_user) -> dict:
         
         monthly_revenue = revenue[0]["total"] if revenue else 0
         monthly_expenses = expenses[0]["total"] if expenses else 0
-        total_cash = sum(cb.get("balance", 0) for cb in cash_boxes)
+        # p590-006: one legacy NaN balance blinded the surface
+        # (int(NaN) in cash_runway → ValueError 500 / strict-JSON 500)
+        total_cash = sum(cb["balance"] for cb in cash_boxes
+                         if isinstance(cb.get("balance"), (int, float))
+                         and not isinstance(cb.get("balance"), bool)
+                         and math.isfinite(cb["balance"]))
         
         financial_health = {
             "monthly_revenue": monthly_revenue,
@@ -360,6 +395,9 @@ def create_ai_routes(db, get_current_user) -> dict:
     @router.post("/agents/run")
     async def run_agent_task(request: AgentTaskRequest, user=Depends(block_cashier)):  # p523
         """Run an AI agent task"""
+        # p590-010: task_data is persisted verbatim into agent_tasks — cap it
+        if len(json.dumps(request.task_data or {}, ensure_ascii=False, default=str)) > 16384:
+            raise HTTPException(status_code=400, detail="حمولة المهمة أكبر من الحد المسموح")
         manager = AIAgentsManager(db)
         result = await manager.run_agent_task(request.agent_type, request.task_data)
         
@@ -460,6 +498,7 @@ def create_ai_routes(db, get_current_user) -> dict:
         """p61: same aggregations the forecaster agent runs (kept in sync)."""
         if forecast_type == "revenue":
             hist = await db.sales.aggregate([
+                {"$match": {"total": {"$gte": -1e15, "$lte": 1e15}}},  # p590-006
                 {"$group": {
                     "_id": {"$substr": ["$created_at", 0, 7]},
                     "total": {"$sum": "$total"},
@@ -470,12 +509,15 @@ def create_ai_routes(db, get_current_user) -> dict:
             ]).to_list(12)
             return [{"period": h["_id"], "revenue": h["total"], "sales_count": h["count"]} for h in hist]
         cash_in = await db.sales.aggregate([
+            {"$match": {"paid_amount": {"$gte": -1e15, "$lte": 1e15}}},  # p590-006
             {"$group": {"_id": {"$substr": ["$created_at", 0, 7]}, "total": {"$sum": "$paid_amount"}}},
             {"$sort": {"_id": 1}},
             {"$limit": 12}
         ]).to_list(12)
         cash_out = await db.expenses.aggregate([
-            {"$group": {"_id": {"$substr": ["$expense_date", 0, 7]}, "total": {"$sum": "$amount"}}},
+            {"$match": {"amount": {"$gte": -1e15, "$lte": 1e15}}},  # p590-006
+            # p590-001: ghost expense_date → coalesce the real `date`
+            {"$group": {"_id": {"$substr": [{"$ifNull": ["$expense_date", "$date"]}, 0, 7]}, "total": {"$sum": "$amount"}}},
             {"$sort": {"_id": 1}},
             {"$limit": 12}
         ]).to_list(12)
@@ -545,7 +587,12 @@ def create_ai_routes(db, get_current_user) -> dict:
         # Check if we have a cached summary
         cached = await db.daily_reports.find_one({"date": date}, {"_id": 0})
         if cached:
-            return cached.get("results", {}).get("summary", {})
+            summary = cached.get("results", {}).get("summary", {})
+            # p590-006: a legacy poisoned cache must not blind the surface
+            for _k, _v in list(summary.items()):
+                if isinstance(_v, float) and not math.isfinite(_v):
+                    summary[_k] = None
+            return summary
         
         # Generate new summary
         manager = AIAgentsManager(db)
@@ -563,28 +610,41 @@ def create_ai_routes(db, get_current_user) -> dict:
         
         # Get metrics
         revenue = await db.sales.aggregate([
-            {"$match": {"created_at": {"$gte": month_start}}},
+            # p590-006: a NaN/inf sale total poisons the sum → 500
+            {"$match": {"created_at": {"$gte": month_start},
+                        "total": {"$gte": -1e15, "$lte": 1e15}}},
             {"$group": {"_id": None, "total": {"$sum": "$total"}}}
         ]).to_list(1)
         
         expenses = await db.expenses.aggregate([
-            {"$match": {"expense_date": {"$gte": month_start}}},
+            # p590-001: the matcher hit the ghost field `expense_date` —
+            # every real expense carries `date` (production scan: 53/53),
+            # so the AI money surfaces silently reported ZERO expenses
+            {"$match": {"date": {"$gte": month_start},
+                        "amount": {"$gte": -1e15, "$lte": 1e15}}},
             {"$group": {"_id": None, "total": {"$sum": "$amount"}}}
         ]).to_list(1)
         
         cash_boxes = await db.cash_boxes.find({}, {"_id": 0, "balance": 1}).to_list(10)
         
         receivables = await db.customers.aggregate([
+            {"$match": {"balance": {"$gte": -1e15, "$lte": 1e15}}},  # p590-006
             {"$group": {"_id": None, "total": {"$sum": "$balance"}}}
         ]).to_list(1)
         
         payables = await db.suppliers.aggregate([
+            {"$match": {"balance": {"$gte": -1e15, "$lte": 1e15}}},  # p590-006
             {"$group": {"_id": None, "total": {"$sum": "$balance"}}}
         ]).to_list(1)
         
         monthly_revenue = revenue[0]["total"] if revenue else 0
         monthly_expenses = expenses[0]["total"] if expenses else 0
-        total_cash = sum(cb.get("balance", 0) for cb in cash_boxes)
+        # p590-006: one legacy NaN balance blinded the surface
+        # (int(NaN) in cash_runway → ValueError 500 / strict-JSON 500)
+        total_cash = sum(cb["balance"] for cb in cash_boxes
+                         if isinstance(cb.get("balance"), (int, float))
+                         and not isinstance(cb.get("balance"), bool)
+                         and math.isfinite(cb["balance"]))
         total_receivables = receivables[0]["total"] if receivables else 0
         total_payables = payables[0]["total"] if payables else 0
         

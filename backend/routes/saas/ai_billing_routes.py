@@ -90,6 +90,10 @@ async def put_config(data: BillingConfigIn, admin: dict = Depends(get_super_admi
         raise HTTPException(status_code=400, detail="هامش غير صالح")
     if not math.isfinite(data.usd_dzd_rate) or data.usd_dzd_rate <= 0:
         raise HTTPException(status_code=400, detail="سعر الصرف غير صالح")
+    # p590-002: a finite 1e308 rate passed the wall, then the summary computed
+    # amount_dzd=inf (strict-JSON 500) and the billing run failed EVERY tenant
+    if data.usd_dzd_rate > 1e6:
+        raise HTTPException(status_code=400, detail="سعر الصرف يتجاوز الحد المسموح")
     # p553: model_prices is a raw dict — validate every entry, or NaN/negative
     # per-token prices reach compute_cost_usd and poison usage_records/billing.
     if data.model_prices is not None:
@@ -154,7 +158,16 @@ async def usage_summary(
     items = []
     for r in rows:
         tid = r["_id"]
+        # p590-005: one legacy poisoned row (NaN/inf cost/tokens) used to blind
+        # the whole summary via strict-JSON 500 — skip non-finite aggregates,
+        # and never emit a non-finite computed amount (poisoned legacy config).
+        if not (math.isfinite(r["cost_usd"]) and math.isfinite(r["tokens_in"])
+                and math.isfinite(r["tokens_out"])):
+            continue
         billed_usd = round(r["cost_usd"] * (1 + cfg["margin_pct"] / 100), 4)
+        if not (math.isfinite(billed_usd)
+                and math.isfinite(billed_usd * cfg["usd_dzd_rate"])):
+            continue
         t = names.get(tid, {})
         items.append(
             {
@@ -214,8 +227,11 @@ async def run_billing(data: RunIn, admin: dict = Depends(get_super_admin)):
         amount_dzd = round(billed_usd * cfg["usd_dzd_rate"], 2)
         # p553: a poisoned usage row (NaN/inf cost) must never reach
         # debit_wallet — mark failed with an explicit error, no claim race.
+        # p590-004: p553 guarded cost only — a finite-cost row with NaN
+        # tokens billed (money moved) and wrote a POISONED invoice doc
         if not (math.isfinite(r["cost_usd"]) and math.isfinite(billed_usd)
-                and math.isfinite(amount_dzd)):
+                and math.isfinite(amount_dzd)
+                and math.isfinite(r["tokens_in"]) and math.isfinite(r["tokens_out"])):
             await main_db.ai_invoices.update_one(
                 {"tenant_id": tid, "month": data.month},
                 {"$set": {"status": "failed",
@@ -362,6 +378,13 @@ async def list_invoices(
         t = names.get(i["tenant_id"], {})
         i["tenant_name"] = t.get("name", "")
         i["short_id"] = t.get("short_id", "")
+        # p590-005: one legacy poisoned invoice used to blind the whole list
+        for _f in ("cost_usd", "billed_usd", "amount_dzd", "margin_pct",
+                   "usd_dzd_rate", "tokens_in", "tokens_out"):
+            _v = i.get(_f)
+            if isinstance(_v, (int, float)) and not isinstance(_v, bool) \
+                    and not math.isfinite(_v):
+                i[_f] = None
     return {"total": len(invoices), "invoices": invoices}
 
 

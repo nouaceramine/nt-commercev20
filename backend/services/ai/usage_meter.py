@@ -86,6 +86,17 @@ async def get_billing_config(main_db) -> dict:
         doc = await main_db.ai_billing_config.find_one({"id": "global"}, {"_id": 0})
         if doc:
             cfg.update({k: v for k, v in doc.items() if k in cfg})
+            # p590-002: a legacy poisoned config (NaN/inf scalars) falls back
+            # to the defaults — the _clean_price doctrine applied to the
+            # margin/rate pair (was: raw passthrough → inf amounts → summary
+            # 500 and a billing run failing every tenant).
+            for _k, _dflt in (("margin_pct", DEFAULT_BILLING_CONFIG["margin_pct"]),
+                              ("usd_dzd_rate", DEFAULT_BILLING_CONFIG["usd_dzd_rate"])):
+                try:
+                    if not math.isfinite(float(cfg[_k])):
+                        cfg[_k] = _dflt
+                except (TypeError, ValueError):
+                    cfg[_k] = _dflt
     except Exception:
         logger.exception("ai billing config read failed — using defaults")
     return cfg
@@ -101,11 +112,15 @@ async def check_ai_cap(main_db) -> None:
         tdoc = await main_db.saas_tenants.find_one(
             {"id": tenant_id}, {"_id": 0, "ai_monthly_cap_usd": 1})
         cap = float((tdoc or {}).get("ai_monthly_cap_usd") or 0)
-        if cap <= 0:
+        if not math.isfinite(cap) or cap <= 0:
             return
         mk = month_key()
         agg = await main_db.usage_records.aggregate([
-            {"$match": {"tenant_id": tenant_id, "month": mk}},
+            # p590-003: one legacy NaN row made the monthly sum NaN and
+            # `used >= cap` False forever — the spend cap was silently
+            # disabled. Count finite costs only.
+            {"$match": {"tenant_id": tenant_id, "month": mk,
+                        "cost_usd": {"$gte": 0, "$lte": 1e12}}},
             {"$group": {"_id": None, "c": {"$sum": "$cost_usd"}}},
         ]).to_list(1)
         used = agg[0]["c"] if agg else 0.0

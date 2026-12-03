@@ -3,7 +3,7 @@ AI Assistant Routes — LLM-backed when a provider is configured, otherwise a
 local data-driven Arabic assistant (queries the store DB and answers common
 intents: sales, stock, debts, customers, products).
 """
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from typing import Optional
 from datetime import datetime, timezone, timedelta
@@ -158,6 +158,9 @@ def create_ai_assistant_routes(db, get_current_user, get_tenant_admin, require_t
 
     @router.post("/chat", response_model=AIChatResponse)
     async def ai_chat(request: AIChatRequest, user: dict = Depends(block_cashier)):  # p523
+        # p590-009: bound the message (stored + forwarded to the LLM)
+        if len(request.message or "") > 4000:
+            raise HTTPException(status_code=400, detail="الرسالة أطول من الحد المسموح (4000 حرف)")
         session_id = f"{user['id']}_{request.session_id}" if request.session_id else f"{user['id']}_default"
         answer = ""
         try:
@@ -172,8 +175,10 @@ def create_ai_assistant_routes(db, get_current_user, get_tenant_admin, require_t
         try:
             await db.ai_chat_history.update_one(
                 {"session_id": session_id},
-                {"$push": {"messages": {"user": request.message, "assistant": answer,
-                                        "at": datetime.now(timezone.utc).isoformat()}},
+                {"$push": {"messages": {
+                    "$each": [{"user": request.message, "assistant": answer,
+                               "at": datetime.now(timezone.utc).isoformat()}],
+                    "$slice": -50}},
                  "$setOnInsert": {"session_id": session_id, "user_id": user["id"]}},
                 upsert=True,
             )

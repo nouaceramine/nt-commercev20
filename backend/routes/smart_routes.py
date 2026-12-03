@@ -164,7 +164,12 @@ def create_smart_router(db, main_db, require_tenant, get_tenant_admin, limiter=N
             # price from delivery_rates if present, else flat fallback
             price = None
             if rate:
-                price = float(rate.get("office_price" if order.get("delivery_type") == "office" else "home_price") or 0) or None
+                try:
+                    price = float(rate.get("office_price" if order.get("delivery_type") == "office" else "home_price") or 0) or None
+                except (TypeError, ValueError):
+                    price = None
+                if price is not None and not math.isfinite(price):
+                    price = None  # p590-008: legacy NaN rate → NaN score → 500
             candidates.append({"courier": ch, "price": price, "integration_id": integ.get("id")})
 
         if not candidates:
@@ -209,14 +214,22 @@ def create_smart_router(db, main_db, require_tenant, get_tenant_admin, limiter=N
         # Heuristics: high shipping vs total, missing name, stale reminders
         suggestions = []
         ship_loss = 0
+
+        def _ftotal(d):
+            try:
+                _v = float(d.get("total") or 0)
+            except (TypeError, ValueError):
+                return 0.0
+            return _v if math.isfinite(_v) else 0.0  # p590-006
+
         for lead in abandoned:
-            tot = float(lead.get("total") or 0)
+            tot = _ftotal(lead)
             if 0 < tot < 2500:
                 ship_loss += 1
         if total >= 5:
             _rate = round(100 * len(abandoned) / total, 1)
             if ship_loss >= max(2, len(abandoned) // 3):
-                avg = round(sum(float(lead.get("total") or 0) for lead in abandoned if lead.get("total")) / max(ship_loss, 1))
+                avg = round(sum(_ftotal(lead) for lead in abandoned if _ftotal(lead)) / max(ship_loss, 1))
                 suggestions.append({
                     "key": "free_shipping_threshold",
                     "title_ar": "فعّل التوصيل المجاني فوق عتبة",
@@ -233,7 +246,7 @@ def create_smart_router(db, main_db, require_tenant, get_tenant_admin, limiter=N
             "days": days, "total_leads": total, "converted": converted,
             "abandoned": len(abandoned),
             "abandon_rate": round(100 * len(abandoned) / total, 1) if total else 0,
-            "recoverable_value": round(sum(float(lead.get("total") or 0) for lead in abandoned), 2),
+            "recoverable_value": round(sum(_ftotal(lead) for lead in abandoned), 2),
             "suggestions": suggestions,
         }
 
@@ -253,8 +266,15 @@ def create_smart_router(db, main_db, require_tenant, get_tenant_admin, limiter=N
         for s in sales:
             for it in (s.get("items") or []):
                 pid = it.get("product_id") or it.get("id")
-                if pid:
-                    velocity[pid] = velocity.get(pid, 0) + float(it.get("quantity") or 1)
+                if not pid:
+                    continue
+                try:
+                    _q = float(it.get("quantity") or 1)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(_q):
+                    continue  # p590-006: NaN qty → NaN velocity → 500
+                velocity[pid] = velocity.get(pid, 0) + _q
         velocity = {k: v / days for k, v in velocity.items()}
 
         products = await db.products.find({"is_non_stockable": {"$ne": True}},
@@ -264,7 +284,12 @@ def create_smart_router(db, main_db, require_tenant, get_tenant_admin, limiter=N
             v = velocity.get(p["id"], 0)
             if v <= 0:
                 continue
-            qty = float(p.get("quantity") or 0)
+            try:
+                qty = float(p.get("quantity") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(qty):
+                continue  # p590-006: poisoned stock must not blind the forecast
             days_left = round(qty / v, 1)  # v > 0 here; zero stock must stay 0.0 (critical)
             out.append({
                 "product_id": p["id"], "name": p.get("name_ar") or p.get("name_en") or "",
@@ -308,6 +333,14 @@ def create_smart_router(db, main_db, require_tenant, get_tenant_admin, limiter=N
     async def list_competitor_watch(user: dict = Depends(require_tenant)):
         rows = await db.competitor_watch.find({}, {"_id": 0}).sort("created_at", -1).to_list(100)
         for r in rows:
+            # p590-006: one legacy poisoned doc used to blind the whole list
+            for _f in ("my_price", "competitor_price"):
+                _v = r.get(_f)
+                if isinstance(_v, float) and not math.isfinite(_v):
+                    r[_f] = None
+            for _h in (r.get("price_history") or []):
+                if isinstance(_h.get("price"), float) and not math.isfinite(_h["price"]):
+                    _h["price"] = None
             if r.get("my_price") and r.get("competitor_price"):
                 r["verdict"] = ("منافسك أرخص — راجع سعرك" if r["competitor_price"] < r["my_price"]
                                 else "سعرك أفضل ✓")
@@ -384,7 +417,13 @@ def create_smart_router(db, main_db, require_tenant, get_tenant_admin, limiter=N
         # doubled and returns are counted as fresh sales.
         sales = await db.sales.find({**rng, "status": {"$ne": "returned"}, "source": {"$ne": "webstore"}}, {"_id": 0}).to_list(2000)
         ecom = await db.ecom_orders.find({**rng, "status": {"$nin": ["cancelled", "refunded"]}}, {"_id": 0}).to_list(2000)
-        revenue = sum(float(s.get("total") or 0) for s in sales) + sum(float(o.get("total") or 0) for o in ecom)
+        def _ftotal(d):
+            try:
+                _v = float(d.get("total") or 0)
+            except (TypeError, ValueError):
+                return 0.0
+            return _v if math.isfinite(_v) else 0.0  # p590-006
+        revenue = sum(_ftotal(s) for s in sales) + sum(_ftotal(o) for o in ecom)
         pending = await db.ecom_orders.count_documents({"status": {"$in": ["new", "awaiting_confirmation"]}})
 
         # best product yesterday
@@ -468,6 +507,10 @@ def create_smart_router_ext(db, main_db, require_tenant, get_tenant_admin, get_t
     @router.get("/smart/wa-bot/settings")
     async def get_wa_bot(user: dict = Depends(get_tenant_admin)):
         s = await db.wa_bot_settings.find_one({"id": "main"}, {"_id": 0})
+        # p590-007: a legacy poisoned knob used to blind the read (strict-JSON 500)
+        if s and isinstance(s.get("max_suggestions"), float) \
+                and not math.isfinite(s["max_suggestions"]):
+            s["max_suggestions"] = WaBotSettings().max_suggestions
         return s or WaBotSettings().model_dump() | {"id": "main"}
 
     @router.put("/smart/wa-bot/settings")
@@ -538,12 +581,28 @@ def create_smart_router_ext(db, main_db, require_tenant, get_tenant_admin, get_t
         orders = await db.ecom_orders.find({**rng, "status": {"$nin": ["cancelled", "refunded"]}}, {"_id": 0}).to_list(2000)
         sales = await db.sales.find({**rng, "status": {"$nin": ["cancelled", "returned", "refunded"]},
                                      "source": {"$ne": "webstore"}}, {"_id": 0}).to_list(2000)
-        rev = sum(float(o.get("total") or 0) for o in orders) + sum(float(s2.get("total") or 0) for s2 in sales)
+        def _ftotal(d):
+            try:
+                _v = float(d.get("total") or 0)
+            except (TypeError, ValueError):
+                return 0.0
+            return _v if math.isfinite(_v) else 0.0  # p590-006
+        rev = sum(_ftotal(o) for o in orders) + sum(_ftotal(s2) for s2 in sales)
         return {"report": {"orders_count": len(orders) + len(sales), "revenue": round(rev, 2),
                            "window": {"from": started, "to": ended},
                            "summary_ar": f"يوم الهاي: {len(orders) + len(sales)} طلباً بـ {rev:,.0f} دج"}}
 
     return router
+
+
+def _safe_max_suggestions(v) -> int:
+    """p590-007: a legacy NaN/inf knob used to crash the webhook (int(NaN)
+    raises ValueError → 500 → provider retry storm)."""
+    try:
+        n = int(v)
+    except (TypeError, ValueError, OverflowError):
+        return 3
+    return max(1, min(10, n))
 
 
 async def handle_wa_sales_bot(db, tenant_id: str, parsed: dict, store_slug: str) -> bool:
@@ -582,7 +641,7 @@ async def handle_wa_sales_bot(db, tenant_id: str, parsed: dict, store_slug: str)
     products = await db.products.find(
         {**query, "quantity": {"$gt": 0}},
         {"_id": 0, "name_ar": 1, "name_en": 1, "sale_price": 1, "price": 1, "quantity": 1},
-    ).limit(int(settings.get("max_suggestions") or 3)).to_list(5)
+    ).limit(_safe_max_suggestions(settings.get("max_suggestions"))).to_list(5)
 
     link = f"https://nt-commerce.net/shop/{store_slug}" if store_slug else ""
     if products:
