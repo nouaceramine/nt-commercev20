@@ -335,11 +335,27 @@ async def create_tenant(tenant: TenantCreate, admin: dict = Depends(get_super_ad
         raise HTTPException(status_code=404, detail="الخطة غير موجودة")
     if tenant.agent_id:
         _agent = await db.saas_agents.find_one(
-            {"id": tenant.agent_id}, {"_id": 0, "id": 1, "is_active": 1})
+            {"id": tenant.agent_id}, {"_id": 0, "id": 1, "is_active": 1, "commission_fixed": 1})
         if not _agent:
             raise HTTPException(status_code=404, detail="الوكيل غير موجود")
         if _agent.get("is_active") is False:
             raise HTTPException(status_code=400, detail="الوكيل معطل")
+        # p597-005: stored plan/agent numerics are part of the write contract
+        # (P595 doctrine). A legacy NaN made `comm_amount > 0` False, so the
+        # tenant WAS created but the agent's commission row was silently never
+        # written; +Inf wrote a commission row with amount=inf. Fail CLOSED
+        # before any document exists.
+        def _poisoned_number(v):
+            return v is not None and (
+                isinstance(v, bool)
+                or not isinstance(v, (int, float))
+                or not math.isfinite(v)
+                or v < 0)
+        if any(_poisoned_number(plan.get(k)) for k in
+               ("monthly_price", "six_month_price", "yearly_price", "commission_rate")):
+            raise HTTPException(status_code=409, detail="بيانات الخطة تالفة — راجع الدعم")
+        if _poisoned_number(_agent.get("commission_fixed")):
+            raise HTTPException(status_code=409, detail="بيانات الوكيل تالفة — راجع الدعم")
 
     now = datetime.now(timezone.utc)
     if tenant.subscription_type == "monthly":

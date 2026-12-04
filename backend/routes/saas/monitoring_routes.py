@@ -2,6 +2,7 @@
 from fastapi import APIRouter, Depends, Query
 import math  # p579
 from utils.sale_sanitize import finite_or_zero  # p579
+from utils.money import FINITE_BAND  # p597
 from typing import List, Optional
 from datetime import datetime, timezone, timedelta
 
@@ -31,9 +32,12 @@ async def get_monitoring_data(admin: dict = Depends(get_super_admin)):
 
         # Total revenue = sum of all sales totals for this tenant
         rev_agg = await tenant_db.sales.aggregate([
+            # p597-002: FINITE_BAND before $sum — one legacy NaN sale in ONE
+            # tenant must not NaN the row and blind every tenant's surface
+            {"$match": {"total": FINITE_BAND}},
             {"$group": {"_id": None, "total": {"$sum": "$total"}}}
         ]).to_list(1)
-        total_revenue = float(rev_agg[0]["total"]) if rev_agg else 0.0
+        total_revenue = finite_or_zero(rev_agg[0]["total"]) if rev_agg else 0.0
 
         # Last activity = most recent sale created_at
         last_sale = await tenant_db.sales.find_one(
@@ -157,18 +161,23 @@ async def get_saas_stats(admin: dict = Depends(get_super_admin)):
 
     start_of_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
+    # p597-001: the P579-001 read doctrine reached /saas/payments and
+    # /saas/finance-reports but never these aggregation siblings — one legacy
+    # NaN payment blinded BOTH KPI surfaces (strict-JSON 500)
     monthly_revenue_cursor = db.saas_payments.aggregate([
-        {"$match": {"created_at": {"$gte": start_of_month.isoformat()}}},
+        {"$match": {"created_at": {"$gte": start_of_month.isoformat()},
+                    "amount": FINITE_BAND}},
         {"$group": {"_id": None, "total": {"$sum": "$amount"}}}
     ])
     monthly_revenue_result = await monthly_revenue_cursor.to_list(1)
-    monthly_revenue = monthly_revenue_result[0]["total"] if monthly_revenue_result else 0
+    monthly_revenue = finite_or_zero(monthly_revenue_result[0]["total"]) if monthly_revenue_result else 0.0
 
     total_revenue_cursor = db.saas_payments.aggregate([
+        {"$match": {"amount": FINITE_BAND}},
         {"$group": {"_id": None, "total": {"$sum": "$amount"}}}
     ])
     total_revenue_result = await total_revenue_cursor.to_list(1)
-    total_revenue = total_revenue_result[0]["total"] if total_revenue_result else 0
+    total_revenue = finite_or_zero(total_revenue_result[0]["total"]) if total_revenue_result else 0.0
 
     plans = await db.saas_plans.find({}, {"_id": 0, "id": 1, "name_ar": 1}).to_list(100)
     plans_distribution = {}
@@ -203,12 +212,13 @@ async def get_stats_extended(admin: dict = Depends(get_super_admin)):
 
     start_of_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
-    revenue_cursor = db.saas_payments.aggregate([
-        {"$match": {"created_at": {"$gte": start_of_month.isoformat()}}},
+    revenue_cursor = db.saas_payments.aggregate([  # p597-001
+        {"$match": {"created_at": {"$gte": start_of_month.isoformat()},
+                    "amount": FINITE_BAND}},
         {"$group": {"_id": None, "total": {"$sum": "$amount"}}}
     ])
     revenue_result = await revenue_cursor.to_list(1)
-    monthly_revenue = revenue_result[0]["total"] if revenue_result else 0
+    monthly_revenue = finite_or_zero(revenue_result[0]["total"]) if revenue_result else 0.0
 
     return {
         "total_tenants": total_tenants,

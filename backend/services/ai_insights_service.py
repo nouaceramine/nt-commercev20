@@ -13,6 +13,7 @@ import logging
 from datetime import datetime, timezone, timedelta
 
 from config.database import main_db
+from utils.money import FINITE_BAND, finite_or_zero  # p597-003
 
 logger = logging.getLogger(__name__)
 
@@ -45,11 +46,14 @@ async def _gather_platform_metrics() -> dict:
     # Debt overview (mocked-safe — works even when table is empty)
     try:
         debts_pipeline = [
-            {"$match": {"status": {"$in": ["pending", "overdue"]}}},
+            # p597-003: one legacy NaN remaining_amount blinded the AI card
+            # for a whole cache cycle — FINITE_BAND before $sum
+            {"$match": {"status": {"$in": ["pending", "overdue"]},
+                        "remaining_amount": FINITE_BAND}},
             {"$group": {"_id": None, "total": {"$sum": "$remaining_amount"}, "count": {"$sum": 1}}},
         ]
         debts = await main_db.saas_debts.aggregate(debts_pipeline).to_list(1)
-        outstanding_debt_total = float(debts[0]["total"]) if debts else 0.0
+        outstanding_debt_total = finite_or_zero(debts[0]["total"]) if debts else 0.0
         outstanding_debt_count = int(debts[0]["count"]) if debts else 0
     except Exception:
         outstanding_debt_total = 0.0

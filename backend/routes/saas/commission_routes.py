@@ -534,14 +534,16 @@ async def get_service_commission_config(admin: dict = Depends(get_super_admin)):
     pc = await main_db.platform_config.find_one({"id": "global"}, {"_id": 0}) or {}
     from services.ai.usage_meter import get_billing_config
     ai_cfg = await get_billing_config(main_db)
-    sms_price = float(pc.get("sms_credit_price") or 0)
-    sms_cost = float(pc.get("sms_platform_cost") or 0)
+    # p597-004: stored config is part of the read contract — a legacy NaN
+    # price/margin falls back to 0, it must not blind the page (strict-JSON 500)
+    sms_price = finite_or_zero(pc.get("sms_credit_price"))
+    sms_cost = finite_or_zero(pc.get("sms_platform_cost"))
     sms_margin_pct = round((sms_price - sms_cost) / sms_price * 100, 2) if sms_price > 0 else 0.0
     return {
         "services": {
-            "iptv": {"platform_margin_pct": float((svc_docs.get("iptv") or {}).get("platform_margin_pct") or 0)},
+            "iptv": {"platform_margin_pct": finite_or_zero((svc_docs.get("iptv") or {}).get("platform_margin_pct"))},  # p597-004
             "sms": {"credit_price": sms_price, "platform_cost": sms_cost, "margin_pct": sms_margin_pct},
-            "ai": {"margin_pct": float(ai_cfg.get("margin_pct") or 0)},
+            "ai": {"margin_pct": finite_or_zero(ai_cfg.get("margin_pct"))},  # p597-004 (belt over p590-002)
         }
     }
 
