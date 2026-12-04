@@ -2952,6 +2952,242 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             a["amount"] = round(a["amount"], 2)
         return {"date": day.isoformat(), "families": out}
 
+    # ---------- p597: برنامج العمال — ملفات، حضور يومي، سلف، تسديدات، مستحقات ----------
+    class WorkerCreate(BaseModel):
+        name: str
+        daily_wage: float
+        role: Optional[str] = ""
+        phone: Optional[str] = ""
+
+    class WorkerUpdate(BaseModel):
+        name: Optional[str] = None
+        daily_wage: Optional[float] = None
+        role: Optional[str] = None
+        phone: Optional[str] = None
+        active: Optional[bool] = None
+
+    class AttendanceBody(BaseModel):
+        date: Optional[str] = None
+        present: bool = True
+
+    class MoneyBody(BaseModel):
+        amount: float
+        expense_id: Optional[str] = None
+        notes: Optional[str] = ""
+        date: Optional[str] = None
+
+    _dz = timezone(timedelta(hours=1))
+
+    def _day_iso(d: Optional[str] = None) -> str:
+        return (str(d) if d else _now().astimezone(_dz).date().isoformat())[:10]
+
+    async def _worker_fin(wid: str) -> dict:
+        w = await db.workers.find_one({"id": wid}, {"_id": 0})
+        if not w:
+            raise HTTPException(status_code=404, detail="العامل غير موجود")
+        wage = float(w.get("daily_wage") or 0)
+        att = await db.worker_attendance.find(
+            {"worker_id": wid, "present": True}, {"_id": 0, "date": 1}
+        ).to_list(5000)
+        accrued = round(len(att) * wage, 2)
+        adv = await db.worker_advances.find(
+            {"worker_id": wid}, {"_id": 0, "amount": 1}
+        ).to_list(5000)
+        adv_total = round(sum(float(a.get("amount") or 0) for a in adv), 2)
+        pays = await db.worker_payouts.find(
+            {"worker_id": wid}, {"_id": 0, "amount": 1}
+        ).to_list(5000)
+        pay_total = round(sum(float(x.get("amount") or 0) for x in pays), 2)
+        return {
+            "present_days": len(att),
+            "wages_accrued": accrued,
+            "advances_total": adv_total,
+            "payouts_total": pay_total,
+            "balance": round(accrued - adv_total - pay_total, 2),
+        }
+
+    @router.get("/workers")
+    async def list_workers(user: dict = Depends(get_current_user)):
+        ws = await db.workers.find({}, {"_id": 0}).sort("created_at", 1).to_list(500)
+        out = []
+        for w in ws:
+            out.append({**w, **await _worker_fin(w["id"])})
+        return {"workers": out}
+
+    @router.post("/workers")
+    async def create_worker(
+        data: WorkerCreate, user: dict = Depends(get_current_user)
+    ):
+        name = (data.name or "").strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="اسم العامل مطلوب")
+        if data.daily_wage is None or float(data.daily_wage) <= 0:
+            raise HTTPException(
+                status_code=400, detail="الأجرة اليومية يجب أن تكون أكبر من صفر"
+            )
+        doc = {
+            "id": str(uuid.uuid4()),
+            "name": name,
+            "daily_wage": round(float(data.daily_wage), 2),
+            "role": (data.role or "").strip(),
+            "phone": (data.phone or "").strip(),
+            "active": True,
+            "created_at": _now().isoformat(),
+            "created_by": user.get("name", ""),
+        }
+        await db.workers.insert_one(doc)
+        doc.pop("_id", None)
+        return {**doc, **await _worker_fin(doc["id"])}
+
+    @router.put("/workers/{wid}")
+    async def update_worker(
+        wid: str, data: WorkerUpdate, user: dict = Depends(get_current_user)
+    ):
+        upd = {}
+        if data.name is not None and data.name.strip():
+            upd["name"] = data.name.strip()
+        if data.daily_wage is not None:
+            if float(data.daily_wage) <= 0:
+                raise HTTPException(
+                    status_code=400, detail="الأجرة اليومية يجب أن تكون أكبر من صفر"
+                )
+            upd["daily_wage"] = round(float(data.daily_wage), 2)
+        if data.role is not None:
+            upd["role"] = data.role.strip()
+        if data.phone is not None:
+            upd["phone"] = data.phone.strip()
+        if data.active is not None:
+            upd["active"] = bool(data.active)
+        if upd:
+            res = await db.workers.update_one({"id": wid}, {"$set": upd})
+            if res.matched_count != 1:
+                raise HTTPException(status_code=404, detail="العامل غير موجود")
+        w = await db.workers.find_one({"id": wid}, {"_id": 0})
+        return {**w, **await _worker_fin(wid)}
+
+    @router.delete("/workers/{wid}")
+    async def archive_worker(wid: str, user: dict = Depends(get_current_user)):
+        res = await db.workers.update_one({"id": wid}, {"$set": {"active": False}})
+        if res.matched_count != 1:
+            raise HTTPException(status_code=404, detail="العامل غير موجود")
+        return {"ok": True}
+
+    @router.get("/workers-attendance")
+    async def workers_attendance(
+        date: Optional[str] = None, user: dict = Depends(get_current_user)
+    ):
+        day = _day_iso(date)
+        ws = await db.workers.find(
+            {"active": {"$ne": False}},
+            {"_id": 0, "id": 1, "name": 1, "daily_wage": 1, "role": 1},
+        ).sort("created_at", 1).to_list(500)
+        att = await db.worker_attendance.find(
+            {"date": day}, {"_id": 0, "worker_id": 1, "present": 1}
+        ).to_list(1000)
+        pmap = {a["worker_id"]: bool(a.get("present")) for a in att}
+        return {
+            "date": day,
+            "items": [{**w, "present": pmap.get(w["id"], False)} for w in ws],
+        }
+
+    @router.post("/workers/{wid}/attendance")
+    async def set_attendance(
+        wid: str, data: AttendanceBody, user: dict = Depends(get_current_user)
+    ):
+        day = _day_iso(data.date)
+        res = await db.worker_attendance.update_one(
+            {"worker_id": wid, "date": day},
+            {
+                "$set": {
+                    "worker_id": wid,
+                    "date": day,
+                    "present": bool(data.present),
+                    "recorded_at": _now().isoformat(),
+                    "recorded_by": user.get("name", ""),
+                }
+            },
+            upsert=True,
+        )
+        return {"ok": True, "date": day, "present": bool(data.present)}
+
+    async def _add_money(
+        wid: str, data: MoneyBody, user: dict, coll: str
+    ) -> dict:
+        await _worker_fin(wid)  # 404 إن لم يوجد العامل
+        amt = float(data.amount or 0)
+        if amt <= 0:
+            raise HTTPException(
+                status_code=400, detail="المبلغ يجب أن يكون أكبر من صفر"
+            )
+        doc = {
+            "id": str(uuid.uuid4()),
+            "worker_id": wid,
+            "amount": round(amt, 2),
+            "expense_id": data.expense_id or None,
+            "notes": (data.notes or "").strip(),
+            "date": _day_iso(data.date),
+            "created_at": _now().isoformat(),
+            "created_by": user.get("name", ""),
+        }
+        await db[coll].insert_one(doc)
+        doc.pop("_id", None)
+        return doc
+
+    @router.post("/workers/{wid}/advance")
+    async def add_advance(
+        wid: str, data: MoneyBody, user: dict = Depends(get_current_user)
+    ):
+        return await _add_money(wid, data, user, "worker_advances")
+
+    @router.post("/workers/{wid}/payout")
+    async def add_payout(
+        wid: str, data: MoneyBody, user: dict = Depends(get_current_user)
+    ):
+        return await _add_money(wid, data, user, "worker_payouts")
+
+    @router.get("/workers/{wid}/ledger")
+    async def worker_ledger(wid: str, user: dict = Depends(get_current_user)):
+        w = await db.workers.find_one({"id": wid}, {"_id": 0})
+        if not w:
+            raise HTTPException(status_code=404, detail="العامل غير موجود")
+        wage = float(w.get("daily_wage") or 0)
+        att = await db.worker_attendance.find(
+            {"worker_id": wid}, {"_id": 0, "date": 1, "present": 1}
+        ).to_list(5000)
+        adv = await db.worker_advances.find(
+            {"worker_id": wid}, {"_id": 0, "date": 1, "amount": 1, "notes": 1}
+        ).to_list(5000)
+        pays = await db.worker_payouts.find(
+            {"worker_id": wid}, {"_id": 0, "date": 1, "amount": 1, "notes": 1}
+        ).to_list(5000)
+        rows = []
+        for a in att:
+            rows.append({
+                "kind": "attendance",
+                "date": a.get("date") or "",
+                "present": bool(a.get("present")),
+                "amount": wage if a.get("present") else 0,
+                "notes": "",
+            })
+        for x in adv:
+            rows.append({
+                "kind": "advance",
+                "date": x.get("date") or "",
+                "present": None,
+                "amount": float(x.get("amount") or 0),
+                "notes": x.get("notes") or "",
+            })
+        for x in pays:
+            rows.append({
+                "kind": "payout",
+                "date": x.get("date") or "",
+                "present": None,
+                "amount": float(x.get("amount") or 0),
+                "notes": x.get("notes") or "",
+            })
+        rows.sort(key=lambda r: r.get("date") or "", reverse=True)
+        return {"worker": w, "rows": rows, **await _worker_fin(wid)}
+
     # ---------- p558: لوحة العمليات اليومية — مدخول/مخروج/صافي اليوم داخل POS المطعم ----------
     @router.get("/daily-ops")
     async def daily_ops(
@@ -2995,7 +3231,29 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         pur_paid = round(sum(float(p.get("paid_amount") or 0) for p in pur_docs), 2)
         pur_total = round(sum(float(p.get("total") or 0) for p in pur_docs), 2)
 
-        out_total = round(exp_total + pur_paid, 2)
+        # p597: أجور عمال الحاضرين اليوم — تُخصم تلقائيًا من صافي اليوم وتظهر في العمليات اليومية
+        att_today = await db.worker_attendance.find(
+            {"date": day.isoformat(), "present": True}, {"_id": 0, "worker_id": 1}
+        ).to_list(1000)
+        wids = [a.get("worker_id") for a in att_today if a.get("worker_id")]
+        w_docs = (
+            await db.workers.find(
+                {"id": {"$in": wids}, "active": {"$ne": False}},
+                {"_id": 0, "id": 1, "name": 1, "daily_wage": 1},
+            ).to_list(1000)
+            if wids else []
+        )
+        wages_workers = [
+            {
+                "worker_id": w["id"],
+                "name": w.get("name") or "",
+                "daily_wage": float(w.get("daily_wage") or 0),
+            }
+            for w in w_docs
+        ]
+        wages_today = round(sum(w["daily_wage"] for w in wages_workers), 2)
+
+        out_total = round(exp_total + pur_paid + wages_today, 2)
         return {
             "date": day.isoformat(),
             "income": income,
@@ -3009,6 +3267,8 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             "purchases_paid": pur_paid,
             "out_total": out_total,
             "net": round(income - out_total, 2),
+            "wages_today": wages_today,
+            "wages_workers": wages_workers,
             "expenses": [
                 {
                     "id": e.get("id"),

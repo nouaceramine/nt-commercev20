@@ -2,7 +2,8 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { Card, CardContent } from "../components/ui/card";
 import { Button } from "../components/ui/button";
 import { Badge } from "../components/ui/badge";
-import { Clock, ChefHat, CheckCircle2, RefreshCw, Printer, Volume2, VolumeX, Download } from "lucide-react";  // p338+p381+p390
+import { Clock, ChefHat, CheckCircle2, RefreshCw, Printer, Volume2, VolumeX, Download, LogOut } from "lucide-react";  // p338+p381+p390+p597
+import { useAuth } from "../contexts/AuthContext";  // p597
 import apiClient from "../lib/apiClient";
 import { startRealtime, onEvent, stopRealtime } from "../lib/realtime";
 import { toast } from "sonner";
@@ -36,6 +37,7 @@ const elapsedMin = (iso) => {
   return Math.max(0, Math.floor(m));
 };
 export default function KitchenDisplayPage() {
+  const { isCook, logout } = useAuth();  // p597
   const [orders, setOrders] = useState([]);
   const [loading, setLoading] = useState(true);
   const [, setTick] = useState(0);
@@ -264,6 +266,13 @@ export default function KitchenDisplayPage() {
   };
   return (
     <div className="min-h-screen bg-background p-4 space-y-4" dir="rtl" data-testid="kds-page">
+      {/* p597: الطباخ — زر خروج من الشاشة المعزولة */}
+      {isCook && (
+        <button onClick={logout} title="خروج" data-testid="cook-logout"
+          className="fixed top-3 left-3 z-50 p-2 rounded-lg bg-black/50 text-white hover:bg-black/70 shadow">
+          <LogOut className="h-5 w-5" />
+        </button>
+      )}
       <div className="flex items-center justify-between flex-wrap gap-2">
         <h1 className="text-2xl font-bold flex items-center gap-2"><ChefHat className="h-7 w-7" /> شاشة المطبخ</h1>
         <div className="hidden lg:flex items-center gap-2 flex-wrap">

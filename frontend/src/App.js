@@ -39,6 +39,7 @@ const DriverPage = lazy(() => import("./pages/store/DriverPage"));  // p273
 const AddProductPage = lazy(() => import("./pages/AddProductPage"));  // p273
 const EditProductPage = lazy(() => import("./pages/EditProductPage"));  // p273
 const UsersPage = lazy(() => import("./pages/UsersPage"));  // p273
+const WorkersPage = lazy(() => import("./pages/WorkersPage"));  // p597
 const POSPage = lazy(() => import("./pages/POSPage"));  // p273
 
 // p583: restaurant/pizzeria tenants — the general POS is replaced by the
@@ -227,7 +228,7 @@ const DailyReportPage = lazy(() => import("./pages/DailyReportPage"));  // p273
 
 // Protected Route Component
 const ProtectedRoute = ({ children, adminOnly = false, tenantOnly = false, superAdminOnly = false, cashierBlocked = false, featureKey = null }) => {
-  const { isAuthenticated, loading, isAdmin, isSuperAdmin, isEffectiveSuperAdmin, isTenant, isCashier, user: _user, isFeatureEnabled } = useAuth();
+  const { isAuthenticated, loading, isAdmin, isSuperAdmin, isEffectiveSuperAdmin, isTenant, isCashier, isCook, user: _user, isFeatureEnabled } = useAuth();
 
   if (loading) {
     return (
@@ -262,6 +263,14 @@ const ProtectedRoute = ({ children, adminOnly = false, tenantOnly = false, super
     const path = window.location.pathname;
     const allowed = CASHIER_ALLOWED_PATHS.some(p => p === '/pos' ? path === '/pos' || path.startsWith('/pos/') : path.startsWith(p));
     if (!allowed || cashierBlocked) {
+      return <AccessDeniedPage />;
+    }
+  }
+
+  // p597: الطباخ يرى شاشة المطبخ فقط — كل المسارات الأخرى ممنوعة
+  if (isCook) {
+    const path = window.location.pathname;
+    if (!path.startsWith('/kitchen')) {
       return <AccessDeniedPage />;
     }
   }
@@ -318,7 +327,7 @@ const CustomDomainStore = () => {
 };
 
 const HomeRouter = () => {
-  const { isAuthenticated, loading, isSuperAdmin, isAgent } = useAuth();
+  const { isAuthenticated, loading, isSuperAdmin, isAgent, isCook } = useAuth();
 
   if (loading) {
     return (
@@ -333,6 +342,7 @@ const HomeRouter = () => {
   }
   if (isSuperAdmin) return <Navigate to="/saas-admin" replace />;
   if (isAgent) return <Navigate to="/agent/dashboard" replace />;
+  if (isCook) return <Navigate to="/kitchen" replace />;
   // Authenticated tenant/cashier/admin → real dashboard
   return (
     <ProtectedRoute>
@@ -346,7 +356,7 @@ const HomeRouter = () => {
 // Previously this path did not exist, so post-login redirects to /dashboard
 // fell into the catch-all "*" route and bounced users back to "/".
 const DashboardRouter = () => {
-  const { isAuthenticated, loading, isSuperAdmin, isAgent, isTenant: _isTenant } = useAuth();
+  const { isAuthenticated, loading, isSuperAdmin, isAgent, isCook, isTenant: _isTenant } = useAuth();
 
   if (loading) {
     return (
@@ -361,6 +371,7 @@ const DashboardRouter = () => {
   }
   if (isSuperAdmin) return <Navigate to="/saas-admin" replace />;
   if (isAgent) return <Navigate to="/agent/dashboard" replace />;
+  if (isCook) return <Navigate to="/kitchen" replace />;
   // p160: tenants also land on the unified dashboard (no separate /tenant/dashboard)
   // admin / cashier / demo / tenant → main dashboard
   return (
@@ -1314,6 +1325,14 @@ function AppRoutes() {
         element={
           <ProtectedRoute featureKey="restaurant">
             <KitchenDisplayPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/workers"
+        element={
+          <ProtectedRoute featureKey="restaurant">
+            <WorkersPage />
           </ProtectedRoute>
         }
       />

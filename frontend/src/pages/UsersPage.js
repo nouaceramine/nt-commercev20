@@ -34,7 +34,7 @@ import {
   DialogTitle,
 } from '../components/ui/dialog';
 import { toast } from 'sonner';
-import { Users, Trash2, Shield, User, Plus as _Plus, Eye, EyeOff, UserPlus, KeyRound } from 'lucide-react';
+import { Users, Trash2, Shield, User, Plus as _Plus, Eye, EyeOff, UserPlus, KeyRound, ChefHat } from 'lucide-react';
 
 export default function UsersPage() {
   const { t, language } = useLanguage();
@@ -69,6 +69,7 @@ export default function UsersPage() {
     { value: 'accountant', label: language === 'ar' ? 'محاسب' : 'Accountant', icon: User },
     { value: 'inventory_manager', label: language === 'ar' ? 'مدير مخزون' : 'Inventory Manager', icon: User },
     { value: 'delivery', label: language === 'ar' ? 'مندوب توصيل' : 'Delivery', icon: User },
+    { value: 'cook', label: language === 'ar' ? 'طباخ (شاشة المطبخ فقط)' : 'Cuisinier (cuisine)', icon: ChefHat },
     { value: 'technician', label: language === 'ar' ? 'فني صيانة' : 'Technician', icon: User },
     { value: 'user', label: language === 'ar' ? 'مستخدم' : 'User', icon: User },
   ];

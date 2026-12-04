@@ -111,7 +111,7 @@ const iconMap = {
 export const Layout = ({ children }) => {
   const { t, language, toggleLanguage, isRTL } = useLanguage();
   // Get user type and features
-  const { user, logout, isAdmin, isSuperAdmin, isEffectiveSuperAdmin, isImpersonating, stopImpersonation, isTenant, isCashier, isFeatureEnabled } = useAuth();
+  const { user, logout, isAdmin, isSuperAdmin, isEffectiveSuperAdmin, isImpersonating, stopImpersonation, isTenant, isCashier, isCook, isFeatureEnabled } = useAuth();
   // p583: restaurant/pizzeria sector — simplified sidebar + restaurant POS replaces the general POS
   const isRestoSector = ['restaurant', 'pizzeria'].includes(((user && user.business_type) || '').toLowerCase());
   const posPath = isRestoSector ? '/restaurant-pos' : '/pos';
@@ -786,6 +786,7 @@ export const Layout = ({ children }) => {
       items: [
         { path: '/cash', icon: Wallet, label: t.cashManagement },
         { path: '/expenses', icon: Receipt, label: language === 'ar' ? 'المصاريف' : 'Dépenses' },
+        { path: '/workers', icon: Users, label: language === 'ar' ? 'العمال' : 'Employes', featureKey: 'restaurant' },
         { path: '/daily-report', icon: Calendar, label: language === 'ar' ? 'التقرير اليومي' : 'Rapport journalier' },
         { path: '/reports', icon: BarChart3, label: language === 'ar' ? 'التقارير' : 'Rapports', featureKey: 'reports' },
       ]
@@ -976,6 +977,19 @@ export const Layout = ({ children }) => {
     if (path === '/') return location.pathname === '/';
     return location.pathname.startsWith(path);
   };
+
+  // p597: الطباخ يرى شاشة المطبخ فقط — بلا قائمة جانبية ولا ترويسة ولا شريط سفلي
+  if (isCook) {
+    return (
+      <div className="min-h-screen bg-background">
+        <button onClick={logout} title={language === 'ar' ? 'خروج' : 'Sortir'} data-testid="cook-logout"
+          className="fixed top-2 left-2 z-50 p-2 rounded-lg bg-black/40 text-white hover:bg-black/60">
+          <LogOut className="h-4 w-4" />
+        </button>
+        <main>{children}</main>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-background">

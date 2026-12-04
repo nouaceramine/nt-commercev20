@@ -176,6 +176,7 @@ export const AuthProvider = ({ children }) => {
   const isTenant = user?.user_type === 'tenant' || user?.role === 'tenant' || user?.role === 'tenant_admin';
   const isAgent = user?.user_type === 'agent' || user?.role === 'agent';
   const isCashier = user?.role === 'cashier';
+  const isCook = user?.role === 'cook';  // p597: الطباخ — شاشة المطبخ فقط
   // Super-admin impersonating a tenant: we require BOTH the preserved super-admin token
   // AND an explicit is_impersonating flag to avoid stale state granting elevated access.
   const isImpersonating = typeof window !== 'undefined'
@@ -223,6 +224,7 @@ export const AuthProvider = ({ children }) => {
     isTenant,
     isAgent,
     isCashier,
+    isCook,
     isAuthenticated: !!user,
     features,
     limits,

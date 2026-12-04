@@ -366,9 +366,13 @@ def create_auth_users_routes(db, main_db, get_current_user, get_admin_user, get_
                             "access_token": access_token,
                             "user_type": "tenant",
                             # p530-B2: POS-facing roles land directly on /pos
-                            "redirect_to": (("/restaurant-pos" if _is_resto else "/pos")
-                                            if emp_user.get("role") in ("seller", "cashier")
-                                            else "/tenant/dashboard"),
+                            # p597: الطباخ يدخل مباشرة على شاشة المطبخ المعزولة
+                            "redirect_to": (
+                                "/kitchen" if emp_user.get("role") == "cook"
+                                else (("/restaurant-pos" if _is_resto else "/pos")
+                                      if emp_user.get("role") in ("seller", "cashier")
+                                      else "/tenant/dashboard")
+                            ),
                             "user": {
                                 "id": emp_user["id"],
                                 "email": emp_user["email"],

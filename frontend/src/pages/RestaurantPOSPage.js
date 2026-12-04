@@ -641,6 +641,11 @@ export default function RestaurantPOSPage() {
                   <div className="text-[11px] font-bold text-muted-foreground mt-1">{isAr ? 'المخروج اليومي' : 'Sorties'}</div>
                   <div className="text-lg font-black text-red-700 dark:text-red-400">{fmt(ops?.out_total || 0)}</div>
                   <div className="text-[10px] text-muted-foreground">{isAr ? `مصاريف ${fmt(ops?.expenses_total || 0)} + مشتريات ${fmt(ops?.purchases_paid || 0)}` : `dep. ${fmt(ops?.expenses_total || 0)} + achats ${fmt(ops?.purchases_paid || 0)}`}</div>
+                  {(ops?.wages_today || 0) > 0 && (
+                    <div className="text-[10px] font-bold text-orange-600 mt-0.5" data-testid="daily-ops-wages-line">
+                      {isAr ? `+ أجور عمال ${fmt(ops.wages_today)}` : `+ salaires ${fmt(ops.wages_today)}`}
+                    </div>
+                  )}
                 </div>
                 <div className={`rounded-xl border-2 p-3 text-center ${(ops?.net || 0) >= 0 ? 'border-primary/60 bg-primary/5' : 'border-orange-500/60 bg-orange-50/60'}`} data-testid="daily-ops-net">
                   <Scale className="h-5 w-5 mx-auto text-primary" />
@@ -649,6 +654,23 @@ export default function RestaurantPOSPage() {
                   <div className="text-[10px] text-muted-foreground">{isAr ? 'مدخول − مخروج' : 'entrees - sorties'}</div>
                 </div>
               </div>
+
+              {/* p597: أجور عمال الحاضرين اليوم — تُخصم تلقائيًا من صافي اليوم */}
+              {(ops?.wages_today || 0) > 0 && (
+                <div className="rounded-xl border border-orange-500/40 bg-orange-50/40 dark:bg-orange-950/20 p-3" data-testid="daily-ops-wages">
+                  <div className="flex items-center justify-between mb-1.5">
+                    <div className="text-sm font-bold">{isAr ? 'أجور عمال اليوم (حضور) — تُخصم تلقائيًا' : 'Salaires du jour'}</div>
+                    <span className="font-black text-orange-600" dir="ltr">-{fmt(ops.wages_today)}</span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(ops?.wages_workers || []).map(w => (
+                      <span key={w.worker_id} className="px-2 py-1 rounded-full bg-background border text-[11px] font-semibold" data-testid={`daily-ops-wage-${w.worker_id}`}>
+                        {w.name} — {fmt(w.daily_wage)}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* تسجيل مصروف سريع */}
               <div className="rounded-xl border p-3 space-y-2" data-testid="daily-ops-quick">
