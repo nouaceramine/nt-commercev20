@@ -744,24 +744,23 @@ export default function RestaurantPOSPage() {
                   if (needDlg) { setModFor(g); setSelVar(g.variants[0]); setModSel({}); setCustPrice(''); }
                   else addDish(g.variants[0]);
                 }}
-                className="shrink-0 relative w-24 rounded-xl border border-orange-500/50 bg-card overflow-hidden text-right active:scale-95 transition-transform">
-                {g.image_url ? (
-                  <img src={g.image_url} alt="" className="w-full h-12 object-cover" loading="lazy" />
-                ) : (
-                  <div className="w-full h-12 bg-muted flex items-center justify-center">
-                    <Flame className="h-4 w-4 text-orange-500" />
-                  </div>
-                )}
-                <span className="absolute top-0.5 right-0.5 bg-orange-500 text-white rounded-full p-0.5" title={isAr ? 'الأكثر مبيعًا' : 'Top'}>
-                  <Flame className="h-2.5 w-2.5" />
+                className="shrink-0 relative w-24 flex flex-col items-center gap-1 text-center active:scale-95 transition-transform">
+                {/* p591b: أيقونة دائرية واضحة */}
+                <span className="relative block w-20 h-20 rounded-full ring-2 ring-orange-500/60 overflow-hidden bg-muted shadow-sm">
+                  {g.image_url ? (
+                    <img src={g.image_url} alt="" className="w-full h-full object-cover" loading="lazy" />
+                  ) : (
+                    <span className="w-full h-full flex items-center justify-center">
+                      <Flame className="h-6 w-6 text-orange-500" />
+                    </span>
+                  )}
                 </span>
-                <div className="p-1">
-                  <div className="text-[10px] font-bold leading-tight line-clamp-2">{g.base}</div>
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-primary font-bold text-[11px]">{fmt(g.variants[0].retail_price)}{g.variants.length > 1 ? '+' : ''}</span>
-                    <span className="text-[9px] text-muted-foreground" dir="ltr">×{g.qty}</span>
-                  </div>
-                </div>
+                <span className="absolute top-0 right-1 bg-orange-500 text-white rounded-full p-1 shadow" title={isAr ? 'الأكثر مبيعًا' : 'Top'}>
+                  <Flame className="h-3 w-3" />
+                </span>
+                <span className="absolute top-0 left-1 bg-black/70 text-white rounded-md px-1 py-0.5 text-[9px] font-bold" dir="ltr">×{g.qty}</span>
+                <span className="text-[10px] font-bold leading-tight line-clamp-2 w-full">{g.base}</span>
+                <span className="text-primary font-bold text-[11px]">{fmt(g.variants[0].retail_price)}{g.variants.length > 1 ? '+' : ''}</span>
               </button>
             ))}
           </div>
