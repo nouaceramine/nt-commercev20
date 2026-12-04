@@ -1,11 +1,36 @@
 """Recharge Config Routes — Admin manages operator commissions + monitors all-tenant recharges."""
-from fastapi import APIRouter, Depends
+import math
+
+from fastapi import APIRouter, Depends, HTTPException
 from datetime import datetime, timezone
 
 from config.database import db, main_db
+from utils.money import finite_or_zero, sanitize_finite_tree
 from .helpers import get_super_admin
 
 router = APIRouter(tags=["Recharge Config"])
+
+
+def _clean_commission(v):
+    """P591-004: write-wall — NaN/negative/>100 commissions were upserted
+    (response 500 AFTER the write) and blinded both the admin config and every
+    tenant's /recharge/config."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="النسبة غير صالحة")
+    if not math.isfinite(f) or f < 0 or f > 100:
+        raise HTTPException(status_code=400, detail="النسبة غير صالحة")
+    return f
+
+
+def _finite_or_default(v, default):
+    """Read-side fallback for legacy poisoned overrides (P591-004)."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return default
+    return f if math.isfinite(f) else default
 
 DEFAULT_OPERATORS = {
     "mobilis": {"name": "موبيليس", "name_en": "Mobilis", "commission": 3, "platform_commission": 3, "amounts": [100, 200, 500, 1000, 2000, 5000]},
@@ -31,6 +56,10 @@ async def get_recharge_config(admin: dict = Depends(get_super_admin)):
         doc = await db.recharge_operator_config.find_one({"operator": key}, {"_id": 0})
         if doc:
             merged = {**defaults, **doc}
+            # P591-004: legacy poisoned override falls back to the default
+            for k in ("commission", "platform_commission"):
+                if k in doc:
+                    merged[k] = _finite_or_default(doc.get(k), defaults.get(k, 0))
         else:
             merged = {"operator": key, **defaults}
         result.append(merged)
@@ -46,9 +75,9 @@ async def update_operator_config(operator_key: str, body: dict, admin: dict = De
 
     update = {"updated_at": datetime.now(timezone.utc).isoformat(), "updated_by": admin.get("email", "")}
     if "commission" in body:
-        update["commission"] = float(body["commission"])
+        update["commission"] = _clean_commission(body["commission"])
     if "platform_commission" in body:
-        update["platform_commission"] = float(body["platform_commission"])
+        update["platform_commission"] = _clean_commission(body["platform_commission"])
     if "amounts" in body and isinstance(body["amounts"], list):
         update["amounts"] = [int(a) for a in body["amounts"] if str(a).isdigit()]
 
@@ -66,6 +95,9 @@ async def get_all_recharge_transactions(
     admin: dict = Depends(get_super_admin)
 ):
     """Admin: get recent recharge wallet transactions across all tenants."""
+    # P591-005: clamp — limit=-5 crashed pymongo, and an unbounded one read
+    # the whole ledger (the P572/P574 skip-limit doctrine).
+    limit = max(1, min(limit, 500))
     txns = await main_db.wallet_transactions.find(
         {"reference_type": "recharge"},
         {"_id": 0}
@@ -74,10 +106,12 @@ async def get_all_recharge_transactions(
     total_count = await main_db.wallet_transactions.count_documents({"reference_type": "recharge"})
     total_amount = 0.0
     async for t in main_db.wallet_transactions.find({"reference_type": "recharge"}, {"amount": 1, "_id": 0}):
-        total_amount += float(t.get("amount", 0))
+        # P591-005: float() crashed on legacy TEXT rows and NaN blinded the
+        # whole endpoint (strict-JSON 500) — sanitize both.
+        total_amount += finite_or_zero(t.get("amount", 0))
 
     return {
-        "transactions": txns,
+        "transactions": sanitize_finite_tree(txns),
         "total_count": total_count,
         "total_amount": round(total_amount, 2),
     }

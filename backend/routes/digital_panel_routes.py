@@ -770,7 +770,9 @@ def create_digital_panel_routes(db, main_db, require_tenant, get_tenant_admin) -
         items = await main_db.platform_digital_catalog.find(
             {"active": True}, {"_id": 0}
         ).sort("created_at", -1).to_list(500)
-        return items
+        # P591-003: same legacy-poison read defense on the tenant side.
+        from utils.money import sanitize_finite_tree
+        return sanitize_finite_tree(items)
 
     @router.post("/platform-catalog/{item_id}/purchase", status_code=201)
     async def purchase_platform_item(item_id: str, user: dict = Depends(block_cashier)):
@@ -782,8 +784,19 @@ def create_digital_panel_routes(db, main_db, require_tenant, get_tenant_admin) -
             raise HTTPException(status_code=404, detail="الباقة غير موجودة أو غير متاحة")
 
         cost = item.get("cost_price", 0.0)
+        sell = item.get("sell_price", 0.0)
         tenant_id = user.get("tenant_id") or user.get("id", "")
         ref_id = str(uuid.uuid4())
+
+        # P591-002: fail CLOSED on poisoned catalog data. The old
+        # `if cost > 0` was False for NaN, so a poisoned item was FREE (no
+        # debit) and wrote default_cost=NaN/default_price=NaN into the
+        # tenant's own database — permanent poison manufactured by purchase.
+        def _bad(v):
+            return isinstance(v, bool) or not isinstance(v, (int, float))                 or not math.isfinite(v)
+        if _bad(cost) or _bad(sell):
+            raise HTTPException(status_code=409,
+                                detail="بيانات الباقة تالفة — راجع الدعم")
 
         if cost > 0:
             await debit_wallet(
@@ -806,7 +819,7 @@ def create_digital_panel_routes(db, main_db, require_tenant, get_tenant_admin) -
             "server_name": item.get("server_name", ""),
             "duration_months": item.get("duration_months"),
             "default_cost": cost,
-            "default_price": item.get("sell_price", 0.0),
+            "default_price": sell,
             "notes": item.get("description", ""),
             "active": True,
             "platform_catalog_id": item_id,

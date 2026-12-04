@@ -21,10 +21,21 @@ def build_core_router(db, main_db, require_tenant, get_tenant_admin, RECHARGE_CO
             override = await main_db.recharge_operator_config.find_one({"operator": key}, {"_id": 0})
             if override:
                 merged = dict(defaults)
+                # P591-004: a legacy poisoned override (NaN written before the
+                # write walls) blinded every tenant's /recharge/config and the
+                # saga's commission math — fall back to the defaults.
+                import math as _m
+                def _ov(name):
+                    v = override.get(name)
+                    try:
+                        f = float(v)
+                    except (TypeError, ValueError):
+                        return defaults.get(name, 0)
+                    return f if _m.isfinite(f) else defaults.get(name, 0)
                 if "commission" in override:
-                    merged["commission"] = override["commission"]
+                    merged["commission"] = _ov("commission")
                 if "platform_commission" in override:
-                    merged["platform_commission"] = override["platform_commission"]
+                    merged["platform_commission"] = _ov("platform_commission")
                 if "amounts" in override and override["amounts"]:
                     merged["amounts"] = override["amounts"]
                 effective[key] = merged

@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from config.database import db, get_tenant_db
+from utils.money import sanitize_finite_tree
 from .helpers import get_super_admin
 
 router = APIRouter(tags=["SaaS Data Browser"])
@@ -87,10 +88,14 @@ async def browser_search(tenant_id: str, q: str = Query("", min_length=0),
         {"_id": 0, "id": 1, "name": 1, "phone": 1, "code": 1, "balance": 1},
     ).limit(10).to_list(10)
 
+    # P591-006: legacy-poison read defense — one NaN price/balance/total in
+    # one tenant's DB blinded the owner's cross-tenant audit surface.
     return {
         "tenant": tenant, "q": q,
-        "products": products, "customers": customers,
-        "sales": sales, "suppliers": suppliers,
+        "products": sanitize_finite_tree(products),
+        "customers": sanitize_finite_tree(customers),
+        "sales": sanitize_finite_tree(sales),
+        "suppliers": sanitize_finite_tree(suppliers),
     }
 
 
@@ -113,7 +118,8 @@ async def browser_products(tenant_id: str, skip: int = Query(0, ge=0),
          "purchase_price": 1, "retail_price": 1, "wholesale_price": 1,
          "super_wholesale_price": 1, "quantity": 1, "family_id": 1, "is_active": 1},
     ).sort("name_ar", 1).skip(skip).limit(limit).to_list(limit)
-    return {"tenant": tenant, "total": total, "skip": skip, "limit": limit, "items": items}
+    return {"tenant": tenant, "total": total, "skip": skip, "limit": limit,
+            "items": sanitize_finite_tree(items)}
 
 
 # ── Sales ────────────────────────────────────────────────────────────────────
@@ -134,7 +140,8 @@ async def browser_sales(tenant_id: str, skip: int = Query(0, ge=0),
         {"_id": 0, "id": 1, "invoice_number": 1, "code": 1, "customer_name": 1,
          "total": 1, "paid_amount": 1, "payment_method": 1, "status": 1, "created_at": 1},
     ).sort("created_at", -1).skip(skip).limit(limit).to_list(limit)
-    return {"tenant": tenant, "total": total, "skip": skip, "limit": limit, "items": items}
+    return {"tenant": tenant, "total": total, "skip": skip, "limit": limit,
+            "items": sanitize_finite_tree(items)}
 
 
 # ── Customers ────────────────────────────────────────────────────────────────
@@ -155,7 +162,8 @@ async def browser_customers(tenant_id: str, skip: int = Query(0, ge=0),
         {"_id": 0, "id": 1, "code": 1, "name": 1, "phone": 1, "balance": 1,
          "total_purchases": 1, "created_at": 1},
     ).sort("created_at", -1).skip(skip).limit(limit).to_list(limit)
-    return {"tenant": tenant, "total": total, "skip": skip, "limit": limit, "items": items}
+    return {"tenant": tenant, "total": total, "skip": skip, "limit": limit,
+            "items": sanitize_finite_tree(items)}
 
 
 # ── Access log (who looked at what) ──────────────────────────────────────────
