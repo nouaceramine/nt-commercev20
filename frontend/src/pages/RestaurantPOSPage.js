@@ -9,7 +9,7 @@ import { Badge } from '../components/ui/badge';
 import { Input } from '../components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../components/ui/select';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '../components/ui/dialog';
-import { UtensilsCrossed, Plus, Minus, Send, Trash2, RefreshCw, Search, Banknote, Zap, Percent, ReceiptText, Flame, Wallet, TrendingUp, TrendingDown, Scale } from 'lucide-react';
+import { UtensilsCrossed, Plus, Minus, Send, Trash2, RefreshCw, Search, Banknote, Zap, Percent, ReceiptText, Flame, Wallet, TrendingUp, TrendingDown, Scale, Pencil } from 'lucide-react';
 import { toast } from 'sonner';
 import { startRealtime, onEvent, stopRealtime } from '../lib/realtime';
 
@@ -48,6 +48,8 @@ export default function RestaurantPOSPage() {
   const [boxId, setBoxId] = useState('');
   // p588b: مبيعات اليوم حسب العائلة (شريط أعلى الصفحة)
   const [famStats, setFamStats] = useState([]);
+  // p589: تعديل سطر موجود في الطلب (إضافات/حجم/سعر)
+  const [editKey, setEditKey] = useState(null);
 
   // p457: أفضل زبائن الصالة PDF (90 يومًا)
   const downloadTopCustPdf = async () => {
@@ -299,6 +301,34 @@ export default function RestaurantPOSPage() {
     });
   };
   const setQty = (key, q) => setCart(prev => q <= 0 ? prev.filter(o => o.key !== key) : prev.map(o => o.key === key ? { ...o, qty: q } : o));
+  // p589: تعديل سعر الوحدة يدويًا من سطر الطلب
+  const setPrice = (key, v) => setCart(prev => prev.map(o => o.key === key ? { ...o, price: Math.max(0, Number(v) || 0) } : o));
+  // p589: فتح حوار الصنف لتعديل سطر موجود (حجم + إضافات + سعر مخصص معبأة مسبقًا)
+  const openEditLine = (o) => {
+    const p = products.find(x => x.id === o.product_id);
+    if (!p) { toast.error(isAr ? 'المنتج غير موجود' : 'Produit introuvable'); return; }
+    const nm = p.name_ar || p.name || '';
+    const mt = nm.match(SIZE_RE);
+    const base = mt ? nm.replace(SIZE_RE, '').trim() : nm;
+    const list = products.filter(x => {
+      const n2 = x.name_ar || x.name || '';
+      const m2 = n2.match(SIZE_RE);
+      return (m2 ? n2.replace(SIZE_RE, '').trim() : n2) === base;
+    }).sort((a, b) => {
+      const ma = (a.name_ar || a.name || '').match(SIZE_RE);
+      const mb = (b.name_ar || b.name || '').match(SIZE_RE);
+      return (SIZE_ORDER[ma?.[1] || ma?.[2] || ma?.[3]] ?? 5) - (SIZE_ORDER[mb?.[1] || mb?.[2] || mb?.[3]] ?? 5);
+    });
+    const pre = {};
+    for (const m of (o.mods || [])) (pre[m.group] = pre[m.group] || []).push(m.option);
+    const delta = (o.mods || []).reduce((a, m) => a + (Number(m.price_delta) || 0), 0);
+    const basePrice = o.price - delta;
+    setEditKey(o.key);
+    setModFor({ base, variants: list, image_url: list.find(x => x.image_url)?.image_url || '' });
+    setSelVar(p);
+    setModSel(pre);
+    setCustPrice(basePrice !== (Number(p.retail_price) || 0) ? String(basePrice) : '');
+  };
   const total = cart.reduce((s, o) => s + o.price * o.qty, 0);
   const count = cart.reduce((s, o) => s + o.qty, 0);
 
@@ -376,11 +406,30 @@ export default function RestaurantPOSPage() {
     <>
       <div className={`${listMaxH} overflow-y-auto divide-y`}>
         {cart.map(o => (
-          <div key={o.key} className="flex items-center gap-2 py-1.5">
+          <div key={o.key} className="flex items-center gap-1.5 py-1.5">
             <div className="flex-1 min-w-0">
               <p className="font-semibold text-sm truncate">{o.name}</p>
               {o.mods.length > 0 && <p className="text-sm text-muted-foreground truncate">{o.mods.map(m => m.option).join(' + ')}</p>}
             </div>
+            <Button size="sm" variant="ghost" className="h-8 w-8 p-0 shrink-0" onClick={() => openEditLine(o)} data-testid={`resto-edit-${o.product_id}`}
+              title={isAr ? 'تعديل الإضافات والحجم' : 'Modifier les options'}>
+              <Pencil className="h-4 w-4" />
+            </Button>
+            <Input
+              key={o.key + '|' + o.price}
+              defaultValue={o.price}
+              inputMode="decimal"
+              dir="ltr"
+              className="w-[72px] h-8 px-1 text-center font-bold text-sm shrink-0"
+              data-testid={`resto-price-${o.product_id}`}
+              title={isAr ? 'سعر الوحدة — عدّل ثم Enter' : 'Prix unitaire'}
+              onBlur={e => {
+                const v = Number(String(e.target.value).replace(',', '.'));
+                if (!isNaN(v) && v >= 0 && v !== o.price) setPrice(o.key, v);
+                else e.target.value = o.price;
+              }}
+              onKeyDown={e => { if (e.key === 'Enter') e.target.blur(); }}
+            />
             <Button size="sm" variant="outline" className="h-9 w-9 p-0" onClick={() => setQty(o.key, o.qty - 1)} data-testid={`resto-minus-${o.product_id}`}>
               {o.qty === 1 ? <Trash2 className="h-4 w-4" /> : <Minus className="h-4 w-4" />}
             </Button>
@@ -742,7 +791,7 @@ export default function RestaurantPOSPage() {
 
         {/* p561: حوار الصنف الموحّد — حجم + إضافات + سعر مخصص */}
         {modFor && selVar && (
-          <div className="fixed inset-0 z-30 bg-black/50 flex items-end md:items-center md:justify-center" onClick={() => setModFor(null)}>
+          <div className="fixed inset-0 z-30 bg-black/50 flex items-end md:items-center md:justify-center" onClick={() => { setModFor(null); setEditKey(null); }}>
             <div className="bg-background w-full md:max-w-lg rounded-t-2xl md:rounded-2xl p-4 space-y-4 max-h-[80vh] overflow-y-auto" onClick={e => e.stopPropagation()} data-testid="resto-mod-dialog">
               <div className="flex items-center gap-3">
                 {modFor.image_url && <img src={modFor.image_url} alt="" className="h-14 w-14 rounded-xl object-cover border" />}
@@ -813,10 +862,29 @@ export default function RestaurantPOSPage() {
                     const op = (g.options || []).find(o2 => o2.name === opName);
                     if (op) mods.push({ group: g.name, option: op.name, price_delta: Number(op.price_delta) || 0, product_id: op.product_id || null, qty: op.qty || 1 });
                   }
-                  addDish(selVar, mods, custPrice.trim() || null);
-                  setModFor(null); setSelVar(null); setModSel({}); setCustPrice('');
+                  if (editKey) {
+                    // p589: تحديث السطر الموجود بدل إضافة سطر جديد
+                    const delta2 = mods.reduce((a, m) => a + (Number(m.price_delta) || 0), 0);
+                    const baseP = custPrice.trim() && !isNaN(Number(custPrice)) ? Number(custPrice) : (Number(selVar.retail_price) || 0);
+                    const newKey = selVar.id + '|' + mods.map(m => m.option).join('+') + '|' + baseP;
+                    setCart(prev => {
+                      const old = prev.find(x => x.key === editKey);
+                      if (!old) return prev;
+                      const others = prev.filter(x => x.key !== editKey);
+                      const dup = others.find(x => x.key === newKey);
+                      const updated = {
+                        key: newKey, product_id: selVar.id,
+                        name: selVar.name_ar || selVar.name || selVar.name_en,
+                        price: baseP + delta2, qty: old.qty + (dup ? dup.qty : 0), mods,
+                      };
+                      return [...others.filter(x => x.key !== newKey), updated];
+                    });
+                  } else {
+                    addDish(selVar, mods, custPrice.trim() || null);
+                  }
+                  setModFor(null); setSelVar(null); setModSel({}); setCustPrice(''); setEditKey(null);
                 }}>
-                {isAr ? 'إضافة للطلب' : 'Ajouter'}
+                {editKey ? (isAr ? 'تحديث السطر' : 'Mettre a jour') : (isAr ? 'إضافة للطلب' : 'Ajouter')}
               </Button>
             </div>
           </div>
