@@ -149,7 +149,15 @@ def build_card_stock_router(db, main_db=None, require_tenant=None, get_tenant_ad
         card = await db.card_stock.find_one({"id": card_id}, {"_id": 0})
         if not card:
             raise HTTPException(status_code=404, detail="البطاقة غير موجودة")
-        if float(card.get("quantity", 0) or 0) > 0:
+        # p596-001: fail CLOSED on a legacy-poisoned stored quantity — NaN used
+        # to slip past `> 0` and delete the card WITH its poisoned stock
+        # (measured 200), and a TEXT quantity crashed the guard outright (500).
+        _dq = card.get("quantity", 0)
+        if (isinstance(_dq, bool) or not isinstance(_dq, (int, float))
+                or not math.isfinite(float(_dq))):
+            raise HTTPException(status_code=409,
+                                detail="كمية البطاقة المخزنة تالفة — راجع الدعم لإصلاح البيانات")
+        if float(_dq) > 0:
             raise HTTPException(status_code=400, detail="لا يمكن حذف بطاقة لها مخزون — بِع أو سوِّ الكمية أولاً")
         await db.card_stock.delete_one({"id": card_id})
         return {"success": True}
@@ -199,6 +207,18 @@ def build_card_stock_router(db, main_db=None, require_tenant=None, get_tenant_ad
                         if total > 0 and not await db.cash_boxes.find_one({"id": payload.payment_method}, {"_id": 1}, session=_tx):
                             raise HTTPException(status_code=404, detail="الصندوق غير موجود")
 
+                        # p596-006: fail closed BEFORE the weighted average when
+                        # the STORED qty/cost is legacy poison — NaN used to debit
+                        # the cash box real money (-400 measured) while the
+                        # quantity stayed NaN / the cost became NaN, then the
+                        # response crashed (commit-then-500).
+                        for _v, _lbl in ((card.get("quantity", 0), "كمية البطاقة"),
+                                         (card.get("unit_cost", 0), "تكلفة البطاقة")):
+                            if (isinstance(_v, bool) or not isinstance(_v, (int, float))
+                                    or not math.isfinite(float(_v))):
+                                raise HTTPException(
+                                    status_code=409,
+                                    detail=_lbl + " المخزنة تالفة — راجع الدعم لإصلاح البيانات")
                         old_qty = float(card.get("quantity", 0) or 0)
                         old_cost = float(card.get("unit_cost", 0) or 0)
                         new_qty = old_qty + qty
@@ -303,8 +323,31 @@ def build_card_stock_router(db, main_db=None, require_tenant=None, get_tenant_ad
             raise HTTPException(status_code=400, detail="الكمية المتوفرة غير كافية")
 
         now = datetime.now(timezone.utc).isoformat()
-        unit_cost = float(card.get("unit_cost", 0) or 0)
-        sell_price = float(payload.sell_price) if payload.sell_price else float(card.get("sell_price") or card.get("denomination") or 0)
+        # p596-005: fail closed on a legacy-poisoned STORED cost/price — release
+        # the claim, move no money. A NaN unit_cost used to commit the whole
+        # sale + cash and then crash the response on a NaN profit (measured:
+        # box +80, stock 10->9, sale row purchase_price=nan, then 500); a TEXT
+        # cost crashed BEFORE the guarded section, leaking the claimed stock
+        # with no sale at all (stock 10->9, 500).
+        _uc_raw = card.get("unit_cost", 0)
+        if (isinstance(_uc_raw, bool) or not isinstance(_uc_raw, (int, float))
+                or not math.isfinite(float(_uc_raw))):
+            await db.card_stock.update_one({"id": payload.card_id}, {"$inc": {"quantity": qty}})
+            raise HTTPException(status_code=409,
+                                detail="تكلفة البطاقة المخزنة تالفة — راجع الدعم لإصلاح البيانات")
+        unit_cost = float(_uc_raw or 0)
+        if payload.sell_price:
+            sell_price = float(payload.sell_price)
+        else:
+            _sp_raw = card.get("sell_price")
+            if _sp_raw is None:
+                _sp_raw = card.get("denomination")
+            if _sp_raw is not None and (isinstance(_sp_raw, bool)
+                                        or not isinstance(_sp_raw, (int, float))):
+                await db.card_stock.update_one({"id": payload.card_id}, {"$inc": {"quantity": qty}})
+                raise HTTPException(status_code=409,
+                                    detail="سعر البطاقة المخزن تالف — راجع الدعم لإصلاح البيانات")
+            sell_price = float(_sp_raw or 0)
         if not math.isfinite(sell_price) or sell_price <= 0 or sell_price > 1e9:  # p555-001 + p589-001 ceiling
             await db.card_stock.update_one({"id": payload.card_id}, {"$inc": {"quantity": qty}})
             raise HTTPException(status_code=400, detail="أدخل سعر بيع صالحًا ضمن النطاق")

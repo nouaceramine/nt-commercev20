@@ -40,11 +40,15 @@ def build_idoom_router(db, main_db, require_tenant, get_tenant_admin):
         ]
         rows = await db.idoom_codes.aggregate(pipeline).to_list(100)
         result: dict = {}
+        from utils.money import finite_or_zero as _fz
         for row in rows:
-            denom = str(row["_id"]["denomination"])
+            # p596-002: a legacy NaN/Inf denomination must not blind the stats
+            # read — sanitize on output (P587/P589-004 doctrine)
+            denom = str(_fz(row["_id"]["denomination"]))
             status = row["_id"]["status"]
             if denom not in result:
-                result[denom] = {"denomination": row["_id"]["denomination"], "available": 0, "sold": 0}
+                result[denom] = {"denomination": _fz(row["_id"]["denomination"]),
+                                 "available": 0, "sold": 0}
             result[denom][status] = row["count"]
         total_available = await db.idoom_codes.count_documents({"status": "available"})
         total_sold = await db.idoom_codes.count_documents({"status": "sold"})
@@ -90,6 +94,13 @@ def build_idoom_router(db, main_db, require_tenant, get_tenant_admin):
                 denomination = float(denom_raw)
             except (ValueError, TypeError):
                 errors.append(f"صف {i+2}: قيمة غير صالحة '{denom_raw}'")
+                continue
+            # p596-002: wall non-finite / non-positive denominations — NaN, Inf,
+            # negative and zero rows used to be STORED (measured: 4 poisoned
+            # rows inserted), and one NaN doc blinds /idoom/codes/stats forever
+            # (strict-JSON 500).
+            if not math.isfinite(denomination) or denomination <= 0 or denomination > 1e9:
+                errors.append(f"صف {i+2}: قيمة خارج النطاق المسموح '{denom_raw}'")
                 continue
             existing = await db.idoom_codes.find_one({"code": code})
             if existing:

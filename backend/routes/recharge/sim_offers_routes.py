@@ -84,6 +84,10 @@ def build_sim_offers_router(db, main_db=None, require_tenant=None, get_tenant_ad
                    payload.sim_cost, payload.typical_bonus):
             if not math.isfinite(float(_v or 0)):
                 raise HTTPException(status_code=400, detail="قيم رقمية غير صالحة")
+            # p596-007: sign wall — negative offer economics used to store
+            # freely (measured: -500/-100/-10/-5 accepted on create)
+            if float(_v or 0) < 0:
+                raise HTTPException(status_code=400, detail="القيم السالبة غير مقبولة")
         doc = payload.model_dump()
         doc["id"] = str(uuid.uuid4())
         doc["operator_name"] = OPERATORS[payload.operator]["name_ar"]
@@ -105,6 +109,8 @@ def build_sim_offers_router(db, main_db=None, require_tenant=None, get_tenant_ad
                     raise HTTPException(status_code=400, detail="قيمة رقمية غير صالحة")
                 if not math.isfinite(_fv):
                     raise HTTPException(status_code=400, detail="القيم الرقمية غير المنتهية غير مقبولة")
+                if _fv < 0:  # p596-007: sign wall (measured: -5 accepted on update)
+                    raise HTTPException(status_code=400, detail="القيم السالبة غير مقبولة")
                 payload[_nf] = _fv
         if "operator" in payload and payload["operator"] in OPERATORS:
             payload["operator_name"] = OPERATORS[payload["operator"]]["name_ar"]

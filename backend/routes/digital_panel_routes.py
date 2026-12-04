@@ -14,7 +14,7 @@ mobile-recharge flow. That balance is funded down the chain from صاحب الن
 (owner → distributor → tenant). Reseller-attributed sales ALSO debit the reseller's
 own balance (a tenant-local ledger) by the sale PRICE.
 """
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Query
 from typing import Optional
 from datetime import datetime, timezone, timedelta
 import asyncio
@@ -49,6 +49,21 @@ def _parse_dt(value) -> datetime:
         return dt
     except Exception:
         return datetime.now(timezone.utc)
+
+
+def _parse_dt_strict(value, label="التاريخ") -> datetime:
+    """p596-003: WRITE-path parsing — a non-empty unparseable date is a 400,
+    never a silent 'now' (a garbage end_date used to expire the subscription
+    at birth, silently). Reads keep the lenient _parse_dt."""
+    if not value:
+        return datetime.now(timezone.utc)
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except Exception:
+        raise HTTPException(status_code=400, detail=label + " غير صالح")
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
 
 
 def _sub_status(end_date_iso: str, alert_days: int = 7) -> str:
@@ -273,11 +288,18 @@ def create_digital_panel_routes(db, main_db, require_tenant, get_tenant_admin) -
     # Subscriptions
     # ============================================================
     def _build_sub_doc(payload, user):
-        start_dt = _parse_dt(payload.get("start_date"))
+        # p596-003: write-side duration/date walls — a huge duration
+        # overflowed the calendar math (ValueError -> 500, measured on create
+        # AND on update); a negative one wrote an already-expired subscription
+        # (measured 201 with duration_months=-5).
+        start_dt = _parse_dt_strict(payload.get("start_date"), "تاريخ البداية")
         duration = int(_to_float(payload.get("duration_months"), 1)) or 1
+        if duration < 1 or duration > 600:
+            raise HTTPException(status_code=400,
+                                detail="مدة الاشتراك يجب أن تكون بين 1 و 600 شهر")
         end_iso = payload.get("end_date")
         if end_iso:
-            end_dt = _parse_dt(end_iso)
+            end_dt = _parse_dt_strict(end_iso, "تاريخ النهاية")
         else:
             end_dt = _add_months(start_dt, duration)
         cost = _to_float(payload.get("cost"))
@@ -337,7 +359,7 @@ def create_digital_panel_routes(db, main_db, require_tenant, get_tenant_admin) -
         return subs
 
     @router.get("/subscriptions/expiring")
-    async def expiring_subscriptions(days: int = 7, user: dict = Depends(block_cashier)):
+    async def expiring_subscriptions(days: int = Query(7, ge=0, le=3660), user: dict = Depends(block_cashier)):  # p596-004: uncapped days overflowed timedelta -> 500
         now = datetime.now(timezone.utc)
         horizon = now + timedelta(days=max(0, days))
         subs = await db.digital_subscriptions.find({}, {"_id": 0}).to_list(2000)

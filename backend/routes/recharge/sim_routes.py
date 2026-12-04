@@ -59,6 +59,12 @@ def build_sim_router(db, main_db=None, require_tenant=None, get_tenant_admin=Non
                     raise HTTPException(status_code=400, detail="قيمة رقمية غير صالحة")
                 if not math.isfinite(_fv):
                     raise HTTPException(status_code=400, detail="القيم الرقمية غير المنتهية غير مقبولة")
+                # p596-008: sign wall on stock/cost/bonus fields (measured:
+                # empty_sims=-5, sim_unit_cost=-100, bonus_balance=-50 all
+                # stored). The operator balance itself stays free — a negative
+                # balance is a REAL operator debt the admin may need to record.
+                if _nf in ("bonus_balance", "empty_sims", "sim_unit_cost") and _fv < 0:
+                    raise HTTPException(status_code=400, detail="القيم السالبة غير مقبولة")
                 update_data[_nf] = _fv
 
         await db.sim_slots.update_one(
