@@ -18,13 +18,16 @@ router = APIRouter(prefix="/whatsapp", tags=["WhatsApp"])
 
 
 class WhatsAppConfig(BaseModel):
-    phone_number_id: str = ""
-    access_token: str = ""
-    verify_token: str = ""
-    webhook_url: str = ""
+    # p592-006: unbounded config strings — a 1MB verify_token/webhook_url and
+    # a 50k-item allowed_commands list were stored verbatim (P578-007 class).
+    phone_number_id: str = Field(default="", max_length=100)
+    access_token: str = Field(default="", max_length=500)
+    verify_token: str = Field(default="", max_length=200)
+    webhook_url: str = Field(default="", max_length=500)
     is_active: bool = False
     auto_reply: bool = True
-    allowed_commands: List[str] = ["expense", "invoice", "balance", "report"]
+    allowed_commands: List[str] = Field(
+        default=["expense", "invoice", "balance", "report"], max_length=50)
 
 
 class WhatsAppMessage(BaseModel):
@@ -184,6 +187,11 @@ def create_whatsapp_routes(db, get_current_user) -> dict:
             raise HTTPException(status_code=403, detail="Tenant access required")
 
         update_data = config_data.model_dump()
+        # p592-006: per-command cap — the list cap alone lets one 1MB command
+        # string through.
+        if any(not isinstance(c, str) or len(c) > 50
+               for c in update_data.get("allowed_commands", [])):
+            raise HTTPException(status_code=400, detail="أمر غير صالح")
         update_data["tenant_id"] = tenant_id
         update_data["updated_at"] = datetime.now(timezone.utc).isoformat()
 

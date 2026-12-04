@@ -3,7 +3,7 @@ WhatsApp Business API Integration Routes
 Uses Meta's WhatsApp Cloud API. Requires WHATSAPP_API_TOKEN and WHATSAPP_PHONE_NUMBER_ID.
 """
 from fastapi import APIRouter, HTTPException, Depends, Request, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional, List
 from datetime import datetime, timezone
 import os
@@ -21,9 +21,11 @@ def create_whatsapp_integration_routes(db, get_current_user, get_tenant_admin, r
     WHATSAPP_API_URL = "https://graph.facebook.com/v21.0"
 
     class WhatsAppSettingsUpdate(BaseModel):
-        api_token: Optional[str] = None
-        phone_number_id: Optional[str] = None
-        business_name: Optional[str] = None
+        # p592-006: unbounded settings strings — a 1MB api_token /
+        # business_name / phone_number_id was stored verbatim.
+        api_token: Optional[str] = Field(default=None, max_length=500)
+        phone_number_id: Optional[str] = Field(default=None, max_length=100)
+        business_name: Optional[str] = Field(default=None, max_length=200)
         enabled: bool = True
 
     class WhatsAppMessageRequest(BaseModel):

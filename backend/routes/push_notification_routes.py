@@ -34,6 +34,13 @@ def create_push_notification_routes(db, get_current_user, get_tenant_admin, requ
                 or not isinstance(subscription.keys, dict) \
                 or not subscription.keys.get("p256dh") or not subscription.keys.get("auth"):
             raise HTTPException(status_code=400, detail="اشتراك push غير صالح")
+        # p592-005: the keys dict was unbounded — a 1.2MB payload was stored
+        # verbatim (P585-005 capped the endpoint but not keys). Real WebPush
+        # values are ~90 chars; cap entries and per-value length.
+        _keys = subscription.keys
+        if len(_keys) > 10 or any(not isinstance(v, str) or len(v) > 500
+                                  for v in _keys.values()):
+            raise HTTPException(status_code=400, detail="مفاتيح الاشتراك غير صالحة")
         sub_data = {
             "id": str(uuid.uuid4()),
             "user_id": user.get("id"),

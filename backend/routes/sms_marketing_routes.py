@@ -28,7 +28,9 @@ def create_sms_marketing_routes(db, get_current_user, get_tenant_admin, require_
 
     class SMSReminderRequest(BaseModel):
         customer_ids: List[str]
-        message_template: Optional[str] = None
+        # p592-004: unbounded template — a 1MB template was re-stored into
+        # EVERY sms_logs row (the P578-007/P585-005 cap class).
+        message_template: Optional[str] = Field(default=None, max_length=1600)
 
     class SMSSettingsUpdate(BaseModel):
         auto_reminder_enabled: bool = False
@@ -36,7 +38,11 @@ def create_sms_marketing_routes(db, get_current_user, get_tenant_admin, require_
         reminder_day: int = 1
         reminder_time: str = "09:00"
         min_debt_amount: float = 100
-        message_template: str = "السلام عليكم {customer_name}، نذكركم بأن لديكم مبلغ {debt_amount} دج مستحق. شكراً لتعاملكم معنا."
+        # p592-004: unbounded settings template — a 1MB template was stored
+        # verbatim (cap = the campaign-message cap, 1600).
+        message_template: str = Field(
+            default="السلام عليكم {customer_name}، نذكركم بأن لديكم مبلغ {debt_amount} دج مستحق. شكراً لتعاملكم معنا.",
+            max_length=1600)
 
     DEFAULT_SMS_SETTINGS = {
         "auto_reminder_enabled": False,

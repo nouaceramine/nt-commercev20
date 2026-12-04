@@ -116,11 +116,20 @@ def create_employees_routes(db, get_current_user, get_tenant_admin, require_tena
             raise HTTPException(status_code=400, detail="اسم الموظف مطلوب")
         if len(name) > 200:
             raise HTTPException(status_code=400, detail="اسم الموظف طويل جداً")
-        for value, label in ((e.salary, "الراتب"), (e.commission_rate, "نسبة العمولة"),
-                             (e.max_discount_percent, "حد الخصم"),
-                             (e.max_debt_amount, "حد الدين")):
+        # p592-001: CEILING — 1e308 passed the finite/non-negative walls,
+        # then one 500-DZD sale overflowed commission to +inf: salary-report
+        # 500ed and payroll/generate STORED an official payslip carrying inf
+        # (500 AFTER the write — the P591-001 write-path-manufactures-poison
+        # class). Percents are [0,100]; money is ceilinged at 1e12.
+        _MONEY_CEILING = 1e12
+        for value, label, cap in ((e.salary, "الراتب", _MONEY_CEILING),
+                                  (e.commission_rate, "نسبة العمولة", 100),
+                                  (e.max_discount_percent, "حد الخصم", 100),
+                                  (e.max_debt_amount, "حد الدين", _MONEY_CEILING)):
             if not math.isfinite(float(value or 0)) or float(value or 0) < 0:
                 raise HTTPException(status_code=400, detail=f"{label} غير صالح")
+            if float(value or 0) > cap:
+                raise HTTPException(status_code=400, detail=f"{label} يتجاوز الحد المسموح")
         eid = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
         from services.code_generator import generate_code
@@ -182,8 +191,13 @@ def create_employees_routes(db, get_current_user, get_tenant_admin, require_tena
         year, month_num = map(int, month.split("-"))
         if not 1 <= month_num <= 12:
             raise HTTPException(status_code=400, detail="صيغة الشهر غير صالحة (YYYY-MM)")
-        start_date = datetime(year, month_num, 1, tzinfo=timezone.utc)
-        end_date = datetime(year + 1, 1, 1, tzinfo=timezone.utc) if month_num == 12 else datetime(year, month_num + 1, 1, tzinfo=timezone.utc)
+        # p592-003: edge years 0000/9999 passed the regex walls then crashed
+        # datetime() with a bare ValueError (500) — wall them to a 400.
+        try:
+            start_date = datetime(year, month_num, 1, tzinfo=timezone.utc)
+            end_date = datetime(year + 1, 1, 1, tzinfo=timezone.utc) if month_num == 12 else datetime(year, month_num + 1, 1, tzinfo=timezone.utc)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="صيغة الشهر غير صالحة (YYYY-MM)")
         employees = await db.employees.find({}, {"_id": 0}).to_list(100)
         report = []
         for emp in employees:
@@ -206,13 +220,24 @@ def create_employees_routes(db, get_current_user, get_tenant_admin, require_tena
             sales = await db.sales.find({"created_by": {"$in": _creators},
                                          "status": {"$ne": "returned"},
                                          "created_at": {"$gte": start_date.isoformat(), "$lt": end_date.isoformat()}}, {"_id": 0}).to_list(1000)
-            total_sales = sum(_f0(s.get("total", 0)) for s in sales)  # p578-001
-            commission = total_sales * (_f0(emp.get("commission_rate", 0)) / 100)
+            # p592-001: read-side clamp for LEGACY pre-ceiling values — a
+            # finite-but-absurd stored rate (1e308) still overflows the
+            # commission to +inf (500). Values beyond the write ceiling are
+            # poison by definition: clamp on read (P591-004 fallback doctrine).
+            total_sales = sum(min(_f0(s.get("total", 0)), 1e12) for s in sales)
+            _rate = min(_f0(emp.get("commission_rate", 0)), 100)
+            _base = min(_f0(emp.get("salary", 0)), 1e12)
+            commission = total_sales * (_rate / 100)
+            if not math.isfinite(commission):  # last-resort guard
+                commission = 0.0
+            _net = _base + commission - total_advances
+            if not math.isfinite(_net):
+                _net = 0.0
             report.append({
                 "employee_id": emp["id"], "employee_name": emp["name"], "position": emp.get("position", ""),
-                "base_salary": _f0(emp.get("salary", 0)), "commission_rate": _f0(emp.get("commission_rate", 0)),
+                "base_salary": _base, "commission_rate": _rate,
                 "total_sales": total_sales, "commission": round(commission, 2), "advances": total_advances,
-                "net_salary": round(_f0(emp.get("salary", 0)) + commission - total_advances, 2),
+                "net_salary": round(_net, 2),
                 "attendance_days": present_days, "absence_days": absent_days, "total_working_days": present_days + absent_days
             })
         return report
@@ -284,6 +309,10 @@ def create_employees_routes(db, get_current_user, get_tenant_admin, require_tena
             if em and not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", em):
                 raise HTTPException(status_code=400, detail="البريد الإلكتروني غير صالح")
             update_data["email"] = em
+        # p592-001: same ceilings on the PUT path — the raw-dict update must
+        # not bypass the POST walls (the P571-001 parity doctrine).
+        _PUT_CAPS = {"salary": 1e12, "commission_rate": 100,
+                     "max_discount_percent": 100, "max_debt_amount": 1e12}
         for key, label in (("salary", "الراتب"), ("commission_rate", "نسبة العمولة"),
                            ("max_discount_percent", "حد الخصم"),
                            ("max_debt_amount", "حد الدين")):
@@ -294,6 +323,8 @@ def create_employees_routes(db, get_current_user, get_tenant_admin, require_tena
                     raise HTTPException(status_code=400, detail=f"{label} غير صالح")
                 if not math.isfinite(val) or val < 0:
                     raise HTTPException(status_code=400, detail=f"{label} غير صالح")
+                if val > _PUT_CAPS[key]:
+                    raise HTTPException(status_code=400, detail=f"{label} يتجاوز الحد المسموح")
                 update_data[key] = val
         if update_data:
             await db.employees.update_one({"id": employee_id}, {"$set": update_data})
@@ -426,6 +457,11 @@ def create_employees_routes(db, get_current_user, get_tenant_admin, require_tena
         amount = float(a.amount or 0)
         if not math.isfinite(amount) or amount <= 0:
             raise HTTPException(status_code=400, detail="مبلغ السلفة يجب أن يكون أكبر من صفر")
+        # p592-007: ceiling — two 1e308 advances overflowed the total_advances
+        # mirror to BSON +inf (stored with 200s) and generation then voided
+        # the advances (finite_or_zero(inf)=0) while marking them settled.
+        if amount > 1e12:
+            raise HTTPException(status_code=400, detail="مبلغ السلفة يتجاوز الحد المسموح")
         amount = round(amount, 2)
         now = datetime.now(timezone.utc).isoformat()
         doc = {"id": str(uuid.uuid4()), "employee_id": a.employee_id, "employee_name": emp["name"], "amount": amount, "notes": a.notes or "", "created_at": now}

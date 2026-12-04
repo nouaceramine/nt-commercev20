@@ -41,8 +41,13 @@ def _now() -> str:
 
 def _month_bounds(month: str):
     y, m = map(int, month.split("-"))
-    start = datetime(y, m, 1, tzinfo=timezone.utc)
-    end = datetime(y + 1, 1, 1, tzinfo=timezone.utc) if m == 12 else datetime(y, m + 1, 1, tzinfo=timezone.utc)
+    # p592-003: edge years 0000/9999 passed the month regex then crashed
+    # datetime() with a bare ValueError (500 on generate) — wall to 400.
+    try:
+        start = datetime(y, m, 1, tzinfo=timezone.utc)
+        end = datetime(y + 1, 1, 1, tzinfo=timezone.utc) if m == 12 else datetime(y, m + 1, 1, tzinfo=timezone.utc)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="صيغة الشهر غير صالحة (YYYY-MM)")
     return start.isoformat(), end.isoformat()
 
 
@@ -91,7 +96,9 @@ def create_payroll_routes(db, get_current_user, get_tenant_admin, require_tenant
             {"_id": 0}).to_list(200)
         # p578-001: legacy-poisoned numbers (pre-wall NaN) are sanitized at
         # compute time — an official payslip must never carry NaN.
-        total_advances = round(sum(finite_or_zero(a.get("amount", 0)) for a in advances), 2)
+        # p592-007: clamp each legacy advance — finite-but-absurd pre-ceiling
+        # amounts (1e308) sum to +inf and void the whole deduction.
+        total_advances = round(sum(min(finite_or_zero(a.get("amount", 0)), 1e12) for a in advances), 2)
         attendance = await db.attendance.find(
             {"employee_id": emp["id"], "date": {"$gte": start[:10], "$lt": end[:10]}},
             {"_id": 0}).to_list(40)
@@ -110,16 +117,28 @@ def create_payroll_routes(db, get_current_user, get_tenant_admin, require_tenant
              "status": {"$ne": "returned"},
              "created_at": {"$gte": start, "$lt": end}},
             {"total": 1}).to_list(2000)
-        total_sales = round(sum(finite_or_zero(s.get("total", 0)) for s in sales), 2)
-        commission = round(total_sales * (finite_or_zero(emp.get("commission_rate", 0)) / 100), 2)
+        # p592-001: read-side clamp for legacy pre-ceiling values (the
+        # P591-004 fallback doctrine) — a stored 1e308 rate otherwise
+        # overflows the commission of an OFFICIAL payslip to +inf.
+        total_sales = round(sum(min(finite_or_zero(s.get("total", 0)), 1e12) for s in sales), 2)
+        commission = round(total_sales * (min(finite_or_zero(emp.get("commission_rate", 0)), 100) / 100), 2)
+        if not math.isfinite(commission):  # last-resort guard
+            commission = 0.0
         # M13c: CRM conversion commission (applied via /crm/performance/apply-commissions)
         _crm_row = await db.crm_commissions.find_one({"employee_id": emp["id"], "month": month})
-        crm_commission = round((_crm_row or {}).get("amount", 0), 2)
+        # p592-002: the CRM commission flowed RAW into the OFFICIAL payslip —
+        # a legacy NaN/text amount produced a NaN net_salary at GENERATION
+        # time (stored, then the response 500ed). finite_or_zero covers
+        # NaN/inf/text (the p578-001 doctrine extended to the CRM merge) and
+        # the clamp covers finite-but-absurd legacy amounts.
+        crm_commission = round(min(finite_or_zero((_crm_row or {}).get("amount", 0)), 1e12), 2)
         commission = round(commission + crm_commission, 2)
-        base = round(finite_or_zero(emp.get("salary", 0)), 2)
+        base = round(min(finite_or_zero(emp.get("salary", 0)), 1e12), 2)  # p592-001
         return {
             "base_salary": base,
-            "commission_rate": emp.get("commission_rate", 0),
+            # p592-001: never store a raw (legacy-poisoned) rate in the
+            # official document — sanitize AND clamp like every other operand.
+            "commission_rate": min(finite_or_zero(emp.get("commission_rate", 0)), 100),
             "total_sales": total_sales,
             "commission": commission,
             "crm_commission": crm_commission,
