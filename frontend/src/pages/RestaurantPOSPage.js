@@ -23,6 +23,7 @@ export default function RestaurantPOSPage() {
   const [orders, setOrders] = useState([]);
   const [products, setProducts] = useState([]);
   const [topIds, setTopIds] = useState([]);
+  const [topQty, setTopQty] = useState({}); // p591: كميات الأكثر مبيعًا لشريط الإضافة السريعة
   const [payMode, setPayMode] = useState('postpaid');
   const [selTable, setSelTable] = useState(null);
   const [cart, setCart] = useState([]); // {key, product_id, name, price, qty, mods}
@@ -199,7 +200,9 @@ export default function RestaurantPOSPage() {
       setTables(t.data || []);
       setOrders((o.data || []).filter(x => !['served', 'cancelled'].includes(x.status)));
       setProducts(((p.data && p.data.items) || p.data || []).filter(x => Number(x.retail_price) > 0 && x.is_active !== false));
-      setTopIds((tp.data?.top || []).map(x => x.product_id));
+      const _tp = tp.data?.top || [];
+      setTopIds(_tp.map(x => x.product_id));
+      const _tq = {}; _tp.forEach(x => { _tq[x.product_id] = x.qty; }); setTopQty(_tq);
       setPayMode(pm.data?.payment_mode || 'postpaid');
       setFamStats(fs.data?.families || []);
     } catch (_e) { /* صامت */ }
@@ -284,6 +287,29 @@ export default function RestaurantPOSPage() {
       return { base, variants: list, image_url: list.find(x => x.image_url)?.image_url || '', top: list.some(x => topIds.includes(x.id)) };
     });
   }, [dishes, topIds]);
+  // p591: شريط الأكثر مبيعًا تحت البحث — دمج الأحجام كبطاقات الشبكة نفسها
+  const topQuick = useMemo(() => {
+    const byId = new Map(products.map(p => [p.id, p]));
+    const order = [];
+    const groups = new Map();
+    for (const tid of topIds) {
+      const p = byId.get(tid);
+      if (!p) continue;
+      const nm = p.name_ar || p.name || '';
+      const base = nm.match(SIZE_RE) ? nm.replace(SIZE_RE, '').trim() : nm;
+      let g = groups.get(base);
+      if (!g) { g = { base, variants: [], qty: 0, image_url: '' }; groups.set(base, g); order.push(g); }
+      g.variants.push(p);
+      g.qty += topQty[tid] || 0;
+      if (!g.image_url && p.image_url) g.image_url = p.image_url;
+    }
+    for (const g of order) g.variants.sort((a, b) => {
+      const ma = (a.name_ar || a.name || '').match(SIZE_RE);
+      const mb = (b.name_ar || b.name || '').match(SIZE_RE);
+      return (SIZE_ORDER[ma?.[1] || ma?.[2] || ma?.[3]] ?? 5) - (SIZE_ORDER[mb?.[1] || mb?.[2] || mb?.[3]] ?? 5);
+    });
+    return order.slice(0, 10);
+  }, [products, topIds, topQty]);
   // p494h: حلّ الطاولة من أحدث لقطة — selTable يبقى كائنًا قديمًا active_order_id=null بعد الإرسال فيخفي زر الفاتورة
   const tableOrder = useCallback((t) => {
     const fresh = tables.find(x => x.id === t?.id) || t;
@@ -708,6 +734,38 @@ export default function RestaurantPOSPage() {
               placeholder={isAr ? 'بحث فوري عن صنف...' : 'Recherche...'} data-testid="resto-search" />
           </div>
         </div>
+        {/* p591: أيقونات الأكثر مبيعًا — إضافة سريعة للسلة تحت البحث الفوري */}
+        {topQuick.length > 0 && !search.trim() && (
+          <div className="flex gap-2 overflow-x-auto pb-1" data-testid="resto-top-quick">
+            {topQuick.map(g => (
+              <button key={'tq-' + g.base} data-testid={`resto-top-${g.variants[0].id}`}
+                onClick={() => {
+                  const needDlg = g.variants.length > 1 || (g.variants[0].modifier_groups || []).length > 0;
+                  if (needDlg) { setModFor(g); setSelVar(g.variants[0]); setModSel({}); setCustPrice(''); }
+                  else addDish(g.variants[0]);
+                }}
+                className="shrink-0 relative w-24 rounded-xl border border-orange-500/50 bg-card overflow-hidden text-right active:scale-95 transition-transform">
+                {g.image_url ? (
+                  <img src={g.image_url} alt="" className="w-full h-12 object-cover" loading="lazy" />
+                ) : (
+                  <div className="w-full h-12 bg-muted flex items-center justify-center">
+                    <Flame className="h-4 w-4 text-orange-500" />
+                  </div>
+                )}
+                <span className="absolute top-0.5 right-0.5 bg-orange-500 text-white rounded-full p-0.5" title={isAr ? 'الأكثر مبيعًا' : 'Top'}>
+                  <Flame className="h-2.5 w-2.5" />
+                </span>
+                <div className="p-1">
+                  <div className="text-[10px] font-bold leading-tight line-clamp-2">{g.base}</div>
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-primary font-bold text-[11px]">{fmt(g.variants[0].retail_price)}{g.variants.length > 1 ? '+' : ''}</span>
+                    <span className="text-[9px] text-muted-foreground" dir="ltr">×{g.qty}</span>
+                  </div>
+                </div>
+              </button>
+            ))}
+          </div>
+        )}
         <div className="flex gap-2 overflow-x-auto pb-1" data-testid="resto-families">
           <button onClick={() => setFam('')} data-testid="resto-fam-all"
             className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-semibold border ${!fam ? 'bg-primary text-primary-foreground' : ''}`}>

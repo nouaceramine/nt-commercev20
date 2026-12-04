@@ -5601,10 +5601,14 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
     @router.get("/top-sellers")
     async def top_sellers(days: int = 30, user: dict = Depends(get_current_user)):
         since = _now() - timedelta(days=max(1, min(int(days), 365)))
+        s_iso = since.isoformat()  # p591: created_at مخزّن نص ISO في كثير من السجلات — التطابق بكائن datetime وحده كان يرجع صفرًا
         pipeline = [
             {
                 "$match": {
-                    "created_at": {"$gte": since},
+                    "$or": [
+                        {"created_at": {"$gte": since}},
+                        {"created_at": {"$gte": s_iso}},
+                    ],
                     "status": {"$nin": ["cancelled", "scheduled"]},
                 }
             },
@@ -5620,6 +5624,9 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             {"$limit": 50},
         ]
         rows = await _orders().aggregate(pipeline).to_list(50)
+        if not rows:
+            # p591: لا طلبات مطبخ بعد (محل جديد) — نعتمد على سجل المبيعات المباشر
+            rows = await db.sales.aggregate(pipeline).to_list(50)
         return {"top": [{"product_id": r["_id"], "qty": r["qty"]} for r in rows]}
 
     # ---------- p436/p476: مبيعات الفئات — نواة مشتركة لـ CSV وPDF ----------
