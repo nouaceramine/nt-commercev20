@@ -41,9 +41,33 @@ class FakeCollection:
             if key == "$or":
                 if not any(cls._matches(document, branch) for branch in expected):
                     return False
-            elif isinstance(expected, dict) and "$in" in expected:
-                if document.get(key) not in expected["$in"]:
-                    return False
+            elif isinstance(expected, dict):
+                # p597b: operator dicts are compared, not equated — the
+                # p582-005 FINITE_BAND range ({"$gte": ..., "$lte": ...})
+                # previously fell to `value != dict` and excluded every doc
+                value = document.get(key)
+                if "$in" in expected:
+                    if value not in expected["$in"]:
+                        return False
+                else:
+                    ops = {
+                        "$gte": lambda v, o: v >= o,
+                        "$lte": lambda v, o: v <= o,
+                        "$gt": lambda v, o: v > o,
+                        "$lt": lambda v, o: v < o,
+                        "$ne": lambda v, o: v != o,
+                    }
+                    for op, operand in expected.items():
+                        check = ops.get(op)
+                        if check is None:
+                            if value != expected:
+                                return False
+                            break
+                        try:
+                            if not check(value, operand):
+                                return False
+                        except TypeError:
+                            return False
             elif document.get(key) != expected:
                 return False
         return True
