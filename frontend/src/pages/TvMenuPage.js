@@ -13,15 +13,45 @@ const KB_CSS = `@keyframes tvKenBurns{0%{transform:scale(1) translate(0,0)}100%{
 @keyframes tvPulse{0%,100%{transform:scale(1)}50%{transform:scale(1.08)}}
 .tv-pulse{animation:tvPulse 2.4s ease-in-out infinite;display:inline-block}`;
 const KEEPALIVE_SRC = "/api/static/uploads/dishes/keepalive.mp4";
-const KeepAlive = () => (
-  <>
-    <style>{KB_CSS}</style>
-    <video autoPlay muted loop playsInline aria-hidden="true"
-      style={{ position: 'fixed', bottom: 0, right: 0, width: 2, height: 2, opacity: 0.02, pointerEvents: 'none' }}>
-      <source src={KEEPALIVE_SRC} type="video/mp4" />
-    </video>
-  </>
-);
+// p588c: منع انطفاء الشاشة بثلاث طبقات — Wake Lock API + فيديو حي يُعاد تشغيله فور توقفه + كشف التجميد وإعادة التحميل
+const KeepAlive = () => {
+  const vidRef = useRef(null);
+  useEffect(() => {
+    let lock = null, dead = false;
+    const acquire = async () => {
+      try { if (!dead && navigator.wakeLock) lock = await navigator.wakeLock.request('screen'); } catch (_e) { /* غير مدعوم */ }
+    };
+    acquire();
+    const onVis = () => { if (document.visibilityState === 'visible') acquire(); };
+    document.addEventListener('visibilitychange', onVis);
+    const v = vidRef.current;
+    const kick = () => { if (v && v.paused) v.play().catch(() => {}); };
+    ['pause', 'stalled', 'ended', 'error', 'suspend'].forEach(ev => v && v.addEventListener(ev, kick));
+    const iv = setInterval(() => { kick(); if (!lock) acquire(); }, 20000);
+    // لو علّق webOS الصفحة أكثر من 60 ث (سكون/تجميد) — أعد تحميل المنيو فور الاستيقاظ
+    let last = Date.now();
+    const wd = setInterval(() => {
+      const now = Date.now();
+      if (now - last > 60000) { location.reload(); return; }
+      last = now;
+    }, 5000);
+    return () => {
+      dead = true;
+      document.removeEventListener('visibilitychange', onVis);
+      clearInterval(iv); clearInterval(wd);
+      try { lock && lock.release(); } catch (_e) {}
+    };
+  }, []);
+  return (
+    <>
+      <style>{KB_CSS}</style>
+      <video ref={vidRef} autoPlay muted loop playsInline aria-hidden="true"
+        style={{ position: 'fixed', bottom: 0, right: 0, width: 96, height: 54, opacity: 0.01, pointerEvents: 'none' }}>
+        <source src={KEEPALIVE_SRC} type="video/mp4" />
+      </video>
+    </>
+  );
+};
 
 export default function TvMenuPage({ tenantIdProp, forceSlider, menuFamilies, menuFamiliesLeft } = {}) {  // p322: props; p552: فلتر عائلات; p562: عمود أيسر اختياري
   const { tenantId: paramTenantId } = useParams();
@@ -115,7 +145,7 @@ export default function TvMenuPage({ tenantIdProp, forceSlider, menuFamilies, me
   }, [items]);
 
   // p548: تجميع حسب العائلة + دمج الأحجام (L/XL/MEGA) في بطاقة واحدة لسهولة القراءة
-  const SIZE_RE = /\s*(?:حجم\s*(MEGA|XL|L)|(قطعة|بلاطو|نصف|غير ربع|كامل))$/;
+  const SIZE_RE = /\s*(?:حجم\s*(MEGA|XL|L)|(قطعة|بلاطو|نصف|غير ربع|كامل)|(MEGA|XL|L))$/; // p588b: لاحقة فرنسية عارية
   const SIZE_ORDER = { 'قطعة': 0, 'نصف': 0, 'L': 1, 'غير ربع': 1, 'XL': 2, 'كامل': 2, 'MEGA': 3, 'بلاطو': 4 };
   const buildFamilies = (list) => {
     const famOrder = [];
@@ -129,7 +159,7 @@ export default function TvMenuPage({ tenantIdProp, forceSlider, menuFamilies, me
       if (!groups.has(base)) groups.set(base, { key: base, name: base, image_url: p.image_url, sizes: [] });
       const g = groups.get(base);
       if (!g.image_url && p.image_url) g.image_url = p.image_url;
-      g.sizes.push({ label: m ? (m[1] || m[2]) : '', price: p.price, available: p.available, remaining: p.remaining });
+      g.sizes.push({ label: m ? (m[1] || m[2] || m[3]) : '', price: p.price, available: p.available, remaining: p.remaining });
     }
     return famOrder.map(f => [f, [...famMap.get(f).values()].map(g => ({
       ...g,

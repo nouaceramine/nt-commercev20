@@ -2744,7 +2744,11 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             ]
         }
         pipeline = [
-            {"$match": {"created_at": {"$gte": start, "$lt": end}}},
+            # p588b: created_at قد تكون مخزنة كسلسلة ISO (المستأجرون الأقدم) أو datetime
+            {"$match": {"$or": [
+                {"created_at": {"$gte": start, "$lt": end}},
+                {"created_at": {"$gte": start.isoformat(), "$lt": end.isoformat()}},
+            ]}},
             {
                 "$addFields": {
                     "bill": _bill,
@@ -2882,6 +2886,71 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         d = await _zreport_agg(start, end)
         d["date"] = day.isoformat()
         return d
+
+    # ---------- p588b: مبيعات اليوم مجمعة حسب العائلة (عدد الأصناف + المبلغ) لشريط أعلى POS المطعم ----------
+    @router.get("/family-sales")
+    async def family_sales(
+        date: Optional[str] = None, user: dict = Depends(get_current_user)
+    ):
+        dz = timezone(timedelta(hours=1))
+        try:
+            day = (
+                datetime.fromisoformat(str(date)).date()
+                if date
+                else _now().astimezone(dz).date()
+            )
+        except Exception:
+            raise HTTPException(status_code=400, detail="تاريخ غير صالح")
+        start = datetime(day.year, day.month, day.day, tzinfo=dz).astimezone(
+            timezone.utc
+        )
+        end = start + timedelta(days=1)
+        s_iso, e_iso = start.isoformat(), end.isoformat()
+        sales = await db.sales.find(
+            {
+                "$or": [
+                    {"created_at": {"$gte": start, "$lt": end}},
+                    {"created_at": {"$gte": s_iso, "$lt": e_iso}},
+                ],
+                "status": {"$ne": "cancelled"},
+            },
+            {"_id": 0, "items": 1},
+        ).to_list(5000)
+        pids = {
+            it.get("product_id")
+            for s in sales
+            for it in (s.get("items") or [])
+            if it.get("product_id")
+        }
+        prods = await db.products.find(
+            {"id": {"$in": list(pids)}},
+            {"_id": 0, "id": 1, "family_name": 1, "name": 1},
+        ).to_list(10000)
+        fam_of = {p["id"]: (p.get("family_name") or "") for p in prods}
+        # احتياط: عناصر قديمة بلا product_id — مطابقة بالاسم
+        all_named = await db.products.find(
+            {}, {"_id": 0, "name": 1, "family_name": 1}
+        ).to_list(10000)
+        by_name = {p.get("name"): (p.get("family_name") or "") for p in all_named if p.get("name")}
+        agg = {}
+        for s in sales:
+            for it in (s.get("items") or []):
+                fam = (
+                    fam_of.get(it.get("product_id"))
+                    or by_name.get(it.get("product_name"))
+                    or "أخرى"
+                )
+                a = agg.setdefault(fam, {"family": fam, "qty": 0.0, "amount": 0.0})
+                q = float(it.get("quantity") or 0)
+                a["qty"] += q
+                a["amount"] += float(
+                    it.get("total") or q * float(it.get("unit_price") or 0)
+                )
+        out = sorted(agg.values(), key=lambda x: -x["amount"])
+        for a in out:
+            a["qty"] = round(a["qty"], 2)
+            a["amount"] = round(a["amount"], 2)
+        return {"date": day.isoformat(), "families": out}
 
     # ---------- p558: لوحة العمليات اليومية — مدخول/مخروج/صافي اليوم داخل POS المطعم ----------
     @router.get("/daily-ops")

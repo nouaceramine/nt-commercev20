@@ -46,6 +46,8 @@ export default function RestaurantPOSPage() {
   const [expAmount, setExpAmount] = useState('');
   const [expNotes, setExpNotes] = useState('');
   const [boxId, setBoxId] = useState('');
+  // p588b: مبيعات اليوم حسب العائلة (شريط أعلى الصفحة)
+  const [famStats, setFamStats] = useState([]);
 
   // p457: أفضل زبائن الصالة PDF (90 يومًا)
   const downloadTopCustPdf = async () => {
@@ -184,18 +186,20 @@ export default function RestaurantPOSPage() {
 
   const fetchAll = useCallback(async () => {
     try {
-      const [t, o, p, tp, pm] = await Promise.all([
+      const [t, o, p, tp, pm, fs] = await Promise.all([
         apiClient.get('/restaurant/tables'),
         apiClient.get('/restaurant/kitchen-orders?all=1'),
         apiClient.get('/products?limit=1000'),
         apiClient.get('/restaurant/top-sellers').catch(() => ({ data: { top: [] } })),
         apiClient.get('/restaurant/settings/orders').catch(() => ({ data: {} })),
+        apiClient.get('/restaurant/family-sales').catch(() => ({ data: { families: [] } })),
       ]);
       setTables(t.data || []);
       setOrders((o.data || []).filter(x => !['served', 'cancelled'].includes(x.status)));
       setProducts(((p.data && p.data.items) || p.data || []).filter(x => Number(x.retail_price) > 0 && x.is_active !== false));
       setTopIds((tp.data?.top || []).map(x => x.product_id));
       setPayMode(pm.data?.payment_mode || 'postpaid');
+      setFamStats(fs.data?.families || []);
     } catch (_e) { /* صامت */ }
   }, []);
 
@@ -258,7 +262,7 @@ export default function RestaurantPOSPage() {
     return m;
   }, [products]);
   // p561: دمج أحجام المنتج الواحد (L/XL/MEGA) في بطاقة واحدة
-  const SIZE_RE = /\s*(?:حجم\s*(MEGA|XL|L)|(قطعة|بلاطو|نصف|غير ربع|كامل))$/;
+  const SIZE_RE = /\s*(?:حجم\s*(MEGA|XL|L)|(قطعة|بلاطو|نصف|غير ربع|كامل)|(MEGA|XL|L))$/; // p588b: الفرنسية تكتفي باللاحقة العارية
   const SIZE_ORDER = { 'قطعة': 0, 'نصف': 0, 'L': 1, 'غير ربع': 1, 'XL': 2, 'كامل': 2, 'MEGA': 3, 'بلاطو': 4 };
   const dishGroups = useMemo(() => {
     const map = new Map();
@@ -273,7 +277,7 @@ export default function RestaurantPOSPage() {
       list.sort((a, b) => {
         const ma = (a.name_ar || a.name || '').match(SIZE_RE);
         const mb = (b.name_ar || b.name || '').match(SIZE_RE);
-        return (SIZE_ORDER[ma?.[1] || ma?.[2]] ?? 5) - (SIZE_ORDER[mb?.[1] || mb?.[2]] ?? 5);
+        return (SIZE_ORDER[ma?.[1] || ma?.[2] || ma?.[3]] ?? 5) - (SIZE_ORDER[mb?.[1] || mb?.[2] || mb?.[3]] ?? 5);
       });
       return { base, variants: list, image_url: list.find(x => x.image_url)?.image_url || '', top: list.some(x => topIds.includes(x.id)) };
     });
@@ -366,6 +370,59 @@ export default function RestaurantPOSPage() {
   };
 
   const billOrder = bill ? (orders.find(o => o.id === bill.id) || bill) : null;
+
+  // p588b: جسم سلة الطلب — مشترك بين شريط الموبايل السفلي ولوحة الديسكتوب اليسرى
+  const renderCartBody = (listMaxH) => (
+    <>
+      <div className={`${listMaxH} overflow-y-auto divide-y`}>
+        {cart.map(o => (
+          <div key={o.key} className="flex items-center gap-2 py-1.5">
+            <div className="flex-1 min-w-0">
+              <p className="font-semibold text-sm truncate">{o.name}</p>
+              {o.mods.length > 0 && <p className="text-sm text-muted-foreground truncate">{o.mods.map(m => m.option).join(' + ')}</p>}
+            </div>
+            <Button size="sm" variant="outline" className="h-9 w-9 p-0" onClick={() => setQty(o.key, o.qty - 1)} data-testid={`resto-minus-${o.product_id}`}>
+              {o.qty === 1 ? <Trash2 className="h-4 w-4" /> : <Minus className="h-4 w-4" />}
+            </Button>
+            <span className="w-6 text-center font-bold">{o.qty}</span>
+            <Button size="sm" variant="outline" className="h-9 w-9 p-0" onClick={() => setQty(o.key, o.qty + 1)} data-testid={`resto-plus-${o.product_id}`}>
+              <Plus className="h-4 w-4" />
+            </Button>
+          </div>
+        ))}
+      </div>
+      <Input
+        value={custPhone}
+        onChange={e => setCustPhone(e.target.value)}
+        placeholder={isAr ? 'هاتف الزبون (اختياري — لنقاط الولاء)' : 'Tel client (fidelite)'}
+        className="text-center"
+        data-testid="resto-cust-phone"
+        inputMode="tel"
+      />
+      <div className="flex gap-2">
+        {mode === 'fast' ? (
+          <>
+            <Button className="flex-1 min-h-[52px] text-base" disabled={sending} onClick={sendAndPay} data-testid="resto-send-pay">
+              <Banknote className="h-5 w-5 ml-1" />{isAr ? `دفع كاش — ${fmt(total)} دج` : `Cash — ${fmt(total)}`}
+            </Button>
+            <Button variant="outline" className="flex-1 min-h-[52px] text-base" disabled={sending} onClick={sendToKitchen} data-testid="resto-send-only">
+              <Send className="h-5 w-5 ml-1" />{isAr ? 'للمطبخ فقط' : 'Cuisine'}
+            </Button>
+          </>
+        ) : (
+          <Button className="w-full min-h-[52px] text-base" disabled={sending || !selTable} onClick={sendToKitchen} data-testid="resto-send">
+            <Send className="h-5 w-5 ml-1" />
+            {selTable
+              ? (isAr ? `إرسال لطاولة ${selTable.name} — ${count} صنف — ${fmt(total)} دج` : `Table ${selTable.name} — ${fmt(total)}`)
+              : (isAr ? 'اختر طاولة من الأعلى' : 'Choisissez une table')}
+          </Button>
+        )}
+      </div>
+      {mode === 'fast' && payMode === 'prepaid' && (
+        <p className="text-[11px] text-center text-amber-700">{isAr ? 'نمط الدفع المسبق مفعّل — «للمطبخ فقط» يبقى بانتظار الدفع' : 'Paiement anticipe actif'}</p>
+      )}
+    </>
+  );
 
   return (
     <Layout>
@@ -463,6 +520,29 @@ export default function RestaurantPOSPage() {
             <Button variant="outline" size="sm" onClick={fetchAll} data-testid="resto-refresh"><RefreshCw className="h-4 w-4" /></Button>
           </div>
         </div>
+
+        {/* p588b: مبيعات اليوم حسب العائلة — عدد الأصناف المباعة + المبلغ المتحصل */}
+        {famStats.length > 0 && (
+          <div className="flex gap-2 overflow-x-auto pb-1" data-testid="resto-family-stats">
+            {famStats.map(st => (
+              <button key={st.family} onClick={() => setFam(fam === st.family ? '' : st.family)}
+                data-testid={`resto-famstat-${st.family}`}
+                title={isAr ? 'مبيعات اليوم — اضغط لتصفية الأصناف' : 'Ventes du jour'}
+                className={`shrink-0 flex items-center gap-2 rounded-xl border-2 px-2.5 py-1.5 transition-all ${fam === st.family ? 'border-primary bg-primary/10' : 'bg-card'}`}>
+                {familyImgs[st.family] ? (
+                  <img src={familyImgs[st.family]} alt="" className="h-9 w-9 rounded-full object-cover border" loading="lazy" />
+                ) : (
+                  <span className="h-9 w-9 rounded-full bg-muted flex items-center justify-center"><UtensilsCrossed className="h-4 w-4 text-muted-foreground/50" /></span>
+                )}
+                <span>
+                  <span className="block text-xs font-bold leading-tight">{st.family}</span>
+                  <span className="block text-[11px] text-muted-foreground leading-tight">{st.qty} {isAr ? 'مبيع' : 'vendus'}</span>
+                  <span className="block text-xs font-bold text-emerald-600 leading-tight" dir="ltr">{fmt(st.amount)} {isAr ? 'دج' : 'DA'}</span>
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
 
         {/* p558: لوحة العمليات اليومية */}
         {opsOpen && (
@@ -593,8 +673,11 @@ export default function RestaurantPOSPage() {
           ))}
         </div>
 
+        {/* p588b: ديسكتوب — المنتجات يمينًا ولوحة الطلب الحالي يسارًا */}
+        <div className="lg:flex lg:items-start gap-3">
+        <div className="flex-1 min-w-0">
         {/* products grid — p561: بطاقة واحدة لكل منتج (الأحجام تُدمج)، أيقونات أصغر وخط أكبر */}
-        <div className="grid grid-cols-4 sm:grid-cols-5 lg:grid-cols-8 gap-2" data-testid="resto-grid">
+        <div className="grid grid-cols-4 sm:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 gap-2" data-testid="resto-grid">
           {dishGroups.map((g) => (
             <button key={g.base} data-testid={`resto-item-${g.variants[0].id}`}
               onClick={() => {
@@ -617,7 +700,7 @@ export default function RestaurantPOSPage() {
               )}
               {g.variants.length > 1 && (
                 <span className="absolute top-1 left-1 bg-black/70 text-white rounded-md px-1.5 py-0.5 text-[10px] font-bold" dir="ltr">
-                  {g.variants.map(v => (v.name_ar || v.name || '').match(SIZE_RE)?.[1]).filter(Boolean).join('/')}
+                  {g.variants.map(v => { const m = (v.name_ar || v.name || '').match(SIZE_RE); return m && (m[1] || m[2] || m[3]); }).filter(Boolean).join('/')}
                 </span>
               )}
               <div className="p-1.5 flex-1 flex flex-col justify-between">
@@ -634,57 +717,26 @@ export default function RestaurantPOSPage() {
         {dishGroups.length === 0 && (
           <p className="text-center text-muted-foreground py-8" data-testid="resto-empty">{isAr ? 'لا أصناف مطابقة' : 'Aucun article'}</p>
         )}
+        </div>
 
-        {/* cart bar */}
+        {/* p588b: لوحة الطلب الحالي — دائمة على يسار الديسكتوب */}
+        <div className="hidden lg:block w-80 xl:w-96 shrink-0 sticky top-2" data-testid="resto-cart-panel">
+          <div className="bg-card border rounded-2xl shadow-sm p-3 space-y-2">
+            <div className="flex items-center justify-between">
+              <h2 className="font-bold text-sm flex items-center gap-1.5"><ReceiptText className="h-4 w-4" />{isAr ? 'الطلب الحالي' : 'Commande'}</h2>
+              {cart.length > 0 && <span className="text-xs font-bold text-primary" dir="ltr">{count} · {fmt(total)} {isAr ? 'دج' : 'DA'}</span>}
+            </div>
+            {cart.length === 0 ? (
+              <p className="text-center text-muted-foreground text-sm py-8" data-testid="resto-cart-empty">{isAr ? 'اختر الأصناف من الشبكة — ستظهر هنا' : 'Selectionnez des articles'}</p>
+            ) : renderCartBody('max-h-[46vh]')}
+          </div>
+        </div>
+        </div>
+
+        {/* cart bar — موبايل فقط */}
         {cart.length > 0 && (
-          <div className="fixed bottom-16 md:bottom-2 inset-x-2 z-20 bg-card border rounded-2xl shadow-xl p-3 space-y-2 max-w-3xl mx-auto" data-testid="resto-cart">
-            <div className="max-h-32 overflow-y-auto divide-y">
-              {cart.map(o => (
-                <div key={o.key} className="flex items-center gap-2 py-1.5">
-                  <div className="flex-1 min-w-0">
-                    <p className="font-semibold text-sm truncate">{o.name}</p>
-                    {o.mods.length > 0 && <p className="text-sm text-muted-foreground truncate">{o.mods.map(m => m.option).join(' + ')}</p>}
-                  </div>
-                  <Button size="sm" variant="outline" className="h-9 w-9 p-0" onClick={() => setQty(o.key, o.qty - 1)} data-testid={`resto-minus-${o.product_id}`}>
-                    {o.qty === 1 ? <Trash2 className="h-4 w-4" /> : <Minus className="h-4 w-4" />}
-                  </Button>
-                  <span className="w-6 text-center font-bold">{o.qty}</span>
-                  <Button size="sm" variant="outline" className="h-9 w-9 p-0" onClick={() => setQty(o.key, o.qty + 1)} data-testid={`resto-plus-${o.product_id}`}>
-                    <Plus className="h-4 w-4" />
-                  </Button>
-                </div>
-              ))}
-            </div>
-            <Input
-              value={custPhone}
-              onChange={e => setCustPhone(e.target.value)}
-              placeholder={isAr ? 'هاتف الزبون (اختياري — لنقاط الولاء)' : 'Tel client (fidelite)'}
-              className="text-center"
-              data-testid="resto-cust-phone"
-              inputMode="tel"
-            />
-            <div className="flex gap-2">
-              {mode === 'fast' ? (
-                <>
-                  <Button className="flex-1 min-h-[52px] text-base" disabled={sending} onClick={sendAndPay} data-testid="resto-send-pay">
-                    <Banknote className="h-5 w-5 ml-1" />{isAr ? `دفع كاش — ${fmt(total)} دج` : `Cash — ${fmt(total)}`}
-                  </Button>
-                  <Button variant="outline" className="flex-1 min-h-[52px] text-base" disabled={sending} onClick={sendToKitchen} data-testid="resto-send-only">
-                    <Send className="h-5 w-5 ml-1" />{isAr ? 'للمطبخ فقط' : 'Cuisine'}
-                  </Button>
-                </>
-              ) : (
-                <Button className="w-full min-h-[52px] text-base" disabled={sending || !selTable} onClick={sendToKitchen} data-testid="resto-send">
-                  <Send className="h-5 w-5 ml-1" />
-                  {selTable
-                    ? (isAr ? `إرسال لطاولة ${selTable.name} — ${count} صنف — ${fmt(total)} دج` : `Table ${selTable.name} — ${fmt(total)}`)
-                    : (isAr ? 'اختر طاولة من الأعلى' : 'Choisissez une table')}
-                </Button>
-              )}
-            </div>
-            {mode === 'fast' && payMode === 'prepaid' && (
-              <p className="text-[11px] text-center text-amber-700">{isAr ? 'نمط الدفع المسبق مفعّل — «للمطبخ فقط» يبقى بانتظار الدفع' : 'Paiement anticipe actif'}</p>
-            )}
+          <div className="lg:hidden fixed bottom-16 inset-x-2 z-20 bg-card border rounded-2xl shadow-xl p-3 space-y-2 max-w-3xl mx-auto" data-testid="resto-cart">
+            {renderCartBody('max-h-32')}
           </div>
         )}
 
@@ -702,7 +754,7 @@ export default function RestaurantPOSPage() {
                   <p className="font-semibold text-sm mb-1">{isAr ? 'الحجم' : 'Taille'} *</p>
                   <div className="flex flex-wrap gap-2">
                     {modFor.variants.map(v => {
-                      const lblM = (v.name_ar || v.name || '').match(SIZE_RE); const lbl = (lblM && (lblM[1] || lblM[2])) || (v.name_ar || v.name);
+                      const lblM = (v.name_ar || v.name || '').match(SIZE_RE); const lbl = (lblM && (lblM[1] || lblM[2] || lblM[3])) || (v.name_ar || v.name);
                       const sel = selVar.id === v.id;
                       return (
                         <Button key={v.id} variant={sel ? 'default' : 'outline'}
