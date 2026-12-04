@@ -303,7 +303,7 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
 
     # ── Get Products ──
     @router.get("")
-    async def get_products(search: Optional[str] = None, model: Optional[str] = None, barcode: Optional[str] = None, family_id: Optional[str] = None, limit: int = 1000, user: dict = Depends(require_permission("products.view"))):
+    async def get_products(search: Optional[str] = None, model: Optional[str] = None, barcode: Optional[str] = None, family_id: Optional[str] = None, kind: Optional[str] = None, limit: int = 1000, user: dict = Depends(require_permission("products.view"))):
         query = {}
         if barcode:
             query["$or"] = [{"barcode": barcode}, {"additional_barcodes": barcode}]
@@ -321,6 +321,11 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
                 query = {"$and": [{"$or": query["$or"]}, {"family_id": family_id}]}
             else:
                 query["family_id"] = family_id
+        # p598: تمييز المنتجات النهائية (سعر بيع > 0) عن مكوّنات الوصفات (سعر بيع 0)
+        if kind in ("final", "ingredient"):
+            _kc = ({"retail_price": {"$gt": 0}} if kind == "final"
+                   else {"$or": [{"retail_price": {"$lte": 0}}, {"retail_price": {"$exists": False}}]})
+            query = {"$and": [query, _kc]} if query else _kc
 
         products = await db.products.find(query, PRODUCT_LIST_PROJECTION).to_list(max(1, min(limit, 50000)))  # p175/p174 limits; p530 light projection
 
@@ -350,7 +355,7 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
     @router.get("/paginated")
     async def get_products_paginated(
         search: Optional[str] = None, model: Optional[str] = None,
-        barcode: Optional[str] = None, family_id: Optional[str] = None,
+        barcode: Optional[str] = None, family_id: Optional[str] = None, kind: Optional[str] = None,
         page: int = 1, page_size: int = 20,
         user: dict = Depends(require_tenant)
     ):
@@ -371,6 +376,11 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
                 query = {"$and": [{"$or": query["$or"]}, {"family_id": family_id}]}
             else:
                 query["family_id"] = family_id
+        # p598: تمييز المنتجات النهائية (سعر بيع > 0) عن مكوّنات الوصفات (سعر بيع 0)
+        if kind in ("final", "ingredient"):
+            _kc = ({"retail_price": {"$gt": 0}} if kind == "final"
+                   else {"$or": [{"retail_price": {"$lte": 0}}, {"retail_price": {"$exists": False}}]})
+            query = {"$and": [query, _kc]} if query else _kc
 
         page = max(1, page)  # p501: clamp — page=0/negative made skip negative (500)
         page_size = max(1, min(page_size, 500))

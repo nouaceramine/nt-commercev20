@@ -135,6 +135,8 @@ export default function ProductsPage() {
   const [searchQuery, setSearchQuery] = useState(searchParams.get('search') || '');
   const [modelFilter, setModelFilter] = useState(searchParams.get('model') || '');
   const [familyFilter, setFamilyFilter] = useState(searchParams.get('family') || '');
+  const [kindFilter, setKindFilter] = useState('');  // p598: نهائي / مكوّن
+  const [recipeIds, setRecipeIds] = useState(() => new Set());
   const [families, setFamilies] = useState([]);
   const [viewMode, setViewMode] = useState(localStorage.getItem('productsViewMode') || 'grid'); // grid, list, compact
   // عرض أعمدة العرض القائمي (قابل للسحب) — يُحفظ محلياً
@@ -289,6 +291,7 @@ export default function ProductsPage() {
       if (searchQuery) params.set('search', searchQuery);
       if (modelFilter) params.set('model', modelFilter);
       if (familyFilter) params.set('family_id', familyFilter);
+      if (kindFilter) params.set('kind', kindFilter);  // p598
       params.set('page', currentPage.toString());
       params.set('page_size', itemsPerPage.toString());
       
@@ -303,6 +306,7 @@ export default function ProductsPage() {
         if (searchQuery) params.set('search', searchQuery);
         if (modelFilter) params.set('model', modelFilter);
         if (familyFilter) params.set('family_id', familyFilter);
+        if (kindFilter) params.set('kind', kindFilter);  // p598
         const response = await apiClient.get(`/products?${params.toString()}`);
         setProducts(response.data);
         setTotalItems(response.data.length);
@@ -316,7 +320,7 @@ export default function ProductsPage() {
 
   useEffect(() => {
     fetchProducts();
-  }, [searchQuery, modelFilter, familyFilter, currentPage, itemsPerPage]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [searchQuery, modelFilter, familyFilter, kindFilter, currentPage, itemsPerPage]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     fetchStoreProducts();
@@ -329,6 +333,11 @@ export default function ProductsPage() {
         const list = Array.isArray(res.data) ? res.data : (res.data?.items || []);
         setFamilies(list.filter(f => f && f.id));
       } catch { /* العائلات غير متاحة — يبقى الفلتر فارغاً */ }
+      try {
+        const rr = await apiClient.get('/production/recipes');
+        const list = Array.isArray(rr.data) ? rr.data : (rr.data?.items || []);
+        setRecipeIds(new Set(list.map(r => r.product_id).filter(Boolean)));
+      } catch { /* الإنتاج غير مفعّل — بلا شارة «بوصفة» */ }
     })();
   }, []);
 
@@ -357,6 +366,7 @@ export default function ProductsPage() {
     setSearchQuery('');
     setModelFilter('');
     setFamilyFilter('');
+    setKindFilter('');
     setCurrentPage(1);
     setSearchParams({});
   };
@@ -368,6 +378,25 @@ export default function ProductsPage() {
       return <Badge className="bg-amber-100 text-amber-800 border-amber-200">{t.lowStockWarning}</Badge>;
     }
     return <Badge className="bg-emerald-100 text-emerald-800 border-emerald-200">{t.inStock}</Badge>;
+  };
+
+  // p598: شارة نوع المنتج — مكوّن (سعر بيع 0، يدخل الوصفات) أو نهائي (يُباع)،
+  // والنهائي الذي له وصفة مسجلة يظهر «بوصفة»
+  const KindBadge = ({ product: p }) => {
+    const price = Number(p.retail_price ?? p.selling_price ?? p.price ?? 0);
+    const isIngredient = !(price > 0);
+    const hasRecipe = recipeIds.has(p.id);
+    const txt = isIngredient
+      ? (language === 'ar' ? 'مكوّن' : 'Ingredient')
+      : hasRecipe
+        ? (language === 'ar' ? 'نهائي • بوصفة' : 'Final • recette')
+        : (language === 'ar' ? 'نهائي' : 'Final');
+    const cls = isIngredient
+      ? 'bg-amber-100 text-amber-800 border-amber-300'
+      : hasRecipe
+        ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+        : 'bg-sky-100 text-sky-800 border-sky-300';
+    return <span className={`inline-block px-1.5 py-0.5 rounded-full text-[10px] font-bold border ${cls}`} data-testid={`product-kind-${p.id}`}>{txt}</span>;
   };
 
   // ── Resizable list columns ──
@@ -717,7 +746,18 @@ export default function ProductsPage() {
                   ))}
                 </SelectContent>
               </Select>
-              {(searchQuery || modelFilter || familyFilter) && (
+              {/* p598: نوع المنتج — نهائي يُباع للزبون أو مكوّن يدخل في الوصفات */}
+              <Select value={kindFilter || 'all'} onValueChange={(v) => { setKindFilter(v === 'all' ? '' : v); setCurrentPage(1); }}>
+                <SelectTrigger className="h-11 flex-1 sm:max-w-[200px]" data-testid="kind-filter-select">
+                  <SelectValue placeholder={language === 'ar' ? 'النوع: الكل' : 'Type: tous'} />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">{language === 'ar' ? 'النوع: الكل' : 'Type: tous'}</SelectItem>
+                  <SelectItem value="final">{language === 'ar' ? 'منتج نهائي (يُباع)' : 'Produit final'}</SelectItem>
+                  <SelectItem value="ingredient">{language === 'ar' ? 'مكوّن وصفات (لا يُباع)' : 'Ingredient'}</SelectItem>
+                </SelectContent>
+              </Select>
+              {(searchQuery || modelFilter || familyFilter || kindFilter) && (
                 <Button
                   type="button"
                   variant="outline"
@@ -801,6 +841,7 @@ export default function ProductsPage() {
                       <span className="truncate font-medium">
                         {language === 'ar' ? product.name_ar : product.name_en}
                       </span>
+                      <KindBadge product={product} />
                     </Link>
                     {/* Famille */}
                     <div className="text-muted-foreground text-xs">
@@ -896,6 +937,7 @@ export default function ProductsPage() {
                       className="w-full aspect-square object-cover rounded-md mb-2"
                     />
                     <p className="text-xs font-medium truncate">{language === 'ar' ? product.name_ar : product.name_en}</p>
+                    <KindBadge product={product} />
                     <p className="text-xs font-bold text-primary">{product.retail_price?.toFixed(0)} {t.currency}</p>
                   </div>
                 </Link>
@@ -974,6 +1016,7 @@ export default function ProductsPage() {
                       <h3 className="font-semibold text-lg line-clamp-1">
                         {language === 'ar' ? product.name_ar : product.name_en}
                       </h3>
+                      <div className="mt-1"><KindBadge product={product} /></div>
                       <p className="text-muted-foreground text-sm mt-1 line-clamp-2 flex-1">
                         {language === 'ar' ? product.description_ar : product.description_en}
                       </p>
