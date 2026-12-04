@@ -100,13 +100,16 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         except Exception:
             flexy_wallet_balance = 0.0
         sim_slots_list = await db.sim_slots.find({}, {"_id": 0}).to_list(20)
-        sim_balance_total = round(sum(float(s.get("balance", 0) or 0) + float(s.get("bonus_balance", 0) or 0) for s in sim_slots_list), 2)
-        sim_stock_value = round(sum(float(s.get("empty_sims", 0) or 0) * float(s.get("sim_unit_cost", 0) or 0) for s in sim_slots_list), 2)
+        # p593-002: float(x or 0) crashed on TEXT poison ("abc" -> ValueError ->
+        # /stats 500) and float(NaN) NaNed the WHOLE sim total (the sound bonus
+        # was lost). finite_or_zero — poison displays 0, sound values flow.
+        sim_balance_total = round(sum(finite_or_zero(s.get("balance")) + finite_or_zero(s.get("bonus_balance")) for s in sim_slots_list), 2)
+        sim_stock_value = round(sum(finite_or_zero(s.get("empty_sims")) * finite_or_zero(s.get("sim_unit_cost")) for s in sim_slots_list), 2)
         # ── p166: physical card stock (scratch/idoom/other) at cost + prepaid IPTV panel balance ──
         card_stock_list = await db.card_stock.find({}, {"_id": 0, "quantity": 1, "unit_cost": 1}).to_list(500)
-        card_stock_value = round(sum(float(c.get("quantity", 0) or 0) * float(c.get("unit_cost", 0) or 0) for c in card_stock_list), 2)
+        card_stock_value = round(sum(finite_or_zero(c.get("quantity")) * finite_or_zero(c.get("unit_cost")) for c in card_stock_list), 2)  # p593-002
         _panel_doc = await db.digital_panel_balance.find_one({"id": "default"}, {"_id": 0, "balance": 1})
-        iptv_panel_balance = round(float((_panel_doc or {}).get("balance", 0) or 0), 2)
+        iptv_panel_balance = round(finite_or_zero((_panel_doc or {}).get("balance")), 2)  # p593-002
         capital = round(stock_value + total_cash - unboxed_expenses_today + flexy_wallet_balance + sim_balance_total + sim_stock_value + card_stock_value + iptv_panel_balance, 2)
 
         unread_notifications = await db.notifications.count_documents({"read": False})
@@ -352,7 +355,9 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             start_date = (now - timedelta(days=days)).strftime("%Y-%m-%d")
 
         result = await sales_chart_rows(db, start_date, monthly=(period == "year"))
-        return {"period": period, "data": [{"date": r["_id"], "total": r["total"], "count": r["count"]} for r in result]}
+        # p593-005: banded overflow — Mongo $sum saturates to inf (probe-
+        # measured) and the raw row killed strict-JSON with a 500
+        return sanitize_finite_tree({"period": period, "data": [{"date": r["_id"], "total": r["total"], "count": r["count"]} for r in result]})
 
     # ── Analytics: Top Products ──
     @router.get("/analytics/top-products")
@@ -366,7 +371,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         result = await top_products_rows(db, limit, start_date,
                                          name_field="product_name", revenue_mode="total",
                                          sort_key="total_revenue")
-        return {"period": period, "products": result}
+        return sanitize_finite_tree({"period": period, "products": result})  # p593-005
 
     # ── Analytics: Top Customers ──
     @router.get("/analytics/top-customers")
@@ -389,7 +394,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             {"$limit": limit}
         ]
         result = await db.sales.aggregate(pipeline).to_list(limit)
-        return {"period": period, "customers": result}
+        return sanitize_finite_tree({"period": period, "customers": result})  # p593-005
 
     # ── Analytics: Employee Performance ──
     @router.get("/analytics/employee-performance")
@@ -399,12 +404,19 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         days = {"week": 7, "month": 30}.get(period, 365)
         start_date = (now - timedelta(days=days)).strftime("%Y-%m-%d")
 
+        # p593-004: $convert every numeric operand (text -> 0 via onError,
+        # missing/null -> 0 via onNull) — a TEXT-poisoned legacy session field
+        # ("abc" opening_cash) failed the WHOLE aggregation with a 500
+        # ($subtract on a string operand). NaN still converts cleanly and is
+        # clamped by the exit sanitizer below (P581 doctrine: rows are kept).
+        def _D(f):
+            return {"$convert": {"input": "$" + f, "to": "double", "onError": 0, "onNull": 0}}
         pipeline = [
             {"$match": {"closed_at": {"$gte": start_date}, "status": "closed"}},
             # p564-007: same cash-difference doctrine as /daily-sessions/summary
             # (p216) — debt collections add to the drawer, payouts subtract;
             # without them the two endpoints disagreed on the same sessions
-            {"$group": {"_id": "$user_id", "user_name": {"$first": "$user_name"}, "total_sales": {"$sum": "$total_sales"}, "sessions_count": {"$sum": 1}, "total_difference": {"$sum": {"$subtract": ["$closing_cash", {"$add": ["$opening_cash", "$cash_sales", {"$ifNull": ["$debt_collections", 0]}, {"$multiply": [{"$ifNull": ["$debt_payouts", 0]}, -1]}]}]}}}},
+            {"$group": {"_id": "$user_id", "user_name": {"$first": "$user_name"}, "total_sales": {"$sum": _D("total_sales")}, "sessions_count": {"$sum": 1}, "total_difference": {"$sum": {"$subtract": [_D("closing_cash"), {"$add": [_D("opening_cash"), _D("cash_sales"), _D("debt_collections"), {"$multiply": [_D("debt_payouts"), -1]}]}]}}}},
             {"$sort": {"total_sales": -1}}
         ]
         result = await db.daily_sessions.aggregate(pipeline).to_list(50)
@@ -437,7 +449,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             trend = "up" if recent_avg > older_avg * 1.1 else ("down" if recent_avg < older_avg * 0.9 else "neutral")
 
         prediction = avg * (1.05 if trend == "up" else (0.95 if trend == "down" else 1))
-        return {
+        return sanitize_finite_tree({  # p593-005: inf prediction -> 0, not a 500
             "predicted_daily_sales": round(prediction, 2),
             "predicted_monthly_sales": round(prediction * 30, 2),
             "average_daily_sales": round(avg, 2),
@@ -447,7 +459,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
                 "ar": "بناءً على البيانات، يُنصح بزيادة المخزون للمنتجات الأكثر مبيعاً" if trend == "up" else "حافظ على مستوى المخزون الحالي",
                 "fr": "Basé sur les données, il est recommandé d'augmenter le stock" if trend == "up" else "Maintenez le niveau de stock actuel"
             }
-        }
+        })
 
     # ── Analytics: Restock Suggestions ──
     @router.get("/analytics/restock-suggestions")
@@ -498,20 +510,20 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
 
         urgency_order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
         suggestions.sort(key=lambda x: urgency_order.get(x["urgency"], 4))
-        return {"suggestions": suggestions, "total_products_needing_restock": len(suggestions)}
+        return sanitize_finite_tree({"suggestions": suggestions, "total_products_needing_restock": len(suggestions)})  # p593-005
 
     # ── Reports: Sales Chart (Legacy) ──
     @router.get("/reports/sales-chart")
     async def get_sales_chart(days: int = Query(7, ge=1, le=3660), admin: dict = Depends(get_tenant_admin)):  # p554
         start_date = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
         result = await sales_chart_rows(db, start_date)
-        return [{"date": r["_id"], "total": r["total"], "count": r["count"]} for r in result]
+        return sanitize_finite_tree([{"date": r["_id"], "total": r["total"], "count": r["count"]} for r in result])  # p593-005
 
     # ── Reports: Top Products (Legacy) ──
     @router.get("/reports/top-products")
     async def get_report_top_products(limit: int = Query(10, ge=1, le=100), admin: dict = Depends(get_tenant_admin)):  # p554
-        return await top_products_rows(db, limit, None, name_field="product_name",
-                                       revenue_mode="total", sort_key="total_quantity")
+        return sanitize_finite_tree(await top_products_rows(db, limit, None, name_field="product_name",
+                                                            revenue_mode="total", sort_key="total_quantity"))  # p593-005
 
     # ── Reports: Top Customers (Legacy) ──
     @router.get("/reports/top-customers")
@@ -543,7 +555,9 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
                     total_cost += pp * finite_or_zero(item.get("quantity"))
         gross_profit = total_revenue - total_cost
         profit_margin = (gross_profit / total_revenue * 100) if total_revenue > 0 else 0
-        return {"total_revenue": total_revenue, "total_cost": total_cost, "gross_profit": gross_profit, "profit_margin": round(profit_margin, 2), "period_days": days}
+        # p593-005: Python overflow — banded 1.7e308 totals sum to +inf and
+        # the raw dict killed strict-JSON with a 500; poison displays as 0
+        return sanitize_finite_tree({"total_revenue": total_revenue, "total_cost": total_cost, "gross_profit": gross_profit, "profit_margin": round(profit_margin, 2), "period_days": days})
 
     # ── Reports: Profit Detailed ──
     @router.get("/reports/profit-detailed")
@@ -603,7 +617,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         total_cost = sum(d["cost"] for d in daily_data.values())
         total_profit = sum(d["profit"] for d in daily_data.values())
 
-        return {
+        return sanitize_finite_tree({  # p593-005: same overflow doctrine
             "summary": {
                 "total_revenue": total_revenue, "total_cost": total_cost,
                 "total_profit": total_profit,
@@ -613,7 +627,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             },
             "daily_breakdown": sorted_daily[:30],
             "top_profitable_products": top_products
-        }
+        })
 
     # ── p119: Comprehensive Daily Report — every business line, one endpoint ──
     @router.get("/reports/daily-full")
@@ -621,7 +635,9 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         day = date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
         try:
             next_day = (datetime.strptime(day, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # p593-001: 9999-12-31 parses fine, then +1 day overflows the
+            # datetime range with a bare OverflowError (P592-003 class)
             raise HTTPException(status_code=400,
                                 detail="صيغة التاريخ غير صالحة — المطلوب YYYY-MM-DD")
         in_day = {"$gte": day, "$lt": next_day}
@@ -683,13 +699,15 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         ecom_shipped = await db.ecom_orders.find({"status": "shipped"}, {"_id": 0, "total": 1, "shipping_fee": 1}).to_list(3000)
         ecom = {
             "new_count": len(ecom_new),
-            "new_total": round(sum(o.get("total") or 0 for o in ecom_new), 2),
+            "new_total": round(sum(finite_or_zero(o.get("total")) for o in ecom_new), 2),  # p593-003
             "delivered_count": len(ecom_delivered),
-            "delivered_total": round(sum(o.get("total") or 0 for o in ecom_delivered), 2),
+            "delivered_total": round(sum(finite_or_zero(o.get("total")) for o in ecom_delivered), 2),  # p593-003
             "cancelled_today": ecom_cancelled,
             "refunded_today": ecom_refunded,
             "in_transit_count": len(ecom_shipped),
-            "in_transit_total": round(sum(max((o.get("total") or 0) - (o.get("shipping_fee") or 0), 0) for o in ecom_shipped), 2),
+            # p593-003: `or 0` kept the TEXT poison truthy ("abc"+0 -> TypeError
+        # -> 500 on the whole daily report). finite_or_zero — poison is 0.
+        "in_transit_total": round(sum(max(finite_or_zero(o.get("total")) - finite_or_zero(o.get("shipping_fee")), 0) for o in ecom_shipped), 2),
         }
 
         # 3) Balance recharge service
@@ -711,7 +729,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             by_type[tpe] = by_type.get(tpe, 0) + 1
         # p165: IPTV/digital panel subscriptions sold today (the real IPTV sales line)
         subs_docs = await db.digital_subscriptions.find({"created_at": in_day}, {"_id": 0, "price": 1, "profit": 1, "category": 1}).to_list(3000)
-        subs_revenue = round(sum(s.get("price") or 0 for s in subs_docs), 2)
+        subs_revenue = round(sum(finite_or_zero(s.get("price")) for s in subs_docs), 2)  # p593-003
         digital = {
             "count": len(dig_docs),
             "completed_count": len(dig_done),
@@ -720,15 +738,15 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             "by_type": by_type,
             "subs_count": len(subs_docs),
             "subs_revenue": subs_revenue,
-            "subs_profit": round(sum(s.get("profit") or 0 for s in subs_docs), 2),
+            "subs_profit": round(sum(finite_or_zero(s.get("profit")) for s in subs_docs), 2),  # p593-003
         }
 
         # p165: SIM card activations sold today
         sim_act_docs = await db.sim_activations.find({"created_at": in_day}, {"_id": 0, "sale_price": 1, "profit": 1}).to_list(3000)
         sim_activations = {
             "count": len(sim_act_docs),
-            "revenue": round(sum(s.get("sale_price") or 0 for s in sim_act_docs), 2),
-            "profit": round(sum(s.get("profit") or 0 for s in sim_act_docs), 2),
+            "revenue": round(sum(finite_or_zero(s.get("sale_price")) for s in sim_act_docs), 2),  # p593-003
+            "profit": round(sum(finite_or_zero(s.get("profit")) for s in sim_act_docs), 2),  # p593-003
         }
 
         # p166: physical card sales (scratch/idoom/other) sold today
@@ -754,7 +772,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
                 cards_profit += (_csp - _cpp) * _cq
         cards = {
             "count": len(card_sale_docs),
-            "revenue": round(sum(s.get("total") or 0 for s in card_sale_docs), 2),
+            "revenue": round(sum(finite_or_zero(s.get("total")) for s in card_sale_docs), 2),  # p593-003
             "profit": round(cards_profit, 2),
         }
 
@@ -765,7 +783,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         repairs = {
             "received_today": rep_received,
             "delivered_today": len(rep_delivered_docs),
-            "revenue": round(sum(t.get("final_cost") or 0 for t in rep_delivered_docs), 2),
+            "revenue": round(sum(finite_or_zero(t.get("final_cost")) for t in rep_delivered_docs), 2),  # p593-003
             "in_progress": rep_in_progress,
         }
 
@@ -807,13 +825,14 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         except Exception:
             flexy_wallet2 = 0.0
         sim_slots2 = await db.sim_slots.find({}, {"_id": 0}).to_list(20)
-        sim_balance2 = round(sum(float(s.get("balance", 0) or 0) + float(s.get("bonus_balance", 0) or 0) for s in sim_slots2), 2)
-        sim_stock2 = round(sum(float(s.get("empty_sims", 0) or 0) * float(s.get("sim_unit_cost", 0) or 0) for s in sim_slots2), 2)
+        # p593-002: same capital-reader doctrine on the daily-full copy
+        sim_balance2 = round(sum(finite_or_zero(s.get("balance")) + finite_or_zero(s.get("bonus_balance")) for s in sim_slots2), 2)
+        sim_stock2 = round(sum(finite_or_zero(s.get("empty_sims")) * finite_or_zero(s.get("sim_unit_cost")) for s in sim_slots2), 2)
         # p166: card stock at cost + prepaid IPTV panel balance count toward capital
         card_stock_list2 = await db.card_stock.find({}, {"_id": 0, "quantity": 1, "unit_cost": 1}).to_list(500)
-        card_stock_value2 = round(sum(float(c.get("quantity", 0) or 0) * float(c.get("unit_cost", 0) or 0) for c in card_stock_list2), 2)
+        card_stock_value2 = round(sum(finite_or_zero(c.get("quantity")) * finite_or_zero(c.get("unit_cost")) for c in card_stock_list2), 2)  # p593-002
         _panel_doc2 = await db.digital_panel_balance.find_one({"id": "default"}, {"_id": 0, "balance": 1})
-        iptv_panel2 = round(float((_panel_doc2 or {}).get("balance", 0) or 0), 2)
+        iptv_panel2 = round(finite_or_zero((_panel_doc2 or {}).get("balance")), 2)  # p593-002
         capital = round(stock_value2 + boxes_total - unboxed_exp2 + flexy_wallet2 + sim_balance2 + sim_stock2 + card_stock_value2 + iptv_panel2, 2)
 
         total_revenue = round(pos["total"] + ecom["delivered_total"] + recharge["amount"] + digital["revenue"] + digital["subs_revenue"] + sim_activations["revenue"] + cards["revenue"] + repairs["revenue"], 2)
