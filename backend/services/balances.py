@@ -9,17 +9,36 @@ semantics (same $inc ops, same fields, same values).
 """
 from typing import Optional
 
+from fastapi import HTTPException
+
 
 async def customer_debt_aggregates(db, limit: int = 1000):
     """Per-customer open debt derived from sales (authoritative source)."""
     pipeline = [
         # p64: sales store open debt in `remaining` (legacy docs used `debt_amount`)
-        {"$match": {"$or": [{"remaining": {"$gt": 0}}, {"debt_amount": {"$gt": 0}}]}},
+        # P594-004: legacy TEXT/NaN rows used to HIDE debt — a text remaining
+        # WON the $max (BSON string > number) then $sum ignored it (probe: a
+        # 700 debt showed 0), and a NaN row failed the $match entirely (an
+        # 800 debt absent from summary AND export). Convert with
+        # onError/onNull -> 0 INSIDE the $max so the finite legacy field
+        # still counts, and clamp the group sum at the exit (poison -> 0,
+        # surface alive — the P581 display doctrine).
+        {"$match": {"$or": [{"remaining": {"$gt": 0}}, {"debt_amount": {"$gt": 0}},
+                            {"remaining": {"$type": "string"}},
+                            {"debt_amount": {"$type": "string"}}]}},
         {"$group": {"_id": "$customer_id",
-                    "total_debt": {"$sum": {"$max": [{"$ifNull": ["$remaining", 0]}, {"$ifNull": ["$debt_amount", 0]}]}},
+                    "total_debt": {"$sum": {"$max": [
+                        {"$convert": {"input": {"$ifNull": ["$remaining", 0]},
+                                      "to": "double", "onError": 0, "onNull": 0}},
+                        {"$convert": {"input": {"$ifNull": ["$debt_amount", 0]},
+                                      "to": "double", "onError": 0, "onNull": 0}}]}},
                     "sales_count": {"$sum": 1}}},
     ]
-    return await db.sales.aggregate(pipeline).to_list(limit)
+    rows = await db.sales.aggregate(pipeline).to_list(limit)
+    from utils.sale_sanitize import finite_or_zero as _fz
+    for row in rows:
+        row["total_debt"] = _fz(row.get("total_debt"))
+    return rows
 
 
 async def adjust_customer_mirror(db, customer_id: str, *,
@@ -60,6 +79,30 @@ async def allocate_customer_payment(db, customer_id: str, amount: float, method:
     both are synced to the same value after allocation. Oldest sale first.
     Returns (applied_amount, sales_updated).
     """
+    # P594-001: legacy-poisoned rows (TEXT/NaN/Inf remaining or debt_amount)
+    # are INVISIBLE to the $gt-0 find below — Mongo comparison queries do not
+    # match across BSON types and NaN is the smallest number (probe-measured).
+    # The virt debt path used to collect REAL money with applied=0 (box and
+    # mirror moved, a payment row committed) while the poisoned invoice
+    # stayed open — double-collection risk; the customers path answered a
+    # misleading "no debt" while the mirror said otherwise. Fail CLOSED
+    # before any movement (p587-002 fail-closed doctrine).
+    _poisoned = await db.sales.count_documents({
+        "customer_id": customer_id,
+        "$or": [
+            {"remaining": {"$in": [float("nan"), float("inf"), float("-inf")]}},
+            {"debt_amount": {"$in": [float("nan"), float("inf"), float("-inf")]}},
+            {"remaining": {"$type": "string"}},
+            {"debt_amount": {"$type": "string"}},
+            {"remaining": {"$type": "object"}},
+            {"debt_amount": {"$type": "object"}},
+            {"remaining": {"$type": "array"}},
+            {"debt_amount": {"$type": "array"}},
+        ]}, session=session)
+    if _poisoned:
+        raise HTTPException(
+            status_code=409,
+            detail="صف بيع تالف بقيمة غير صالحة (موروثة) — راجع الدعم لإصلاح البيانات")
     sales = await db.sales.find(
         {"customer_id": customer_id, "$or": [{"remaining": {"$gt": 0}}, {"debt_amount": {"$gt": 0}}]},
         session=session,

@@ -9,7 +9,7 @@ import re
 import uuid
 
 from utils.sale_sanitize import (  # P577
-    sanitize_customer_numbers, sanitize_sale_numbers)
+    sanitize_customer_numbers, sanitize_sale_numbers, finite_or_zero)
 
 
 def create_customers_routes(db, get_current_user, get_tenant_admin, require_tenant) -> dict:
@@ -196,7 +196,7 @@ def create_customers_routes(db, get_current_user, get_tenant_admin, require_tena
             t = s.get("type") or ""
             bucket = digital if t == "digital_subscription" else (recharge if t in RECHARGE_TYPES else pos)
             bucket["count"] += 1
-            bucket["total"] += float(s.get("total") or 0)
+            bucket["total"] += finite_or_zero(s.get("total"))  # P594-005: TEXT slips past the float-only clamp
             if (s.get("created_at") or "") > last_activity:
                 last_activity = s.get("created_at") or ""
 
@@ -204,7 +204,7 @@ def create_customers_routes(db, get_current_user, get_tenant_admin, require_tena
         if phone:
             async for tk in db.repair_tickets.find({"customer_phone": phone}, {"_id": 0, "status": 1, "final_cost": 1, "estimated_cost": 1, "created_at": 1}):
                 repairs["count"] += 1
-                repairs["total"] += float(tk.get("final_cost") or tk.get("estimated_cost") or 0)
+                repairs["total"] += finite_or_zero(tk.get("final_cost") or tk.get("estimated_cost"))  # P594-005
                 if tk.get("status") != "delivered":
                     repairs["open"] += 1
                 if (tk.get("created_at") or "") > last_activity:
@@ -214,7 +214,7 @@ def create_customers_routes(db, get_current_user, get_tenant_admin, require_tena
         if phone:
             async for o in db.ecom_orders.find({"customer.phone": phone}, {"_id": 0, "total": 1, "status": 1, "created_at": 1}):
                 ecom["count"] += 1
-                ecom["total"] += float(o.get("total") or 0)
+                ecom["total"] += finite_or_zero(o.get("total"))  # P594-005
                 if o.get("status") == "delivered":
                     ecom["delivered"] += 1
                 if o.get("status") == "returned":
@@ -228,10 +228,10 @@ def create_customers_routes(db, get_current_user, get_tenant_admin, require_tena
         return {
             "customer": customer,
             "categories": {"pos": pos, "recharge": recharge, "digital": digital, "repairs": repairs, "ecom": ecom},
-            "debts": {
-                "balance": float(customer.get("balance") or 0),
-                "total_debt": float(customer.get("total_debt") or 0),
-                "max_debt_limit": float(customer.get("max_debt_limit") or 0),
+            "debts": {  # P594-005: finite_or_zero — text/NaN mirror -> 0
+                "balance": finite_or_zero(customer.get("balance")),
+                "total_debt": finite_or_zero(customer.get("total_debt")),
+                "max_debt_limit": finite_or_zero(customer.get("max_debt_limit")),
             },
             "last_activity": last_activity,
         }

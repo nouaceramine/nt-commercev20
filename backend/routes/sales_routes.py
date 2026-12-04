@@ -155,6 +155,24 @@ def create_sales_routes(db, get_current_user, get_tenant_admin, require_tenant) 
                             raise HTTPException(
                                 status_code=409,
                                 detail="الفاتورة مُرجعة وأُعيدت آثارها كاملة — لا تُعدَّل")
+                        # P594-002/003: legacy-poisoned stored money fields
+                        # (TEXT/NaN remaining/paid_amount/total) DISABLED the
+                        # p494 overpayment wall — nan comparisons are all
+                        # False, so a 9999 payment on a 500 invoice was
+                        # ACCEPTED (box +9999, paid>total, status "paid") —
+                        # and reassignment $inc'd NaN into BOTH customer
+                        # mirrors (committed). Fail closed (p587-002 class).
+                        _reassign = ("customer_id" in data
+                                     and data["customer_id"] != sale.get("customer_id"))
+                        if payment_amount > 0 or _reassign:
+                            for _f in ("total", "paid_amount", "remaining"):
+                                _v = sale.get(_f)
+                                if (not isinstance(_v, (int, float))
+                                        or isinstance(_v, bool)
+                                        or not _math.isfinite(_v)):
+                                    raise HTTPException(
+                                        status_code=409,
+                                        detail="فاتورة بقيم مالية تالفة موروثة — راجع الدعم لإصلاح البيانات")
                         now = datetime.now(timezone.utc).isoformat()
                         updates = {"updated_at": now}
 

@@ -132,13 +132,26 @@ def create_installments_routes(db, get_current_user, require_tenant) -> APIRoute
                 # paying into a returned/deleted sale booked money against
                 # reversed or vanished goods (orphan rows stayed payable)
                 _parent = await db.sales.find_one(
-                    {"id": inst["sale_id"]}, {"_id": 0, "status": 1}, session=_tx)
+                    {"id": inst["sale_id"]},
+                    {"_id": 0, "status": 1, "remaining": 1, "paid_amount": 1},
+                    session=_tx)
                 if not _parent:
                     raise HTTPException(status_code=404,
                                         detail="الفاتورة المرتبطة غير موجودة")
                 if _parent.get("status") == "returned":
                     raise HTTPException(status_code=409,
                                         detail="الفاتورة مُرجعة — لا تُسدَّد أقساطها")
+                # P594-006: a poisoned PARENT sale (legacy TEXT/NaN remaining
+                # or paid_amount) took the money, then max(0, nan)=0 ERASED
+                # the whole debt to "paid" — and TEXT raised a bare 500 in
+                # the $inc. Fail closed before the claim.
+                for _f in ("remaining", "paid_amount"):
+                    _v = _parent.get(_f)
+                    if (not isinstance(_v, (int, float)) or isinstance(_v, bool)
+                            or not math.isfinite(_v)):
+                        raise HTTPException(
+                            status_code=409,
+                            detail="الفاتورة المرتبطة بقيم مالية تالفة موروثة — راجع الدعم لإصلاح البيانات")
                 # p494c: atomic claim — the old check-then-act let two
                 # concurrent pays both pass and double-credit the box
                 claimed = await db.installment_payments.find_one_and_update(
