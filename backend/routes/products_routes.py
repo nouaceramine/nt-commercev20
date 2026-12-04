@@ -81,6 +81,18 @@ def product_search_or(search: str):
     ]
 
 
+def _stored_finite_number_or_409(value, field_label="الكمية"):
+    """P595: stored (pre-wall) numeric fields are data, not user input.
+    Non-numeric or non-finite values fail CLOSED on mutation paths (409),
+    while read paths sanitize them to zero."""
+    if (not isinstance(value, (int, float)) or isinstance(value, bool)
+            or not math.isfinite(float(value))):
+        raise HTTPException(
+            status_code=409,
+            detail=field_label + " المخزنة تالفة موروثة — راجع الدعم لإصلاح البيانات")
+    return float(value)
+
+
 def product_supplier_link_mongo_id(product_id: str, supplier_id: str) -> str:
     """Unique per-tenant Mongo identity for a logical product/supplier link."""
     return str(uuid.uuid5(
@@ -732,26 +744,37 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
                                 "source": "manual", "created_at": now,
                             }, session=tx_session)
 
-                        old_quantity = float(product.get("quantity", 0) or 0)
-                        new_quantity = float(update_data.get("quantity", old_quantity) or 0)
-                        if new_quantity != old_quantity:
-                            main_warehouse = await db.warehouses.find_one(
-                                {"is_main": True}, {"_id": 0, "id": 1}, session=tx_session
-                            )
-                            if main_warehouse and not update_data.get(
-                                "is_non_stockable", product.get("is_non_stockable", False)
-                            ):
-                                await adjust_warehouse_stock(
-                                    db, product_id, main_warehouse["id"], new_quantity - old_quantity,
-                                    product_quantity_before=old_quantity, session=tx_session,
-                                    allow_negative=True,  # p501: absolute quantity set follows the product, even under drift
+                        # P595: touch warehouse stock ONLY when the caller
+                        # actually changes quantity. nan != nan used to make a
+                        # price-only edit on a legacy-poisoned product fail
+                        # with a spurious 400. An explicit quantity change on
+                        # TEXT/NaN stored stock fails closed instead.
+                        if "quantity" in update_data:
+                            old_quantity = _stored_finite_number_or_409(product.get("quantity", 0), "كمية المنتج")
+                            new_quantity = _stored_finite_number_or_409(update_data.get("quantity"), "كمية المنتج")
+                            if new_quantity != old_quantity:
+                                main_warehouse = await db.warehouses.find_one(
+                                    {"is_main": True}, {"_id": 0, "id": 1}, session=tx_session
                                 )
+                                if main_warehouse and not update_data.get(
+                                    "is_non_stockable", product.get("is_non_stockable", False)
+                                ):
+                                    await adjust_warehouse_stock(
+                                        db, product_id, main_warehouse["id"], new_quantity - old_quantity,
+                                        product_quantity_before=old_quantity, session=tx_session,
+                                        allow_negative=True,  # p501: absolute quantity set follows the product, even under drift
+                                    )
                         update_data["updated_at"] = now
                         await db.products.update_one({"id": product_id}, {"$set": update_data}, session=tx_session)
                         await _audit_product("update", product_id, product.get("name_ar") or product.get("name_en") or "",
                                              admin, {"changed_fields": sorted(k for k in update_data if k != "updated_at")},
                                              session=tx_session)
-                        return await db.products.find_one({"id": product_id}, {"_id": 0}, session=tx_session)
+                        _updated = await db.products.find_one({"id": product_id}, {"_id": 0}, session=tx_session)
+                        # P595: mutation responses are read surfaces too — a
+                        # legacy NaN quantity unrelated to the edit must not
+                        # crash the successful price-only update response.
+                        sanitize_product_numbers(_updated)
+                        return _updated
             except DuplicateKeyError:
                 raise HTTPException(status_code=409, detail="اسم المنتج أو الباركود مستعمل مسبقاً (تعارض تزامن)")
             except PyMongoError as exc:
@@ -774,7 +797,11 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
                         if not full_doc:
                             raise HTTPException(status_code=404, detail="المنتج غير موجود")
                         pname = full_doc.get("name_ar") or full_doc.get("name_en") or ""
-                        if (full_doc.get("quantity") or 0) > 0:
+                        # P595: nan > 0 is False — a poisoned quantity used to
+                        # bypass the stock guard, archive the product and drop
+                        # its warehouse rows. Unknown stock must fail closed.
+                        _qty = _stored_finite_number_or_409(full_doc.get("quantity", 0), "كمية المنتج")
+                        if _qty > 0:
                             raise HTTPException(status_code=400, detail=f"لا يمكن حذف '{pname}': عليه مخزون ({full_doc.get('quantity')}). صفّر المخزون أولاً")
                         in_purchase = await db.purchases.find_one({"items.product_id": product_id}, {"_id": 1}, session=tx_session)
                         in_sale = await db.sales.find_one({"items.product_id": product_id}, {"_id": 1}, session=tx_session)
@@ -817,6 +844,12 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
                         archived = await db.deleted_products.find_one({"id": product_id}, {"_id": 0}, session=tx_session)
                         if not archived:
                             raise HTTPException(status_code=404, detail="لا يوجد منتج محذوف بهذا المعرّف")
+                        # P595: restore is a mutation path, not a read. A
+                        # poisoned archive must not be reactivated together
+                        # with its location rows (quarantine doctrine).
+                        _stored_finite_number_or_409(archived.get("quantity", 0), "كمية المنتج")
+                        for _ws in (archived.get("warehouse_stock") or []):
+                            _stored_finite_number_or_409((_ws or {}).get("quantity", 0), "رصيد الموقع")
                         existing = await db.products.find_one({"id": product_id}, {"_id": 1}, session=tx_session)
                         if existing:
                             raise HTTPException(status_code=400, detail="منتج بنفس المعرّف موجود حالياً")
@@ -923,15 +956,15 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
     async def get_product_lots(product_id: str, user: dict = Depends(require_tenant)):
         from datetime import date as date_class
         lots = await db.product_lots.find({"product_id": product_id}, {"_id": 0}).to_list(1000)
-        # P576: legacy nan/inf lot quantities must not 500 the read
+        # P576/P595: legacy poisoned lot quantities must not 500 the read —
+        # NaN/+inf and non-numeric TEXT all display as 0.
         for _lot in lots:
-            if isinstance(_lot.get("quantity"), float) and not math.isfinite(_lot["quantity"]):
-                _lot["quantity"] = 0
+            _lot["quantity"] = finite_or_zero(_lot.get("quantity"))
         # p565: additive remaining_quantity (virtual FEFO of the live stock).
         product = await db.products.find_one({"id": product_id}, {"_id": 0, "quantity": 1})
         projection = fefo_projection(lots, (product or {}).get("quantity"))
         for lot in lots:
-            lot["remaining_quantity"] = projection.get(lot.get("id"), 0.0)
+            lot["remaining_quantity"] = finite_or_zero(projection.get(lot.get("id"), 0.0))
             if lot.get("expiry_date"):
                 try:
                     exp = datetime.fromisoformat(lot["expiry_date"]).date()
@@ -980,6 +1013,9 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
             {"product_id": product_id}, {"_id": 0, "id": 1, "expiry_date": 1, "quantity": 1}
         ).to_list(None)
         product = await db.products.find_one({"id": product_id}, {"_id": 0, "quantity": 1})
+        # P595: deleting lot history is a mutation — unknown stored stock
+        # cannot prove remaining==0, so fail closed instead of guessing.
+        _stored_finite_number_or_409((product or {}).get("quantity", 0), "كمية المنتج")
         remaining = fefo_projection(siblings, (product or {}).get("quantity")).get(lot_id, 0.0)
         if remaining > 0 and not force:
             raise HTTPException(

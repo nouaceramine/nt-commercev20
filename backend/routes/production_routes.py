@@ -7,6 +7,8 @@ from pymongo.errors import PyMongoError, DuplicateKeyError
 import math
 import uuid
 
+from utils.money import finite_or_zero as _fz, sanitize_finite_tree as _sft
+
 
 class Component(BaseModel):
     product_id: str
@@ -41,6 +43,17 @@ class WasteCreate(BaseModel):
 
 def _now():
     return datetime.now(timezone.utc)
+
+
+def _stored_finite_or_409(value, label="قيمة"):
+    """P595: legacy-poisoned stored costs/stock fail CLOSED on production
+    writes. Read surfaces use _fz instead (display 0, keep the surface alive)."""
+    if (not isinstance(value, (int, float)) or isinstance(value, bool)
+            or not math.isfinite(float(value))):
+        raise HTTPException(
+            status_code=409,
+            detail=label + " المخزنة تالفة موروثة — راجع الدعم لإصلاح البيانات")
+    return float(value)
 
 
 def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
@@ -86,7 +99,9 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
                 "product_id": c.product_id,
                 "product_name": cp.get("name_ar") or cp.get("name_en"),
                 "quantity": c.quantity,
-                "unit_cost": cp.get("purchase_price", 0) or 0,
+                # P595: a legacy NaN purchase_price used to be STORED on the
+                # new recipe, then the response crashed (write-then-500).
+                "unit_cost": _stored_finite_or_409(cp.get("purchase_price", 0), "تكلفة المكوّن"),
             })
         unit_cost = sum(c["quantity"] * c["unit_cost"] for c in enriched) / output_qty
         return enriched, round(unit_cost, 2)
@@ -100,25 +115,23 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
             r = _out(r)
             p = await _product(r["product_id"])
             r["product_name"] = (p.get("name_ar") or p.get("name_en")) if p else None
-            r["output_stock"] = p.get("quantity") if p else None
+            r["output_stock"] = _fz(p.get("quantity")) if p else None
             # p304: live food cost & margin from CURRENT component purchase prices
             # (purchases keep product.purchase_price fresh; stored unit_cost is
             # only a fallback when a component product was deleted)
             live = 0.0
             for c in (r.get("components") or []):
-                cp = await _product(c["product_id"])
-                cc = (cp.get("purchase_price") if cp else None)
-                if cc is None:
-                    cc = c.get("unit_cost", 0) or 0
-                live += (c.get("quantity") or 0) * (cc or 0)
-            live_unit = round(live / (r.get("output_qty") or 1), 2)
+                cp = await _product(c.get("product_id"))
+                cc = _fz(cp.get("purchase_price")) if cp else _fz(c.get("unit_cost"))
+                live += _fz(c.get("quantity")) * cc
+            live_unit = round(live / (_fz(r.get("output_qty")) or 1), 2)
             r["live_unit_cost"] = live_unit
-            price = (p.get("retail_price") or 0) if p else 0
+            price = _fz(p.get("retail_price")) if p else 0
             r["dish_price"] = price
             r["margin"] = round(price - live_unit, 2)
             r["margin_pct"] = round((price - live_unit) / price * 100, 1) if price > 0 else None
             r["food_cost_pct"] = round(live_unit / price * 100, 1) if price > 0 else None
-            out.append(r)
+            out.append(_sft(r))
         return out
 
     @router.post("/recipes")
@@ -184,11 +197,12 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
         limits = []
         for c in r["components"]:
             cp = await _product(c["product_id"])
-            stock = (cp.get("quantity") or 0) if cp else 0
+            stock = _fz(cp.get("quantity")) if cp else 0.0
+            needed = _fz(c.get("quantity"))
             limits.append({
                 "product_id": c["product_id"], "product_name": c["product_name"],
-                "needed_per_batch": c["quantity"], "stock": stock,
-                "max_batches": math.floor(stock / c["quantity"]) if c["quantity"] > 0 else 0,
+                "needed_per_batch": needed, "stock": stock,
+                "max_batches": math.floor(stock / needed) if needed > 0 else 0,
             })
         return {"max_batches": min(x["max_batches"] for x in limits), "components": limits}
 
@@ -196,7 +210,7 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
     @router.get("/orders")
     async def list_orders(user: dict = Depends(get_current_user)):
         cursor = _orders().find({}).sort("created_at", -1).limit(200)
-        return [_out(o) async for o in cursor]
+        return [_sft(_out(o)) async for o in cursor]
 
     @router.post("/run")
     async def run_production(data: RunCreate, user: dict = Depends(get_current_user)):
@@ -213,11 +227,17 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
         comp_snap = []
         for c in r["components"]:
             cp = await _product(c["product_id"])
-            cost = (cp.get("purchase_price", 0) or 0) if cp else c["unit_cost"]
+            # P595: cost and stock are STORED legacy data. Validate before
+            # opening the transaction — a NaN cost used to move stock, write
+            # a NaN order/output price, then crash AFTER commit.
+            cost = (_stored_finite_or_409(cp.get("purchase_price", 0), "تكلفة المكوّن")
+                    if cp else _stored_finite_or_409(c.get("unit_cost", 0), "تكلفة المكوّن"))
+            stock = (_stored_finite_or_409(cp.get("quantity", 0), "مخزون المكوّن")
+                     if cp else 0.0)
             comp_snap.append({**c, "unit_cost": cost,
                               "consumed": c["quantity"] * data.batches,
                               "is_non_stockable": bool(cp and cp.get("is_non_stockable")),
-                              "stock": (cp.get("quantity") or 0) if cp else 0})
+                              "stock": stock})
         output_qty = r["output_qty"] * data.batches
         # p558: runtime wall — recipes written before the schema walls (or
         # seeded directly) could carry negative/NaN components; a run must
@@ -230,7 +250,10 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
                     status_code=422,
                     detail=f"كمية مكوّن غير صالحة في الوصفة: {c.get('product_name') or c['product_id']}")
         total_cost = sum(c["unit_cost"] * c["consumed"] for c in comp_snap)
+        if not math.isfinite(total_cost):
+            raise HTTPException(status_code=409, detail="تكلفة الإنتاج تجاوزت النطاق المنتهي")
         unit_cost = round(total_cost / output_qty, 2) if output_qty else 0
+        _stored_finite_or_409(out_p.get("quantity", 0), "مخزون المنتج النهائي")
 
         # p492: unique order codes via the atomic counters collection
         # (count-then-insert raced into duplicate PRD codes under concurrency)
@@ -285,7 +308,7 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
                             if _main:
                                 await adjust_warehouse_stock(
                                     db, c["product_id"], _main["id"], -c["consumed"],
-                                    product_quantity_before=float(c["stock"] or 0),
+                                    product_quantity_before=c["stock"],
                                     session=_tx, initialize_from_product=True,
                                     allow_negative=True)
                         await db.products.update_one(
@@ -296,7 +319,7 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
                         if _main and not out_p.get("is_non_stockable"):
                             await adjust_warehouse_stock(
                                 db, r["product_id"], _main["id"], output_qty,
-                                product_quantity_before=float(out_p.get("quantity", 0) or 0),
+                                product_quantity_before=_stored_finite_or_409(out_p.get("quantity", 0), "مخزون المنتج النهائي"),
                                 session=_tx, initialize_from_product=True,
                                 allow_negative=True)
                         await _orders().insert_one(dict(doc), session=_tx)
@@ -324,7 +347,9 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
         if not p:
             raise HTTPException(status_code=404, detail="المنتج غير موجود")
         now = datetime.now(timezone.utc).isoformat()
-        unit_cost = p.get("purchase_price", 0) or 0
+        # P595: waste deducts stock and writes the official waste_log in
+        # one transaction — never let a legacy NaN/TEXT cost commit first.
+        unit_cost = _stored_finite_or_409(p.get("purchase_price", 0), "تكلفة المنتج")
         total_cost = round(unit_cost * data.quantity, 2)
         wid = "wst_" + uuid.uuid4().hex[:12]
         doc = {
@@ -398,8 +423,12 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
         since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
         rows = await db.waste_log.find(
             {"created_at": {"$gte": since}}, {"_id": 0}).sort("created_at", -1).to_list(1000)
-        total_qty = round(sum(float(w.get("quantity") or 0) for w in rows), 2)
-        total_cost = round(sum(float(w.get("total_cost") or 0) for w in rows), 2)
+        # P595: exports/read lists display legacy poison as 0.
+        for _w in rows:
+            for _f in ("quantity", "unit_cost", "total_cost"):
+                _w[_f] = _fz(_w.get(_f))
+        total_qty = round(sum(_fz(w.get("quantity")) for w in rows), 2)
+        total_cost = round(sum(_fz(w.get("total_cost")) for w in rows), 2)
         return days, rows, total_qty, total_cost
 
     @router.get("/waste.csv")
@@ -415,8 +444,8 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
         for w in rows:
             lines.append(",".join([
                 _cell(str(w.get("created_at") or "")[:19]), _cell(w.get("product_name")),
-                _cell(float(w.get("quantity") or 0)), _cell(float(w.get("unit_cost") or 0)),
-                _cell(float(w.get("total_cost") or 0)), _cell(w.get("reason")), _cell(w.get("created_by"))]))
+                _cell(_fz(w.get("quantity"))), _cell(_fz(w.get("unit_cost"))),
+                _cell(_fz(w.get("total_cost"))), _cell(w.get("reason")), _cell(w.get("created_by"))]))
         lines.append(",".join([_cell("المجموع ←"), "", _cell(total_qty), "", _cell(total_cost), "", ""]))
         body = "\ufeff" + "\r\n".join(lines) + "\r\n"
         fname = "waste-" + str(days) + "d.csv"
@@ -494,7 +523,7 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
             _center("الصنف | الكمية | التكلفة | السبب", 10)
             for w in rows:
                 value = "{} | {} دج | {}".format(
-                    float(w.get("quantity") or 0), float(w.get("total_cost") or 0), w.get("reason") or "—")
+                    _fz(w.get("quantity")), _fz(w.get("total_cost")), w.get("reason") or "—")
                 _row(w.get("product_name") or "—", value)
         else:
             _center("لا هدر في الفترة", 10)
@@ -508,7 +537,11 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
     @router.get("/waste")
     async def list_waste(days: int = 30, user: dict = Depends(get_current_user)):
         since = (datetime.now(timezone.utc) - timedelta(days=max(1, min(days, 365)))).isoformat()
-        return await db.waste_log.find({"created_at": {"$gte": since}}, {"_id": 0}).sort("created_at", -1).to_list(500)
+        rows = await db.waste_log.find({"created_at": {"$gte": since}}, {"_id": 0}).sort("created_at", -1).to_list(500)
+        for _w in rows:
+            for _f in ("quantity", "unit_cost", "total_cost"):
+                _w[_f] = _fz(_w.get(_f))
+        return _sft(rows)
 
     @router.get("/food-cost-report")
     async def food_cost_report(days: int = 30, user: dict = Depends(get_current_user)):
@@ -530,9 +563,9 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
                 pid = it.get("product_id")
                 if not pid or (not it.get("recipe_id") and pid not in rmap):
                     continue
-                qty = abs(it.get("quantity") or 0)
-                rev = abs(it.get("total") or 0)
-                cost = (it.get("purchase_price") or 0) * qty
+                qty = abs(_fz(it.get("quantity")))
+                rev = abs(_fz(it.get("total")))
+                cost = _fz(it.get("purchase_price")) * qty
                 d = dishes.setdefault(pid, {
                     "product_id": pid,
                     "product_name": it.get("product_name") or "",
@@ -548,7 +581,7 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
                     if not cpid:
                         continue
                     ing = ingredients.setdefault(cpid, {"product_id": cpid, "qty": 0.0})
-                    ing["qty"] += abs(cons.get("quantity") or 0)
+                    ing["qty"] += abs(_fz(cons.get("quantity")))
         dish_list = []
         for d in dishes.values():
             d["qty"] = round(d["qty"], 3)
@@ -562,17 +595,17 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
         for ing in ingredients.values():
             p = await _product(ing["product_id"])
             ing["product_name"] = (p.get("name_ar") or p.get("name_en")) if p else "؟"
-            price = (p.get("purchase_price") or 0) if p else 0
+            price = _fz(p.get("purchase_price")) if p else 0.0
             ing["qty"] = round(ing["qty"], 4)
             ing["cost"] = round(ing["qty"] * price, 2)
-            ing["stock_now"] = p.get("quantity") if p else None
+            ing["stock_now"] = _fz(p.get("quantity")) if p else None
             ing_list.append(ing)
         ing_list.sort(key=lambda x: -x["cost"])
         waste_items = []
         waste_total = 0.0
         async for w in db.waste_log.find({"created_at": {"$gte": since}}, {"_id": 0}).sort("created_at", -1).limit(200):
-            waste_items.append(w)
-            waste_total += w.get("total_cost", 0) or 0
+            waste_items.append(_sft(w))
+            waste_total += _fz(w.get("total_cost"))
         return {
             "days": days,
             "since": since[:10],
@@ -609,11 +642,11 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
                 pid = it.get("product_id")
                 if not pid:
                     continue
-                qty = abs(it.get("quantity") or 0)
-                rev = abs(it.get("total") or 0)
+                qty = abs(_fz(it.get("quantity")))
+                rev = abs(_fz(it.get("total")))
                 if qty == 0 and rev == 0:
                     continue
-                cost = (it.get("purchase_price") or 0) * qty
+                cost = _fz(it.get("purchase_price")) * qty
                 d = dishes.setdefault(pid, {
                     "product_id": pid,
                     "product_name": it.get("product_name") or "",
@@ -704,16 +737,15 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
                     cpid = cons.get("product_id")
                     if not cpid:
                         continue
-                    consumed[cpid] = consumed.get(cpid, 0.0) + abs(cons.get("quantity") or 0)
+                    consumed[cpid] = consumed.get(cpid, 0.0) + abs(_fz(cons.get("quantity")))
         items = []
         for cpid, qty in consumed.items():
             p = await _product(cpid)
             if not p:
                 continue
             avg_daily = qty / days
-            stock = p.get("quantity")
-            stock = float(stock) if stock is not None else 0.0
-            price = float(p.get("purchase_price") or 0)
+            stock = _fz(p.get("quantity"))
+            price = _fz(p.get("purchase_price"))
             days_left = (stock / avg_daily) if avg_daily > 0 else None
             suggested = max(0.0, avg_daily * cover - stock)
             items.append({
@@ -764,7 +796,7 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
         for i in picks:
             qty = max(1, int(math.ceil(i["suggested_qty"])))
             cp = await _product(i["product_id"]) or {}
-            price = float(cp.get("purchase_price") or 0)
+            price = _stored_finite_or_409(cp.get("purchase_price", 0), "تكلفة المنتج")
             items.append({"product_id": i["product_id"], "product_name": i["product_name"],
                           "quantity": qty, "unit_price": price, "total": round(qty * price, 2)})
             total += qty * price

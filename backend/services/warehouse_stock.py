@@ -27,14 +27,38 @@ async def adjust_warehouse_stock(
     # P568: chokepoint wall — a non-finite delta would poison the balance
     # forever (BSON nan/inf). Entry points validate their inputs; this is
     # defense in depth at the one shared stock-mutation service.
-    if not math.isfinite(float(delta)):
-        raise HTTPException(status_code=400, detail="Non-finite stock delta")
-    if not warehouse_id or abs(float(delta)) < 1e-12:
+    # P595: the STORED product quantity used to initialize a first location
+    # row is part of the same contract. NaN slipped through here and silently
+    # became a 0 source row, +inf committed an inf row then crashed the
+    # response, and TEXT raised a bare ValueError. Fail closed (409) before
+    # any warehouse row is created.
+    try:
+        delta = float(delta)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=409,
+                            detail="كمية مخزون موروثة غير صالحة — راجع الدعم")
+    try:
+        product_quantity_before = float(product_quantity_before or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=409,
+                            detail="كمية المنتج المخزنة تالفة موروثة — راجع الدعم")
+    if not (math.isfinite(delta) and math.isfinite(product_quantity_before)):
+        raise HTTPException(status_code=409,
+                            detail="كمية المنتج المخزنة تالفة موروثة — راجع الدعم")
+    if not warehouse_id or abs(delta) < 1e-12:
         return None
     stock_id = warehouse_stock_id(product_id, warehouse_id)
-    delta = float(delta)
     now = datetime.now(timezone.utc).isoformat()
     stock = await db.warehouse_stock.find_one({"id": stock_id}, session=session)
+    if stock is not None:
+        try:
+            _existing_qty = float(stock.get("quantity") or 0)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=409,
+                                detail="رصيد موقع موروث تالف — راجع الدعم")
+        if not math.isfinite(_existing_qty):
+            raise HTTPException(status_code=409,
+                                detail="رصيد موقع موروث تالف — راجع الدعم")
     if stock is None:
         # p558: the legacy "first location inherits the product total" path must
         # fire exactly once per product and only while NO location rows exist.

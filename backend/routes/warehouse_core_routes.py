@@ -1,5 +1,6 @@
 """Warehouse, stock-transfer and inventory-session routes."""
 import asyncio
+import math
 import random
 import uuid
 from datetime import datetime, timezone
@@ -15,6 +16,18 @@ def create_warehouse_routes(db, get_current_user, get_tenant_admin, require_tena
     from utils.permissions import create_permission_checker
     require_permission = create_permission_checker(db, get_current_user)
     router = APIRouter(tags=["warehouses"])
+
+    def _stored_quantity_or_409(value):
+        """P595: legacy-poisoned products.quantity must fail CLOSED on
+        stock-moving paths. Mongo `$gte` is blind to NaN (a transfer can
+        succeed against an unknown stock), TEXT crashed with a bare 500, and
+        +inf committed an inf location row before the response crashed."""
+        if (not isinstance(value, (int, float)) or isinstance(value, bool)
+                or not math.isfinite(float(value))):
+            raise HTTPException(
+                status_code=409,
+                detail="كمية المنتج المخزنة تالفة موروثة — راجع الدعم لإصلاح البيانات")
+        return float(value)
 
     # ── Warehouses CRUD ──
     @router.post("/warehouses", status_code=201)
@@ -151,7 +164,7 @@ def create_warehouse_routes(db, get_current_user, get_tenant_admin, require_tena
         product = await db.products.find_one({"id": t.product_id}, session=session)
         if not product:
             raise HTTPException(status_code=404, detail="Product not found")
-        product_quantity = float(product.get("quantity", 0) or 0)
+        product_quantity = _stored_quantity_or_409(product.get("quantity", 0))
         if product_quantity < t.quantity:
             raise HTTPException(status_code=400, detail="Insufficient quantity")
         source_quantity = await adjust_warehouse_stock(
@@ -272,7 +285,7 @@ def create_warehouse_routes(db, get_current_user, get_tenant_admin, require_tena
             adjustments = []
             for product_id, counted_quantity in counted_items.items():
                 product = products[product_id]
-                old_quantity = float(product.get("quantity", 0) or 0)
+                old_quantity = _stored_quantity_or_409(product.get("quantity", 0))
                 counted_quantity = float(counted_quantity)
                 if main_warehouse:
                     await adjust_warehouse_stock(

@@ -72,12 +72,11 @@ def fefo_projection(lots, stock_qty) -> dict:
         return (1, "9999-12-31") if not exp else (0, exp)
 
     remaining = {}
-    left = max(0.0, float(stock_qty or 0) or 0.0)
+    # P595: FEFO is a READ projection — legacy TEXT/NaN/+inf stock or lot
+    # quantities must render as 0, never ValueError/strict-JSON 500.
+    left = max(0.0, finite_or_zero(stock_qty))
     for lot in sorted(lots, key=_key, reverse=True):
-        try:
-            received = max(0.0, float(lot.get("quantity") or 0) or 0.0)
-        except (TypeError, ValueError):
-            received = 0.0
+        received = max(0.0, finite_or_zero(lot.get("quantity")))
         alloc = min(received, left)
         if lot.get("id") is not None:
             remaining[lot.get("id")] = alloc
