@@ -58,6 +58,10 @@ export default function TvMenuPage({ tenantIdProp, forceSlider, menuFamilies, me
   const tenantId = tenantIdProp || paramTenantId;
   const [searchParams] = useSearchParams();
   const sliderMode = forceSlider || searchParams.get('mode') === 'slider';
+  // p602: لغة المنيو — ?lang= ثم لغة الجهاز، والافتراضي فرنسية (شاشة الزبائن)
+  const lang = searchParams.get('lang') || (typeof localStorage !== 'undefined' ? localStorage.getItem('language') : null) || 'fr';
+  const isAr = lang === 'ar';
+  const dn = (p) => ((isAr ? (p?.name_ar || p?.name) : (p?.name || p?.name_ar)) || '');
   const [data, setData] = useState(null);
   const [err, setErr] = useState(false);
   const [clock, setClock] = useState(new Date());
@@ -139,7 +143,7 @@ export default function TvMenuPage({ tenantIdProp, forceSlider, menuFamilies, me
     for (const p of items) {
       if (!p.available) continue;
       const imgs = (p.images && p.images.length ? p.images : (p.image_url ? [p.image_url] : [])).filter(Boolean);
-      for (const src of imgs) out.push({ src, name: p.name, price: p.price, family: p.family, remaining: p.remaining });
+      for (const src of imgs) out.push({ src, name: dn(p), price: p.price, family: p.family, remaining: p.remaining });  // p602
     }
     return out;
   }, [items]);
@@ -147,6 +151,7 @@ export default function TvMenuPage({ tenantIdProp, forceSlider, menuFamilies, me
   // p548: تجميع حسب العائلة + دمج الأحجام (L/XL/MEGA) في بطاقة واحدة لسهولة القراءة
   const SIZE_RE = /\s+(?:حجم\s*(MEGA|XL|L)|(قطعة|بلاطو|نصف|غير ربع|كامل)|(MEGA|XL|L|Part|Plateau|½|¾|entier|entière|grand))$/; // p590: \s+ إلزامية حتى لا تلتهم «1L» الخاصة بالمشروبات + كلمات الأحجام الفرنسية
   const SIZE_ORDER = { 'قطعة': 0, 'Part': 0, 'نصف': 0, '½': 0, 'L': 1, 'غير ربع': 1, '¾': 1, 'XL': 2, 'كامل': 2, 'entier': 2, 'entière': 2, 'grand': 2, 'MEGA': 3, 'بلاطو': 4, 'Plateau': 4 };
+  const famArMap = useMemo(() => { const m = {}; for (const p of items) if (p.family && !m[p.family]) m[p.family] = p.family_ar || ''; return m; }, [items]);  // p602
   const buildFamilies = (list) => {
     const famOrder = [];
     const famMap = new Map();
@@ -154,8 +159,8 @@ export default function TvMenuPage({ tenantIdProp, forceSlider, menuFamilies, me
       const fam = p.family || '';
       if (!famMap.has(fam)) { famMap.set(fam, new Map()); famOrder.push(fam); }
       const groups = famMap.get(fam);
-      const m = (p.name || '').match(SIZE_RE);
-      const base = m ? (p.name || '').replace(SIZE_RE, '').trim() : (p.name || '');
+      const m = dn(p).match(SIZE_RE);  // p602
+      const base = m ? dn(p).replace(SIZE_RE, '').trim() : dn(p);
       if (!groups.has(base)) groups.set(base, { key: base, name: base, image_url: p.image_url, sizes: [] });
       const g = groups.get(base);
       if (!g.image_url && p.image_url) g.image_url = p.image_url;
@@ -174,13 +179,13 @@ export default function TvMenuPage({ tenantIdProp, forceSlider, menuFamilies, me
   const availBases = new Set();
   for (const p of items) {
     if (!p.available) continue;
-    const m = (p.name || '').match(SIZE_RE);
-    availBases.add(m ? (p.name || '').replace(SIZE_RE, '').trim() : (p.name || ''));
+    const m = dn(p).match(SIZE_RE);  // p602
+    availBases.add(m ? dn(p).replace(SIZE_RE, '').trim() : dn(p));
   }
   const soldOut = items.filter(i => {
     if (i.available) return false;
-    const m = (i.name || '').match(SIZE_RE);
-    const base = m ? (i.name || '').replace(SIZE_RE, '').trim() : (i.name || '');
+    const m = dn(i).match(SIZE_RE);  // p602
+    const base = m ? dn(i).replace(SIZE_RE, '').trim() : dn(i);
     return !availBases.has(base);
   });
 
@@ -292,7 +297,7 @@ export default function TvMenuPage({ tenantIdProp, forceSlider, menuFamilies, me
         return (
           <div key={fam || 'general'} className="mb-5">
             <div className="mb-3 mt-1" data-testid={`tvmenu-family-${fam}`}>
-              <span className="inline-block tv-banner bg-gradient-to-l from-amber-400 via-orange-500 to-red-500 text-black text-3xl font-black rounded-xl px-8 py-2 shadow-md shadow-orange-950/60 tracking-wide">{fam || 'أصناف عامة'}</span>
+              <span className="inline-block tv-banner bg-gradient-to-l from-amber-400 via-orange-500 to-red-500 text-black text-3xl font-black rounded-xl px-8 py-2 shadow-md shadow-orange-950/60 tracking-wide">{(isAr && famArMap[fam]) || fam || (isAr ? 'أصناف عامة' : 'Divers')}</span>
             </div>
             <div className={dense ? "grid grid-cols-2 md:grid-cols-3 2xl:grid-cols-4 gap-3" : "grid grid-cols-3 md:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-8 gap-3"}>
               {visGroups.map((g, gi) => (
@@ -359,7 +364,7 @@ export default function TvMenuPage({ tenantIdProp, forceSlider, menuFamilies, me
                   </div>
                 )}
                 <div className="p-2.5 space-y-1">
-                  <h2 className="text-lg font-bold text-neutral-400 leading-snug">{p.name}</h2>
+                  <h2 className="text-lg font-bold text-neutral-400 leading-snug">{dn(p)}</h2>
                   <div className="flex items-center justify-between">
                     <span className="text-xl font-bold text-neutral-500 line-through">{p.price} دج</span>
                     <span className="bg-red-600 text-white text-xs font-bold rounded-lg px-2 py-0.5">نفذت الكمية</span>

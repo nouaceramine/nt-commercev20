@@ -18,10 +18,13 @@ const fmt = (n) => new Intl.NumberFormat('fr-DZ', { maximumFractionDigits: 2 }).
 export default function RestaurantPOSPage() {
   const { language } = useLanguage();
   const isAr = language === 'ar';
+  // p602: اسم العرض حسب لغة الواجهة — name_ar للعربية و name_en/name للفرنسية
+  const dn = (p) => ((isAr ? (p?.name_ar || p?.name || p?.name_en) : (p?.name_en || p?.name || p?.name_ar)) || '');
   const [mode, setMode] = useState('tables'); // tables | fast
   const [tables, setTables] = useState([]);
   const [orders, setOrders] = useState([]);
   const [products, setProducts] = useState([]);
+  const [ingredients, setIngredients] = useState([]);  // p602
   const [topIds, setTopIds] = useState([]);
   const [topQty, setTopQty] = useState({}); // p591: كميات الأكثر مبيعًا لشريط الإضافة السريعة
   const [payMode, setPayMode] = useState('postpaid');
@@ -189,13 +192,14 @@ export default function RestaurantPOSPage() {
 
   const fetchAll = useCallback(async () => {
     try {
-      const [t, o, p, tp, pm, fs] = await Promise.all([
+      const [t, o, p, tp, pm, fs, ig] = await Promise.all([
         apiClient.get('/restaurant/tables'),
         apiClient.get('/restaurant/kitchen-orders?all=1'),
         apiClient.get('/products?limit=1000'),
         apiClient.get('/restaurant/top-sellers').catch(() => ({ data: { top: [] } })),
         apiClient.get('/restaurant/settings/orders').catch(() => ({ data: {} })),
         apiClient.get('/restaurant/family-sales').catch(() => ({ data: { families: [] } })),
+        apiClient.get('/products?limit=1000&kind=ingredient').catch(() => ({ data: [] })),  // p602: أسماء المكوّنات لترجمة الإضافات
       ]);
       setTables(t.data || []);
       setOrders((o.data || []).filter(x => !['served', 'cancelled'].includes(x.status)));
@@ -205,6 +209,7 @@ export default function RestaurantPOSPage() {
       const _tq = {}; _tp.forEach(x => { _tq[x.product_id] = x.qty; }); setTopQty(_tq);
       setPayMode(pm.data?.payment_mode || 'postpaid');
       setFamStats(fs.data?.families || []);
+      setIngredients(((ig.data && ig.data.items) || ig.data || []));  // p602
     } catch (_e) { /* صامت */ }
   }, []);
 
@@ -221,7 +226,7 @@ export default function RestaurantPOSPage() {
     let list = products;
     if (search.trim()) {
       const q = search.trim();
-      list = list.filter(p => (p.name_ar || '').includes(q) || (p.name || '').toLowerCase().includes(q.toLowerCase()) || (p.barcode || '') === q);
+      list = list.filter(p => (p.name_ar || '').includes(q) || (p.name || '').toLowerCase().includes(q.toLowerCase()) || (p.name_en || '').toLowerCase().includes(q.toLowerCase()) || (p.barcode || '') === q);  // p602: بحث بالاسمين
     }
     if (fam) list = list.filter(p => (p.family_name || '') === fam);
     const rank = new Map(topIds.map((id, i) => [id, i]));
@@ -260,6 +265,8 @@ export default function RestaurantPOSPage() {
   };
 
   const families = useMemo(() => [...new Set(products.map(p => p.family_name).filter(Boolean))], [products]);
+  const prodById = useMemo(() => new Map([...ingredients, ...products].map(p => [p.id, p])), [products, ingredients]);  // p602: ترجمة الإضافات وسطر السلة
+  const familyAr = useMemo(() => { const m = {}; for (const p of products) if (p.family_name && !m[p.family_name]) m[p.family_name] = p.family_name_ar || ''; return m; }, [products]);  // p602
   // p561: أيقونة العائلة = أول صورة منتج فيها
   const familyImgs = useMemo(() => {
     const m = {};
@@ -268,11 +275,12 @@ export default function RestaurantPOSPage() {
   }, [products]);
   // p561: دمج أحجام المنتج الواحد (L/XL/MEGA) في بطاقة واحدة
   const SIZE_RE = /\s+(?:حجم\s*(MEGA|XL|L)|(قطعة|بلاطو|نصف|غير ربع|كامل)|(MEGA|XL|L|Part|Plateau|½|¾|entier|entière|grand))$/; // p590: \s+ إلزامية حتى لا تلتهم «1L» الخاصة بالمشروبات + كلمات الأحجام الفرنسية
+  const GRP_AR = { 'Suppléments': 'إضافات' };  // p602: ترجمة أسماء مجموعات الإضافات
   const SIZE_ORDER = { 'قطعة': 0, 'Part': 0, 'نصف': 0, '½': 0, 'L': 1, 'غير ربع': 1, '¾': 1, 'XL': 2, 'كامل': 2, 'entier': 2, 'entière': 2, 'grand': 2, 'MEGA': 3, 'بلاطو': 4, 'Plateau': 4 };
   const dishGroups = useMemo(() => {
     const map = new Map();
     for (const p of dishes) {
-      const nm = p.name_ar || p.name || '';
+      const nm = dn(p);  // p602
       const mt = nm.match(SIZE_RE);
       const base = mt ? nm.replace(SIZE_RE, '').trim() : nm;
       if (!map.has(base)) map.set(base, []);
@@ -280,13 +288,13 @@ export default function RestaurantPOSPage() {
     }
     return [...map.entries()].map(([base, list]) => {
       list.sort((a, b) => {
-        const ma = (a.name_ar || a.name || '').match(SIZE_RE);
-        const mb = (b.name_ar || b.name || '').match(SIZE_RE);
+        const ma = (dn(a)).match(SIZE_RE);  // p602
+        const mb = (dn(b)).match(SIZE_RE);  // p602
         return (SIZE_ORDER[ma?.[1] || ma?.[2] || ma?.[3]] ?? 5) - (SIZE_ORDER[mb?.[1] || mb?.[2] || mb?.[3]] ?? 5);
       });
       return { base, variants: list, image_url: list.find(x => x.image_url)?.image_url || '', top: list.some(x => topIds.includes(x.id)) };
     });
-  }, [dishes, topIds]);
+  }, [dishes, topIds, isAr]);  // p602: إعادة التجميع عند تبديل اللغة
   // p591: شريط الأكثر مبيعًا تحت البحث — دمج الأحجام كبطاقات الشبكة نفسها
   const topQuick = useMemo(() => {
     const byId = new Map(products.map(p => [p.id, p]));
@@ -295,7 +303,7 @@ export default function RestaurantPOSPage() {
     for (const tid of topIds) {
       const p = byId.get(tid);
       if (!p) continue;
-      const nm = p.name_ar || p.name || '';
+      const nm = dn(p);  // p602
       const base = nm.match(SIZE_RE) ? nm.replace(SIZE_RE, '').trim() : nm;
       let g = groups.get(base);
       if (!g) { g = { base, variants: [], qty: 0, image_url: '' }; groups.set(base, g); order.push(g); }
@@ -304,12 +312,12 @@ export default function RestaurantPOSPage() {
       if (!g.image_url && p.image_url) g.image_url = p.image_url;
     }
     for (const g of order) g.variants.sort((a, b) => {
-      const ma = (a.name_ar || a.name || '').match(SIZE_RE);
-      const mb = (b.name_ar || b.name || '').match(SIZE_RE);
+      const ma = (dn(a)).match(SIZE_RE);  // p602
+      const mb = (dn(b)).match(SIZE_RE);  // p602
       return (SIZE_ORDER[ma?.[1] || ma?.[2] || ma?.[3]] ?? 5) - (SIZE_ORDER[mb?.[1] || mb?.[2] || mb?.[3]] ?? 5);
     });
     return order.slice(0, 10);
-  }, [products, topIds, topQty]);
+  }, [products, topIds, topQty, isAr]);  // p602
   // p494h: حلّ الطاولة من أحدث لقطة — selTable يبقى كائنًا قديمًا active_order_id=null بعد الإرسال فيخفي زر الفاتورة
   const tableOrder = useCallback((t) => {
     const fresh = tables.find(x => x.id === t?.id) || t;
@@ -323,7 +331,7 @@ export default function RestaurantPOSPage() {
     setCart(prev => {
       const ex = prev.find(o => o.key === key);
       if (ex) return prev.map(o => o.key === key ? { ...o, qty: o.qty + 1 } : o);
-      return [...prev, { key, product_id: p.id, name: p.name_ar || p.name || p.name_en, price: base + delta, qty: 1, mods }];
+      return [...prev, { key, product_id: p.id, name: dn(p), price: base + delta, qty: 1, mods }];
     });
   };
   const setQty = (key, q) => setCart(prev => q <= 0 ? prev.filter(o => o.key !== key) : prev.map(o => o.key === key ? { ...o, qty: q } : o));
@@ -333,16 +341,16 @@ export default function RestaurantPOSPage() {
   const openEditLine = (o) => {
     const p = products.find(x => x.id === o.product_id);
     if (!p) { toast.error(isAr ? 'المنتج غير موجود' : 'Produit introuvable'); return; }
-    const nm = p.name_ar || p.name || '';
+    const nm = dn(p);  // p602
     const mt = nm.match(SIZE_RE);
     const base = mt ? nm.replace(SIZE_RE, '').trim() : nm;
     const list = products.filter(x => {
-      const n2 = x.name_ar || x.name || '';
+      const n2 = dn(x);  // p602
       const m2 = n2.match(SIZE_RE);
       return (m2 ? n2.replace(SIZE_RE, '').trim() : n2) === base;
     }).sort((a, b) => {
-      const ma = (a.name_ar || a.name || '').match(SIZE_RE);
-      const mb = (b.name_ar || b.name || '').match(SIZE_RE);
+      const ma = (dn(a)).match(SIZE_RE);  // p602
+      const mb = (dn(b)).match(SIZE_RE);  // p602
       return (SIZE_ORDER[ma?.[1] || ma?.[2] || ma?.[3]] ?? 5) - (SIZE_ORDER[mb?.[1] || mb?.[2] || mb?.[3]] ?? 5);
     });
     const pre = {};
@@ -434,8 +442,8 @@ export default function RestaurantPOSPage() {
         {cart.map(o => (
           <div key={o.key} className="flex items-center gap-1.5 py-1.5">
             <div className="flex-1 min-w-0">
-              <p className="font-semibold text-sm truncate">{o.name}</p>
-              {o.mods.length > 0 && <p className="text-sm text-muted-foreground truncate">{o.mods.map(m => m.option).join(' + ')}</p>}
+              <p className="font-semibold text-sm truncate">{prodById.get(o.product_id) ? dn(prodById.get(o.product_id)) : o.name}</p>
+              {o.mods.length > 0 && <p className="text-sm text-muted-foreground truncate">{o.mods.map(m => (m.product_id && prodById.get(m.product_id)) ? dn(prodById.get(m.product_id)) : m.option).join(' + ')}</p>}
             </div>
             <Button size="sm" variant="ghost" className="h-8 w-8 p-0 shrink-0" onClick={() => openEditLine(o)} data-testid={`resto-edit-${o.product_id}`}
               title={isAr ? 'تعديل الإضافات والحجم' : 'Modifier les options'}>
@@ -610,7 +618,7 @@ export default function RestaurantPOSPage() {
                   <span className="h-9 w-9 rounded-full bg-muted flex items-center justify-center"><UtensilsCrossed className="h-4 w-4 text-muted-foreground/50" /></span>
                 )}
                 <span>
-                  <span className="block text-xs font-bold leading-tight">{st.family}</span>
+                  <span className="block text-xs font-bold leading-tight">{(isAr && st.family_ar) ? st.family_ar : st.family}</span>
                   <span className="block text-[11px] text-muted-foreground leading-tight">{st.qty} {isAr ? 'مبيع' : 'vendus'}</span>
                   <span className="block text-xs font-bold text-emerald-600 leading-tight" dir="ltr">{fmt(st.amount)} {isAr ? 'دج' : 'DA'}</span>
                 </span>
@@ -796,7 +804,7 @@ export default function RestaurantPOSPage() {
             <button key={f} onClick={() => setFam(fam === f ? '' : f)} data-testid={`resto-fam-${f}`}
               className={`shrink-0 flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-semibold border ${fam === f ? 'bg-primary text-primary-foreground' : ''}`}>
               {familyImgs[f] && <img src={familyImgs[f]} alt="" className="h-7 w-7 rounded-full object-cover border" loading="lazy" />}
-              {f}
+              {(isAr && familyAr[f]) ? familyAr[f] : f}
             </button>
           ))}
         </div>
@@ -828,7 +836,7 @@ export default function RestaurantPOSPage() {
               )}
               {g.variants.length > 1 && (
                 <span className="absolute top-1 left-1 bg-black/70 text-white rounded-md px-1.5 py-0.5 text-[10px] font-bold" dir="ltr">
-                  {g.variants.map(v => { const m = (v.name_ar || v.name || '').match(SIZE_RE); return m && (m[1] || m[2] || m[3]); }).filter(Boolean).join('/')}
+                  {g.variants.map(v => { const m = (dn(v)).match(SIZE_RE);  /* p602 */ return m && (m[1] || m[2] || m[3]); }).filter(Boolean).join('/')}
                 </span>
               )}
               <div className="p-1.5 flex-1 flex flex-col justify-between">
@@ -882,7 +890,7 @@ export default function RestaurantPOSPage() {
                   <p className="font-semibold text-sm mb-1">{isAr ? 'الحجم' : 'Taille'} *</p>
                   <div className="flex flex-wrap gap-2">
                     {modFor.variants.map(v => {
-                      const lblM = (v.name_ar || v.name || '').match(SIZE_RE); const lbl = (lblM && (lblM[1] || lblM[2] || lblM[3])) || (v.name_ar || v.name);
+                      const lblM = (dn(v)).match(SIZE_RE);  /* p602 */ const lbl = (lblM && (lblM[1] || lblM[2] || lblM[3])) || dn(v);  // p602
                       const sel = selVar.id === v.id;
                       return (
                         <Button key={v.id} variant={sel ? 'default' : 'outline'}
@@ -898,7 +906,7 @@ export default function RestaurantPOSPage() {
 
               {(selVar.modifier_groups || []).map(g => (
                 <div key={g.name}>
-                  <p className="font-semibold text-sm mb-1">{g.name}{g.required ? ' *' : ''}</p>
+                  <p className="font-semibold text-sm mb-1">{(isAr ? (GRP_AR[g.name] || g.name) : g.name)}{g.required ? ' *' : ''}</p>
                   <div className="flex flex-wrap gap-2">
                     {(g.options || []).map(op => {
                       const sel = (modSel[g.name] || []).includes(op.name);
@@ -911,7 +919,7 @@ export default function RestaurantPOSPage() {
                               : (g.max_select === 1 ? [op.name] : [...cur, op.name]);
                             return { ...prev, [g.name]: next };
                           })}>
-                          {op.name}{op.price_delta ? ` (+${fmt(op.price_delta)})` : ''}
+                          {(op.product_id && prodById.get(op.product_id)) ? dn(prodById.get(op.product_id)) : op.name}{op.price_delta ? ` (+${fmt(op.price_delta)})` : ''}
                         </Button>
                       );
                     })}
@@ -953,7 +961,7 @@ export default function RestaurantPOSPage() {
                       const dup = others.find(x => x.key === newKey);
                       const updated = {
                         key: newKey, product_id: selVar.id,
-                        name: selVar.name_ar || selVar.name || selVar.name_en,
+                        name: dn(selVar),
                         price: baseP + delta2, qty: old.qty + (dup ? dup.qty : 0), mods,
                       };
                       return [...others.filter(x => x.key !== newKey), updated];

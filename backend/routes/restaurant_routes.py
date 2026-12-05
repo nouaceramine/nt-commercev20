@@ -2950,9 +2950,17 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                     it.get("total") or q * float(it.get("unit_price") or 0)
                 )
         out = sorted(agg.values(), key=lambda x: -x["amount"])
+        # p602: Arabic family labels keyed by the French canonical name
+        _fam_ar = {}
+        async for _f in db.product_families.find({}, {"_id": 0, "name": 1, "name_en": 1, "name_ar": 1}):
+            _ar = _f.get("name_ar") or ""
+            for _k in (_f.get("name_en"), _f.get("name")):
+                if _k and _ar:
+                    _fam_ar[_k] = _ar
         for a in out:
             a["qty"] = round(a["qty"], 2)
             a["amount"] = round(a["amount"], 2)
+            a["family_ar"] = _fam_ar.get(a["family"], "")  # p602
         return {"date": day.isoformat(), "families": out}
 
     # ---------- p597: برنامج العمال — ملفات، حضور يومي، سلف، تسديدات، مستحقات ----------
@@ -9737,11 +9745,16 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
 
         t = await _qr_tenant(tenant_id)
         tdb = get_tenant_db(tenant_id)
-        fams = {
+        _fam_docs = await tdb.families.find(
+            {}, {"_id": 0, "id": 1, "name": 1, "name_ar": 1}
+        ).to_list(500)
+        fams = {  # p602: French canonical key
+            f["id"]: (f.get("name") or f.get("name_ar") or "")
+            for f in _fam_docs
+        }
+        fams_ar = {  # p602: Arabic label
             f["id"]: (f.get("name_ar") or f.get("name") or "")
-            for f in await tdb.families.find(
-                {}, {"_id": 0, "id": 1, "name": 1, "name_ar": 1}
-            ).to_list(500)
+            for f in _fam_docs
         }
         prods = await tdb.products.find(
             {
@@ -9804,9 +9817,11 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             items.append(
                 {
                     "id": p["id"],
-                    "name": p.get("name_ar") or p.get("name") or p.get("name_en"),
+                    "name": p.get("name_en") or p.get("name") or p.get("name_ar"),  # p602: French canonical
+                    "name_ar": p.get("name_ar") or p.get("name") or "",  # p602
                     "price": p.get("retail_price") or 0,
                     "family": fams.get(p.get("family_id")) or "",
+                    "family_ar": fams_ar.get(p.get("family_id")) or "",  # p602
                     "image_url": p.get("image_url") or "",
                     "images": [i for i in (p.get("images") or []) if i][
                         :5

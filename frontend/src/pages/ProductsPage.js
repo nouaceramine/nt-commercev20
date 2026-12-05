@@ -742,7 +742,7 @@ export default function ProductsPage() {
                 <SelectContent>
                   <SelectItem value="all">{language === 'ar' ? 'كل العائلات' : 'Toutes les familles'}</SelectItem>
                   {families.map(f => (
-                    <SelectItem key={f.id} value={f.id}>{f.name_ar || f.name || f.name_en}</SelectItem>
+                    <SelectItem key={f.id} value={f.id}>{(language === 'ar' ? (f.name_ar || f.name) : (f.name_en || f.name || f.name_ar))}  {/* p602 */}</SelectItem>
                   ))}
                 </SelectContent>
               </Select>

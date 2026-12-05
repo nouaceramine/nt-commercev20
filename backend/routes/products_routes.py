@@ -210,10 +210,11 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
         if p.family_id:
             # p501: `is None`, not falsy — a legacy/template family without name_ar
             # projects to {} and must not masquerade as "not found".
-            family = await db.product_families.find_one({"id": p.family_id}, {"_id": 0, "name_ar": 1, "name": 1})
+            family = await db.product_families.find_one({"id": p.family_id}, {"_id": 0, "name_ar": 1, "name_en": 1, "name": 1})
             if family is None:
                 raise HTTPException(status_code=400, detail="عائلة المنتجات المحددة غير موجودة")
-            family_name = family.get("name_ar") or family.get("name") or ""
+            family_name = family.get("name_en") or family.get("name") or family.get("name_ar") or ""  # p602: French canonical key
+            family_name_ar = family.get("name_ar") or family.get("name") or ""  # p602
 
         brand_name = ""  # p217
         if p.brand_id:
@@ -329,19 +330,22 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
 
         products = await db.products.find(query, PRODUCT_LIST_PROJECTION).to_list(max(1, min(limit, 50000)))  # p175/p174 limits; p530 light projection
 
-        family_ids = list(set(p.get("family_id") for p in products if p.get("family_id") and not p.get("family_name")))
+        family_ids = list(set(p.get("family_id") for p in products if p.get("family_id")))  # p602: attach family_name_ar to every row
         families_map = {}
         if family_ids:
-            families = await db.product_families.find({"id": {"$in": family_ids}}, {"_id": 0, "id": 1, "name_ar": 1, "name": 1}).to_list(len(family_ids))
-            families_map = {f["id"]: (f.get("name_ar") or f.get("name") or "") for f in families}  # p501: legacy name-only docs
+            families = await db.product_families.find({"id": {"$in": family_ids}}, {"_id": 0, "id": 1, "name_ar": 1, "name_en": 1, "name": 1}).to_list(len(family_ids))
+            families_map = {f["id"]: ((f.get("name_en") or f.get("name") or f.get("name_ar") or ""), (f.get("name_ar") or f.get("name") or "")) for f in families}  # p602: (fr key, ar label); p501: legacy name-only docs
 
         # p530: last_purchase_date is now stamped on the product at purchase
         # time (purchases_routes._apply_purchase_stock) and backfilled once per
         # tenant — the per-read $unwind aggregation over purchases scaled with
         # BOTH collections and ran on every list call. Removed.
         for product in products:
-            if product.get("family_id") and not product.get("family_name"):
-                product["family_name"] = families_map.get(product["family_id"], "")
+            if product.get("family_id"):
+                _ffr, _far = families_map.get(product["family_id"], ("", ""))  # p602
+                if not product.get("family_name"):
+                    product["family_name"] = _ffr
+                product["family_name_ar"] = _far or product["family_name"]  # p602
             elif not product.get("family_name"):
                 product["family_name"] = ""
             if not product.get("article_code"):
@@ -390,14 +394,17 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
         products = await db.products.find(query, PRODUCT_LIST_PROJECTION).skip(skip).limit(page_size).to_list(page_size)
 
         # p530: batch the family lookup — one query per page, not per product
-        _pg_fam_ids = list({p.get("family_id") for p in products if p.get("family_id") and not p.get("family_name")})
+        _pg_fam_ids = list({p.get("family_id") for p in products if p.get("family_id")})  # p602
         _pg_fam_map = {}
         if _pg_fam_ids:
-            async for _fam in db.product_families.find({"id": {"$in": _pg_fam_ids}}, {"_id": 0, "id": 1, "name_ar": 1, "name": 1}):
-                _pg_fam_map[_fam["id"]] = _fam.get("name_ar") or _fam.get("name") or ""
+            async for _fam in db.product_families.find({"id": {"$in": _pg_fam_ids}}, {"_id": 0, "id": 1, "name_ar": 1, "name_en": 1, "name": 1}):
+                _pg_fam_map[_fam["id"]] = ((_fam.get("name_en") or _fam.get("name") or _fam.get("name_ar") or ""), (_fam.get("name_ar") or _fam.get("name") or ""))  # p602
         for product in products:
-            if product.get("family_id") and not product.get("family_name"):
-                product["family_name"] = _pg_fam_map.get(product["family_id"], "")
+            if product.get("family_id"):
+                _ffr, _far = _pg_fam_map.get(product["family_id"], ("", ""))  # p602
+                if not product.get("family_name"):
+                    product["family_name"] = _ffr
+                product["family_name_ar"] = _far or product["family_name"]  # p602
             elif not product.get("family_name"):
                 product["family_name"] = ""
             if not product.get("article_code"):
@@ -472,10 +479,12 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
         _qs_fam_ids = list({p.get("family_id") for p in products if p.get("family_id")})
         _qs_fam_map = {}
         if _qs_fam_ids:
-            async for _fam in db.product_families.find({"id": {"$in": _qs_fam_ids}}, {"_id": 0, "id": 1, "name_ar": 1}):
-                _qs_fam_map[_fam["id"]] = _fam.get("name_ar", "")
+            async for _fam in db.product_families.find({"id": {"$in": _qs_fam_ids}}, {"_id": 0, "id": 1, "name_ar": 1, "name_en": 1, "name": 1}):
+                _qs_fam_map[_fam["id"]] = ((_fam.get("name_en") or _fam.get("name") or _fam.get("name_ar") or ""), (_fam.get("name_ar") or ""))  # p602
         for product in products:
-            product["family_name"] = _qs_fam_map.get(product.get("family_id"), "") if product.get("family_id") else ""
+            _qfr, _qar = _qs_fam_map.get(product.get("family_id"), ("", "")) if product.get("family_id") else ("", "")  # p602
+            product["family_name"] = _qfr
+            product["family_name_ar"] = _qar  # p602
             if "min_quantity" not in product:
                 product["min_quantity"] = 0
 
@@ -698,7 +707,8 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
                                 )
                                 if family is None:  # p501: legacy docs may lack name_ar -> {} is still a hit
                                     raise HTTPException(status_code=400, detail="عائلة المنتجات المحددة غير موجودة")
-                                update_data["family_name"] = family.get("name_ar") or family.get("name") or ""
+                                update_data["family_name"] = family.get("name_en") or family.get("name") or family.get("name_ar") or ""  # p602: French canonical key
+                                update_data["family_name_ar"] = family.get("name_ar") or family.get("name") or ""  # p602
                             else:
                                 update_data["family_name"] = ""
 

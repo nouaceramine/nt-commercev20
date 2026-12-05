@@ -37,7 +37,34 @@ const elapsedMin = (iso) => {
   return Math.max(0, Math.floor(m));
 };
 export default function KitchenDisplayPage() {
-  const { isCook, logout } = useAuth();  // p597
+  const { isCook, logout, user } = useAuth();  // p597
+  // p602: خريطة أسماء المنتجات بالعربية — /products ثم المنيو العمومي احتياطًا (الطباخ بلا صلاحية منتجات)
+  const [prodMap, setProdMap] = useState({});
+  useEffect(() => {
+    let dead = false;
+    (async () => {
+      let list = [];
+      try {
+        const r = await apiClient.get('/products?limit=1000');
+        list = (r.data && r.data.items) || r.data || [];
+      } catch (_e) {
+        try {
+          const tid = user?.tenant_id;
+          if (tid) {
+            const r2 = await fetch(`/api/restaurant/public/menu-board/${tid}`);
+            if (r2.ok) list = ((await r2.json()).items || []).map(x => ({ id: x.id, name_ar: x.name_ar, name: x.name }));
+          }
+        } catch (_e2) { /* صامت */ }
+      }
+      if (dead) return;
+      const m = {};
+      for (const p of (Array.isArray(list) ? list : [])) m[p.id] = p.name_ar || p.name || '';
+      setProdMap(m);
+    })();
+    return () => { dead = true; };
+  }, []);
+  const kn = (it) => prodMap[it.product_id] || it.product_name || '';  // p602
+  const km = (m) => (m.product_id && prodMap[m.product_id]) || m.option || '';  // p602
   const [orders, setOrders] = useState([]);
   const [loading, setLoading] = useState(true);
   const [, setTick] = useState(0);
@@ -489,11 +516,11 @@ export default function KitchenDisplayPage() {
                           {(o.items || []).map((it, i) => (
                             <li key={i} className="flex justify-between gap-2 border-b border-dashed last:border-0 pb-1">
                               <span>
-                                {it.product_name}
+                                {kn(it)}
                                 {/* p338: الإضافات بأخضر والحذوفات/الملاحظات بأحمر — يراها الطاهي بوضوح */}
                                 {(it.modifiers || []).length > 0 && (
                                   <span className="block text-xs font-bold text-emerald-700" data-testid={`kds-mods-${o.id}-${i}`}>
-                                    {(it.modifiers || []).map((m) => `+ ${m.option}`).join(" · ")}
+                                    {(it.modifiers || []).map((m) => `+ ${km(m)}`).join(" · ")}
                                   </span>
                                 )}
                                 {it.note && (
@@ -539,8 +566,8 @@ export default function KitchenDisplayPage() {
           <ul style={{ fontSize: 18, lineHeight: 1.9, listStyle: 'none', padding: 0 }}>
             {(ticket.items || []).map((it, i) => (
               <li key={i} style={{ borderBottom: '1px solid #ccc', padding: '4px 0' }}>
-                <b>×{it.quantity}</b> {it.product_name}
-                {(it.modifiers || []).map((m, j) => (<div key={j} style={{ fontSize: 15 }}>+ {m.option}{m.price_delta ? ` (+${m.price_delta})` : ''}</div>))}
+                <b>×{it.quantity}</b> {kn(it)}
+                {(it.modifiers || []).map((m, j) => (<div key={j} style={{ fontSize: 15 }}>+ {km(m)}{m.price_delta ? ` (+${m.price_delta})` : ''}</div>))}
                 {it.note && <div style={{ fontSize: 15, fontWeight: 700 }}>ملاحظة: {it.note}</div>}
               </li>
             ))}
