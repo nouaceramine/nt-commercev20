@@ -130,6 +130,29 @@ async def register_tenant(tenant: TenantCreate):
     if not plan:
         raise HTTPException(status_code=404, detail="الخطة غير موجودة")
 
+    # p607-004: stored plan/agent numerics are part of the write contract on
+    # the PUBLIC registration path too (P597-005 doctrine). A NaN
+    # commission_rate used to make `commission > 0` False — the tenant was
+    # created and the agent commission silently never written (measured 0
+    # rows); a +Inf rate wrote an inf commission AND $inc-poisoned the
+    # agent's earnings totals (measured inf). Fail closed BEFORE any write.
+    if tenant.agent_id:
+        _agent_chk = await db.saas_agents.find_one({"id": tenant.agent_id}, {"_id": 0})
+        if _agent_chk:
+            import math as _m
+            _rate = plan.get("commission_rate")
+            _nums = [
+                plan.get("monthly_price", 0) or 0,
+                plan.get("six_month_price", 0) or 0,
+                plan.get("yearly_price", 0) or 0,
+                10.0 if _rate is None else _rate,
+                _agent_chk.get("commission_fixed", 0) or 0,
+            ]
+            if any(isinstance(v, bool) or not isinstance(v, (int, float))
+                   or not _m.isfinite(v) or v < 0 for v in _nums):
+                raise HTTPException(status_code=409,
+                                    detail="بيانات الخطة/الوكيل تالفة — راجع الدعم")
+
     now = datetime.now(timezone.utc)
     trial_ends_at = now + timedelta(days=14)
 

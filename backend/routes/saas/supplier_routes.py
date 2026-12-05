@@ -44,6 +44,7 @@ from config.database import main_db, get_tenant_db
 from routes.saas.helpers import get_super_admin
 from services.wallet_service import PLATFORM_WALLET_ID
 from utils.auth import get_current_user
+from utils.money import sanitize_finite_tree  # p607-003
 
 logger = logging.getLogger(__name__)
 
@@ -52,14 +53,16 @@ logger = logging.getLogger(__name__)
 
 class CardCatalogIn(BaseModel):
     operator: str
-    denomination: float
-    default_price: float
+    # p607-001: bare floats stored NaN (write-then-500), negatives and 1e308
+    # verbatim — P591-001 wall doctrine applied to this catalog too.
+    denomination: float = Field(gt=0, le=1e12, allow_inf_nan=False)
+    default_price: float = Field(ge=0, le=1e12, allow_inf_nan=False)
     is_active: bool = True
 
 
 class IdoomCatalogIn(BaseModel):
-    denomination: float
-    default_price: float
+    denomination: float = Field(gt=0, le=1e12, allow_inf_nan=False)  # p607-001
+    default_price: float = Field(ge=0, le=1e12, allow_inf_nan=False)  # p607-001
     is_active: bool = True
 
 
@@ -73,14 +76,14 @@ class SimCatalogIn(BaseModel):
     operator: Literal["Mobilis", "Djezzy", "Ooredoo", "Sama"]
     tier: Literal["retail", "wholesale"] = "retail"
     name_ar: str = ""
-    default_price: float                # what tenant pays the platform
-    suggested_retail_price: float = 0   # display-only — what tenant typically sells for
+    default_price: float = Field(ge=0, le=1e12, allow_inf_nan=False)  # p607-001
+    suggested_retail_price: float = Field(0, ge=0, le=1e12, allow_inf_nan=False)  # p607-001
     is_active: bool = True
 
 
 class TenantPriceIn(BaseModel):
     tenant_id: str
-    price: float
+    price: float = Field(ge=0, le=1e12, allow_inf_nan=False)  # p607-001
 
 
 class SupplierOrderItem(BaseModel):
@@ -124,9 +127,13 @@ async def _ensure_wallet(entity_id: str) -> dict:
 
 def _price_for(catalog_doc: dict, tenant_id: str) -> float:
     overrides = catalog_doc.get("tenant_prices") or {}
-    if tenant_id in overrides:
-        return float(overrides[tenant_id])
-    return float(catalog_doc.get("default_price", 0))
+    raw = overrides[tenant_id] if tenant_id in overrides else catalog_doc.get("default_price", 0)
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        # p607-002: a legacy TEXT price must not crash the read path — surface
+        # it as NaN so the order wall (409) and the read sanitizer (0) decide.
+        return float("nan")
 
 
 async def _create_notification(tenant_id: str, title: str, message: str, link: str = "") -> None:
@@ -156,7 +163,7 @@ def build_supplier_router() -> APIRouter:
     @router.get("/admin/supplier/catalog/cards")
     async def list_card_catalog(admin: dict = Depends(get_super_admin)):
         items = await main_db.platform_card_catalog.find({}, {"_id": 0}).sort("operator", 1).to_list(500)
-        return items
+        return sanitize_finite_tree(items)  # p607-003
 
     @router.post("/admin/supplier/catalog/cards")
     async def add_card_catalog(payload: CardCatalogIn, admin: dict = Depends(get_super_admin)):
@@ -210,7 +217,7 @@ def build_supplier_router() -> APIRouter:
     @router.get("/admin/supplier/catalog/idoom")
     async def list_idoom_catalog(admin: dict = Depends(get_super_admin)):
         items = await main_db.platform_idoom_catalog.find({}, {"_id": 0}).sort("denomination", 1).to_list(500)
-        return items
+        return sanitize_finite_tree(items)  # p607-003
 
     @router.post("/admin/supplier/catalog/idoom")
     async def add_idoom_catalog(payload: IdoomCatalogIn, admin: dict = Depends(get_super_admin)):
@@ -263,7 +270,7 @@ def build_supplier_router() -> APIRouter:
     @router.get("/admin/supplier/catalog/sims")
     async def list_sim_catalog(admin: dict = Depends(get_super_admin)):
         items = await main_db.platform_sim_catalog.find({}, {"_id": 0}).sort([("operator", 1), ("tier", 1)]).to_list(500)
-        return items
+        return sanitize_finite_tree(items)  # p607-003
 
     @router.post("/admin/supplier/catalog/sims")
     async def add_sim_catalog(payload: SimCatalogIn, admin: dict = Depends(get_super_admin)):
@@ -403,7 +410,7 @@ def build_supplier_router() -> APIRouter:
         if tenant_id:
             q["tenant_id"] = tenant_id
         rows = await main_db.supplier_orders.find(q, {"_id": 0}).sort("created_at", -1).limit(limit).to_list(limit)
-        return rows
+        return sanitize_finite_tree(rows)  # p607-003
 
     # ----- Tenant-facing -----
 
@@ -424,16 +431,16 @@ def build_supplier_router() -> APIRouter:
                 it.pop("tenant_prices", None)
             return items
 
-        return {
+        return sanitize_finite_tree({  # p607-003: poisoned price displays 0
             "cards": await _enrich(cards, main_db.platform_card_stock),
             "idoom": await _enrich(idoom, main_db.platform_idoom_stock),
-        }
+        })
 
     @router.get("/supplier/orders")
     async def my_orders(limit: int = Query(50, ge=1, le=200), current_user: dict = Depends(get_current_user)):
         tenant_id = current_user.get("tenant_id") or current_user.get("id")
         rows = await main_db.supplier_orders.find({"tenant_id": tenant_id}, {"_id": 0}).sort("created_at", -1).limit(limit).to_list(limit)
-        return rows
+        return sanitize_finite_tree(rows)  # p607-003
 
     @router.get("/platform-cards")
     async def my_platform_cards(
@@ -454,7 +461,7 @@ def build_supplier_router() -> APIRouter:
         if status:
             q["status"] = status
         items = await tenant_db.platform_cards.find(q, {"_id": 0}).sort("created_at", -1).limit(limit).to_list(limit)
-        return {"items": items}
+        return {"items": sanitize_finite_tree(items)}  # p607-003
 
     @router.get("/platform-cards/stock-summary")
     async def my_platform_cards_summary(current_user: dict = Depends(get_current_user)):
@@ -484,7 +491,9 @@ def build_supplier_router() -> APIRouter:
             idoom_rows = await tenant_db.idoom_codes.aggregate(idoom_pipeline).to_list(200)
         except Exception:
             pass
-        return {"cards": rows, "idoom": idoom_rows}
+        # p607-003: a legacy NaN denomination in the $group key blinded the
+        # summary (strict-JSON 500) — sanitize the aggregate rows too.
+        return sanitize_finite_tree({"cards": rows, "idoom": idoom_rows})
 
     class SellPlatformCard(BaseModel):
         operator: str
@@ -785,6 +794,14 @@ def build_supplier_router() -> APIRouter:
             if not cat:
                 raise HTTPException(status_code=404, detail=f"Catalog item {it.catalog_id} not found or inactive")
             unit_price = _price_for(cat, tenant_id)
+            # p607-002: the stored price is part of the write contract. A
+            # legacy NEGATIVE price passed every guard below (balance check
+            # and $gte debit both collapse) and CREDITED the tenant wallet
+            # on every order — measured +200 on a 2×(−100) order, i.e. money
+            # creation. NaN crashed mid-flow. Fail closed before stock moves.
+            if not math.isfinite(unit_price) or unit_price < 0:
+                raise HTTPException(status_code=409,
+                                    detail="بيانات سعر الفئة تالفة — راجع الدعم")
             avail = await stock_coll.count_documents({"catalog_id": it.catalog_id, "status": "available"})
             if avail < it.quantity:
                 raise HTTPException(

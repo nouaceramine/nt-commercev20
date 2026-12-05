@@ -36,6 +36,7 @@ from config.database import main_db
 from routes.saas.helpers import get_super_admin
 from services.wallet_service import PLATFORM_WALLET_ID
 from utils.money import FINITE_BAND as _FINITE_BAND, finite_or_zero as _fz  # p582
+from utils.money import sanitize_finite_tree  # p607-005
 
 
 # ── Models ────────────────────────────────────────────────────────────────
@@ -444,7 +445,7 @@ def build_financial_router() -> APIRouter:
                 for it in (order.get("items") or []):
                     matches = [cid for cid in (it.get("code_ids") or []) if cid in sold_stock_ids]
                     if matches and it.get("unit_price") is not None:
-                        line_rev = float(it["unit_price"]) * len(matches)
+                        line_rev = _fz(it.get("unit_price")) * len(matches)  # p607-005
                         revenue += line_rev
                         if tid:
                             tenant_breakdown[tid] = tenant_breakdown.get(tid, {"qty": 0, "revenue": 0.0})
@@ -455,7 +456,9 @@ def build_financial_router() -> APIRouter:
         # Uses the weighted average cost across all purchases (closest to FIFO without per-code tracking)
         cost_pipeline = [
             {"$unwind": "$items"},
-            {"$match": {"items.catalog_id": catalog_id, "items.type": stock_type}},
+            {"$match": {"items.catalog_id": catalog_id, "items.type": stock_type,
+                        "items.unit_cost": _FINITE_BAND,  # p607-005
+                        "items.quantity": _FINITE_BAND}},
             {"$group": {
                 "_id": None,
                 "total_qty": {"$sum": "$items.quantity"},
@@ -498,7 +501,7 @@ def build_financial_router() -> APIRouter:
         return {
             "catalog_id":   catalog_id,
             "stock_type":   stock_type,
-            "catalog":      catalog,
+            "catalog":      sanitize_finite_tree(catalog),  # p607-005
             "inventory":    {"total": total_stock, "available": available, "sold": sold},
             "revenue":      round(revenue, 2),
             "avg_unit_cost": round(avg_unit_cost, 2),
@@ -616,7 +619,7 @@ def build_financial_router() -> APIRouter:
         # Compute simple profit (sold_price - unit_cost) if both known
         profit = None
         if sale and sale.get("sold_unit_price") is not None and origin and origin.get("unit_cost") is not None:
-            profit = round(float(sale["sold_unit_price"]) - float(origin["unit_cost"]), 2)
+            profit = round(_fz(sale["sold_unit_price"]) - _fz(origin["unit_cost"]), 2)  # p607-005
 
         return {
             "found":         True,
@@ -630,10 +633,10 @@ def build_financial_router() -> APIRouter:
                 "operator":     catalog.get("operator"),
                 "tier":         catalog.get("tier"),
                 "name_ar":      catalog.get("name_ar"),
-                "denomination": catalog.get("denomination"),
-                "default_price": catalog.get("default_price"),
+                "denomination": _fz(catalog.get("denomination")),   # p607-005
+                "default_price": _fz(catalog.get("default_price")),  # p607-005
             },
-            "origin":        origin,
+            "origin":        sanitize_finite_tree(origin) if origin else origin,  # p607-005
             "sale":          sale,
             "unit_profit":   profit,
         }
