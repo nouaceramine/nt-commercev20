@@ -113,6 +113,15 @@ async def _create_sale_impl(db, s, user: dict, _tx) -> dict:
             if _v.get("color") or _v.get("size"):
                 _vk = (item.product_id, _v.get("color") or "", _v.get("size") or "")
                 _claim_variants[_vk] = _claim_variants.get(_vk, 0) + item.quantity
+    # p606: وضع المطعم المرن (settings.general.auto_consume_recipe) — نقص مخزون
+    # منتج قابل للتخزين (مشروبات...) لا يوقف البيع: رصيد سالب = شراء غير مسجَّل بعد،
+    # تمامًا كما تتصرّف مكوّنات الوصفات في p303. الافتراضي (غياب العلم) = السلوك الصارم القديم.
+    _auto_consume = False
+    try:
+        _gs = await db.settings.find_one({"id": "general"}, {"_id": 0, "auto_consume_recipe": 1})
+        _auto_consume = bool((_gs or {}).get("auto_consume_recipe"))
+    except Exception:
+        _auto_consume = False
     _claimed = []
     _claimed_variants = []
 
@@ -137,8 +146,9 @@ async def _create_sale_impl(db, s, user: dict, _tx) -> dict:
         if product.get("is_non_stockable"):
             continue
         _pre_qty[pid] = float(product.get("quantity", 0) or 0)
+        _claim_filter = {"id": pid} if _auto_consume else {"id": pid, "quantity": {"$gte": qty}}  # p606
         res = await db.products.find_one_and_update(
-            {"id": pid, "quantity": {"$gte": qty}},
+            _claim_filter,
             {"$inc": {"quantity": -qty}},
             session=_tx,
         )
@@ -496,12 +506,20 @@ async def _create_sale_impl(db, s, user: dict, _tx) -> dict:
         if product:
             threshold = product.get("low_stock_threshold", 10)
             if product.get("quantity", 0) < threshold:
-                await db.notifications.insert_one({
-                    "id": str(uuid.uuid4()), "type": "low_stock",
-                    "message_en": f"Low stock alert: '{product.get('name_en')}' ({product.get('quantity')} remaining)",
-                    "message_ar": f"تنبيه مخزون: '{product.get('name_ar')}' ({product.get('quantity')} متبقي)",
-                    "product_id": item.product_id, "read": False, "created_at": now
-                }, session=_tx)
+                # p606: التنبيه ثانوي ولا يجوز أن يُسقط البيع — فحص الوجود أولًا
+                # (مسارا الإنشاء: product_id هنا، reference_id في smart_notifications)
+                _nl_exists = await db.notifications.find_one(
+                    {"type": "low_stock", "read": False,
+                     "$or": [{"product_id": item.product_id}, {"reference_id": item.product_id}]},
+                    {"_id": 1}, session=_tx)
+                if not _nl_exists:
+                    await db.notifications.insert_one({
+                        "id": str(uuid.uuid4()), "type": "low_stock",
+                        "reference_id": item.product_id,
+                        "message_en": f"Low stock alert: '{product.get('name_en')}' ({product.get('quantity')} remaining)",
+                        "message_ar": f"تنبيه مخزون: '{product.get('name_ar')}' ({product.get('quantity')} متبقي)",
+                        "product_id": item.product_id, "read": False, "created_at": now
+                    }, session=_tx)
 
     if s.customer_id:
         await db.customers.update_one(
