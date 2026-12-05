@@ -733,7 +733,9 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         digital = {
             "count": len(dig_docs),
             "completed_count": len(dig_done),
-            "revenue": round(sum(d.get("amount") or 0 for d in dig_done), 2),
+            # p603-001: same P593-003 doctrine — `or 0` kept TEXT poison
+            # truthy ("abc" + 0 -> TypeError -> 500 on the whole report)
+            "revenue": round(sum(finite_or_zero(d.get("amount")) for d in dig_done), 2),
             "pending_count": len([d for d in dig_docs if d.get("status") == "PENDING"]),
             "by_type": by_type,
             "subs_count": len(subs_docs),

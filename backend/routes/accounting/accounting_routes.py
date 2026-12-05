@@ -43,6 +43,11 @@ def _req_text(value, label: str) -> str:
     return text
 
 
+# p603-005: money ceiling (P600-001/P601-006 doctrine) — a finite-but-huge
+# amount (1e308) used to be stored 201 and moved cash boxes to -1e308/-inf.
+_MONEY_CEILING = 1e12
+
+
 def _money(value, label: str, allow_zero: bool = False) -> float:
     try:
         amount = float(value)
@@ -51,7 +56,21 @@ def _money(value, label: str, allow_zero: bool = False) -> float:
     if not math.isfinite(amount) or amount < 0 or (not allow_zero and amount <= 0):
         raise HTTPException(status_code=400,
                             detail=f"{label} يجب أن يكون {'لا يقل عن صفر' if allow_zero else 'أكبر من صفر'}")
+    if amount > _MONEY_CEILING:
+        raise HTTPException(status_code=400, detail=f"{label} يتجاوز الحد الأقصى المسموح")
     return round(amount, 2)
+
+
+def _opt_text(value, label: str, max_len: int) -> str:
+    """p603-010: optional bounded text (P600-004 doctrine) — 1MB payloads
+    used to be stored 201 on descriptions/notes/attachments."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise HTTPException(status_code=400, detail=f"{label} غير صالح")
+    if len(value) > max_len:
+        raise HTTPException(status_code=400, detail=f"{label} طويل جداً")
+    return value
 
 
 def _iso_date(value, label: str) -> str:
@@ -88,6 +107,10 @@ async def _validated_lines(lines) -> list:
             raise HTTPException(status_code=400, detail="مبلغ سطر القيد غير صالح")
         if not math.isfinite(debit) or not math.isfinite(credit):
             raise HTTPException(status_code=400, detail="مبلغ سطر القيد غير صالح")
+        # p603-005: line ceiling — two finite 1e308 lines saturated every
+        # official report ($sum -> inf) and $inc'd the account mirror to inf
+        if debit > _MONEY_CEILING or credit > _MONEY_CEILING:
+            raise HTTPException(status_code=400, detail="مبلغ سطر القيد يتجاوز الحد الأقصى المسموح")
         if debit < 0 or credit < 0:
             raise HTTPException(status_code=400, detail="مبالغ القيد لا تقبل السالب")
         if debit > 0 and credit > 0:
@@ -169,10 +192,10 @@ async def create_account(account: dict, user=Depends(require_finance)):
         "id": str(uuid.uuid4()),
         "code": code,
         "name": name,
-        "name_ar": account.get("name_ar") or name,
+        "name_ar": _opt_text(account.get("name_ar"), "الاسم العربي", 300) or name,
         "account_type": account_type,
         "parent_id": account.get("parent_id"),
-        "description": account.get("description", ""),
+        "description": _opt_text(account.get("description"), "الوصف", 1000),
         "balance": 0,
         "is_active": True,
         "created_by": user["id"],
@@ -196,13 +219,18 @@ async def get_journal_entries(
 ):
     """Get journal entries"""
     query = {}
+    # p603-006: P575-007 doctrine — garbage bounds are rejected, never a
+    # silent wrong window (validation only; the original string keeps the
+    # exact window semantics)
     if start_date:
+        _iso_date(start_date, "تاريخ البداية")
         query["date"] = {"$gte": start_date}
     if end_date:
+        _iso_date(end_date, "تاريخ النهاية")
         query.setdefault("date", {})["$lte"] = end_date
     if status:
         query["status"] = status
-    
+
     page, limit = _page_limit(page, limit)
     skip = (page - 1) * limit
     entries = await db.journal_entries.find(query, {"_id": 0}).sort("date", -1).skip(skip).limit(limit).to_list(limit)
@@ -244,7 +272,9 @@ async def create_journal_entry(entry: dict, user=Depends(require_finance)):
         "total_debit": total_debit,
         "total_credit": total_credit,
         "status": "pending",
-        "attachments": entry.get("attachments", []),
+        "attachments": [_opt_text(a, "المرفق", 500)
+                        for a in (entry.get("attachments") or [])[:20]]
+        if isinstance(entry.get("attachments") or [], list) else [],
         "created_by": user["id"],
         "created_by_name": user.get("name", ""),
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -317,8 +347,10 @@ async def get_invoices(
     if supplier_id:
         query["supplier_id"] = supplier_id
     if start_date:
+        _iso_date(start_date, "تاريخ البداية")  # p603-006
         query["issue_date"] = {"$gte": start_date}
     if end_date:
+        _iso_date(end_date, "تاريخ النهاية")  # p603-006
         query.setdefault("issue_date", {})["$lte"] = end_date
 
     page, limit = _page_limit(page, limit)
@@ -349,6 +381,10 @@ async def create_invoice(invoice: dict, user=Depends(require_finance)):
     tax_amount = _money(invoice.get("tax_amount", 0), "مبلغ الضريبة", allow_zero=True)
     discount_amount = _money(invoice.get("discount_amount", 0), "مبلغ الخصم", allow_zero=True)
     total = round(subtotal + tax_amount - discount_amount, 2)
+    # p603-005: overflow wall — finite-but-huge items saturated the stored
+    # total to inf (proven: SAT x2 -> inf total committed, write-then-500)
+    if not math.isfinite(subtotal) or not math.isfinite(total):
+        raise HTTPException(status_code=400, detail="إجمالي الفاتورة يتجاوز الحد الأقصى المسموح")
     if total < 0:
         raise HTTPException(status_code=400, detail="إجمالي الفاتورة لا يمكن أن يكون سالباً")
     issue_date = _iso_date(invoice.get("issue_date"), "تاريخ الإصدار")
@@ -390,8 +426,8 @@ async def create_invoice(invoice: dict, user=Depends(require_finance)):
         "paid_amount": 0,
         "balance_due": total,
         "status": "draft",
-        "notes": invoice.get("notes", ""),
-        "terms": invoice.get("terms", ""),
+        "notes": _opt_text(invoice.get("notes"), "الملاحظات", 2000),
+        "terms": _opt_text(invoice.get("terms"), "الشروط", 2000),
         "currency": invoice.get("currency", "DZD"),
         "created_by": user["id"],
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -515,8 +551,10 @@ async def get_payments(
     if payment_type:
         query["payment_type"] = payment_type
     if start_date:
+        _iso_date(start_date, "تاريخ البداية")  # p603-006
         query["payment_date"] = {"$gte": start_date}
     if end_date:
+        _iso_date(end_date, "تاريخ النهاية")  # p603-006
         query.setdefault("payment_date", {})["$lte"] = end_date
 
     page, limit = _page_limit(page, limit)
@@ -588,8 +626,8 @@ async def create_payment(payment: dict, user=Depends(require_finance)):
         "amount": amount,
         "payment_method": method,
         "payment_date": pay_date,
-        "reference": payment.get("reference", ""),
-        "notes": payment.get("notes", ""),
+        "reference": _opt_text(payment.get("reference"), "المرجع", 200),
+        "notes": _opt_text(payment.get("notes"), "الملاحظات", 2000),
         "status": "completed",
         "created_by": user["id"],
         "created_at": datetime.now(timezone.utc).isoformat()
@@ -684,8 +722,10 @@ async def get_expenses(
     if category:
         query["category"] = category
     if start_date:
+        _iso_date(start_date, "تاريخ البداية")  # p603-006
         query["expense_date"] = {"$gte": start_date}
     if end_date:
+        _iso_date(end_date, "تاريخ النهاية")  # p603-006
         query.setdefault("expense_date", {})["$lte"] = end_date
 
     page, limit = _page_limit(page, limit)
@@ -721,10 +761,10 @@ async def create_expense(expense: dict, user=Depends(require_finance)):
         "amount": amount,
         "expense_date": exp_date,
         "payment_method": method,
-        "vendor": expense.get("vendor", ""),
-        "receipt_url": expense.get("receipt_url", ""),
+        "vendor": _opt_text(expense.get("vendor"), "المورّد", 300),
+        "receipt_url": _opt_text(expense.get("receipt_url"), "رابط الإيصال", 500),
         "account_id": expense.get("account_id"),
-        "notes": expense.get("notes", ""),
+        "notes": _opt_text(expense.get("notes"), "الملاحظات", 2000),
         "is_recurring": expense.get("is_recurring", False),
         "recurring_frequency": expense.get("recurring_frequency"),
         "currency": "DZD",
@@ -805,7 +845,8 @@ async def get_profit_loss_report(
     total_cogs = round(nets.get("600", 0.0), 2)
     operating = {c: n for c, n in nets.items() if c.startswith("6") and c != "600"}
     total_expenses = round(sum(operating.values()), 2)
-    return {
+    return _sft({  # p603-004: P593-005 doctrine — banded finite lines
+        # still saturate Mongo $sum to inf; raw output killed strict-JSON
         "period_start": start_date,
         "period_end": end_date,
         "revenue": {"sales": total_revenue, "total": total_revenue, "accounts": revenue_accounts},
@@ -817,7 +858,7 @@ async def get_profit_loss_report(
         "net_income": round(total_revenue - total_cogs - total_expenses, 2),
         "basis": "journal_lines",
         "generated_at": datetime.now(timezone.utc).isoformat()
-    }
+    })  # p603-004
 
 
 @router.get("/reports/balance-sheet")
@@ -841,7 +882,7 @@ async def get_balance_sheet(
     capital = round(-sum(n for c, n in nets.items() if c.startswith("1")), 2)
     result = round(-sum(n for c, n in nets.items() if c[:1] in ("6", "7")), 2)
     total_equity = round(capital + result, 2)
-    return {
+    return _sft({  # p603-004: saturation doctrine (P593-005)
         "as_of_date": as_of_date,
         "assets": {
             "current_assets": {
@@ -870,7 +911,7 @@ async def get_balance_sheet(
         "balanced": abs(total_assets - total_liabilities - total_equity) <= 0.01,
         "basis": "journal_lines",
         "generated_at": datetime.now(timezone.utc).isoformat()
-    }
+    })  # p603-004
 
 
 @router.get("/reports/cash-flow")
@@ -894,7 +935,10 @@ async def get_cash_flow_report(
     inv_net = fin_net = 0.0
     async for entry in cursor:
         lines = entry.get("lines", [])
-        box = round(sum(line.get("debit", 0) - line.get("credit", 0)
+        # p603-002: P582-006 doctrine on the PYTHON loop too — a raw legacy
+        # line crashed here (text credit -> TypeError 500) or leaked NaN into
+        # the financing/investing nets (NaN is truthy: `if not box` passed)
+        box = round(sum(_fz(line.get("debit", 0)) - _fz(line.get("credit", 0))
                         for line in lines if str(line.get("account_code", "")).startswith("5")), 2)
         if not box:
             continue
@@ -907,7 +951,7 @@ async def get_cash_flow_report(
             inv_net += box
             continue
         for c in counters:
-            flow = round(c.get("credit", 0) - c.get("debit", 0), 2)  # cash mirror of this line
+            flow = round(_fz(c.get("credit", 0)) - _fz(c.get("debit", 0)), 2)  # cash mirror of this line (p603-002)
             code = str(c.get("account_code", ""))
             if code.startswith("7"):
                 op_detail["sales"] += flow
@@ -922,7 +966,7 @@ async def get_cash_flow_report(
             else:
                 op_detail["other"] += flow
     op_net = round(sum(op_detail.values()), 2)
-    return {
+    return _sft({  # p603-004: saturation doctrine (P593-005)
         "period_start": start_date,
         "period_end": end_date,
         "operating_activities": {
@@ -938,7 +982,7 @@ async def get_cash_flow_report(
         "net_cash_flow": round(op_net + inv_net + fin_net, 2),
         "basis": "journal_lines",
         "generated_at": datetime.now(timezone.utc).isoformat()
-    }
+    })  # p603-004
 
 @router.get("/reports/trial-balance")
 async def get_trial_balance(
@@ -1013,7 +1057,7 @@ async def get_trial_balance(
     total_debit = round(sum(r["debit"] for r in trial_balance), 2)
     total_credit = round(sum(r["credit"] for r in trial_balance), 2)
 
-    return {
+    return _sft({  # p603-004: saturation doctrine (P593-005)
         "as_of_date": as_of_date,
         "accounts": trial_balance,
         "total_debit": total_debit,
@@ -1024,7 +1068,7 @@ async def get_trial_balance(
         "manual_entries": entries_count - auto_entries,
         "basis": "journal_lines",
         "generated_at": datetime.now(timezone.utc).isoformat()
-    }
+    })  # p603-004
 
 @router.get("/reports/income-statement")
 async def get_income_statement(
@@ -1073,7 +1117,7 @@ async def get_income_statement(
     net_profit = round(gross_profit - operating_total, 2)
     entries_count = await db.journal_entries.count_documents({"date": {"$gte": start_date, "$lte": end_date}})
 
-    return {
+    return _sft({  # p603-004: saturation doctrine (P593-005)
         "start_date": start_date,
         "end_date": end_date,
         "revenue_accounts": revenue,
@@ -1087,7 +1131,7 @@ async def get_income_statement(
         "entries_count": entries_count,
         "basis": "journal_lines",
         "generated_at": datetime.now(timezone.utc).isoformat()
-    }
+    })  # p603-004
 
 @router.get("/reports/balance-sheet-journal")
 async def get_balance_sheet_journal(
@@ -1143,7 +1187,7 @@ async def get_balance_sheet_journal(
     result = round(result, 2)
     equity_capital = round(sum(e["amount"] for e in equity_accounts), 2)
     equity_total = round(equity_capital + result, 2)
-    return {
+    return _sft({  # p603-004: saturation doctrine (P593-005)
         "as_of_date": as_of_date,
         "assets": assets,
         "assets_total": assets_total,
@@ -1156,7 +1200,7 @@ async def get_balance_sheet_journal(
         "is_balanced": abs(assets_total - (liabilities_total + equity_total)) < 0.01,
         "basis": "journal_lines",
         "generated_at": datetime.now(timezone.utc).isoformat()
-    }
+    })  # p603-004
 
 # ============ p199: OPENING BALANCES ============
 
@@ -1177,11 +1221,19 @@ async def _compute_opening(tdb):
     """
     inv = {"val": 0.0, "n": 0}
     async for r in tdb.products.aggregate([
-        {"$match": {"is_non_stockable": {"$ne": True}}},
+        {"$match": {"is_non_stockable": {"$ne": True},
+                    # p603-008: P581/P593-005 doctrine — a TEXT quantity used
+                    # to kill the $multiply (500), and finite-but-huge pairs
+                    # saturated the stock value to inf (then committed by
+                    # apply). Band + convert: poison reads as 0, like /stats.
+                    "quantity": dict(_FINITE_BAND),
+                    "purchase_price": dict(_FINITE_BAND)}},
         {"$group": {"_id": None, "n": {"$sum": 1}, "val": {"$sum": {
-            "$multiply": [{"$ifNull": ["$quantity", 0]}, {"$ifNull": ["$purchase_price", 0]}]}}}},
+            "$multiply": [
+                {"$convert": {"input": "$quantity", "to": "double", "onError": 0, "onNull": 0}},
+                {"$convert": {"input": "$purchase_price", "to": "double", "onError": 0, "onNull": 0}}]}}}},
     ]):
-        inv = {"val": round(r["val"], 2), "n": r["n"]}
+        inv = {"val": round(r["val"], 2) if math.isfinite(r["val"]) else 0.0, "n": r["n"]}
 
     boxes = []
     box_totals = {}
@@ -1192,24 +1244,27 @@ async def _compute_opening(tdb):
         # lookup skipped custom boxes entirely: the preview cried "excess
         # cash" on healthy books and apply posted a false correction.
         code = box_account_code(b.get("id"))
-        bal = round(float(b.get("balance") or 0), 2)
+        # p603-008: raw float(x or 0) crashed on TEXT ("abc" -> ValueError
+        # -> preview 500) and NaN is truthy (nan deltas -> committed poison)
+        bal = round(_fz(b.get("balance")), 2)
         boxes.append({"box_id": b.get("id"), "account_code": code,
                       "name": b.get("name"), "balance": bal})
         box_totals[code] = round(box_totals.get(code, 0.0) + bal, 2)
 
     recv = {"val": 0.0, "n": 0}
     async for r in tdb.sales.aggregate([
-        {"$match": {"remaining": {"$gt": 0}}},
+        # p603-008: banded — two finite 1.7e308 remainders saturated $sum
+        {"$match": {"remaining": {"$gt": 0, **dict(_FINITE_BAND)}}},
         {"$group": {"_id": None, "n": {"$sum": 1}, "val": {"$sum": "$remaining"}}},
     ]):
-        recv = {"val": round(r["val"], 2), "n": r["n"]}
+        recv = {"val": round(r["val"], 2) if math.isfinite(r["val"]) else 0.0, "n": r["n"]}
 
     payb = {"val": 0.0, "n": 0}
     async for r in tdb.purchases.aggregate([
-        {"$match": {"remaining": {"$gt": 0}}},
+        {"$match": {"remaining": {"$gt": 0, **dict(_FINITE_BAND)}}},  # p603-008
         {"$group": {"_id": None, "n": {"$sum": 1}, "val": {"$sum": "$remaining"}}},
     ]):
-        payb = {"val": round(r["val"], 2), "n": r["n"]}
+        payb = {"val": round(r["val"], 2) if math.isfinite(r["val"]) else 0.0, "n": r["n"]}
 
     nets = {}
     async for r in tdb.journal_entries.aggregate([
@@ -1265,7 +1320,7 @@ async def opening_balance_preview(user=Depends(get_current_user)):
             "credit": round(-delta, 2) if delta < 0 else 0.0,
         })
     openings = await tdb.journal_entries.count_documents({"source_tag": OPENING_SOURCE_TAG})
-    return {
+    return _sft({  # p603-008: saturated targets display 0, never a 500
         **{k: v for k, v in calc.items() if k != "deltas"},
         "lines": lines,
         "total_debit": round(sum(line["debit"] for line in lines), 2),
@@ -1274,7 +1329,7 @@ async def opening_balance_preview(user=Depends(get_current_user)):
         "already_applied": openings > 0,
         "opening_entries": openings,
         "generated_at": datetime.now(timezone.utc).isoformat(),
-    }
+    })  # p603-008
 
 
 @router.post("/opening-balance/apply")
@@ -1292,6 +1347,12 @@ async def opening_balance_apply(body: Optional[dict] = None, user=Depends(requir
     calc = await _compute_opening(tdb)
     if not calc["deltas"]:
         raise HTTPException(400, "الأرصدة متطابقة أصلاً — لا حاجة لقيد")
+    # p603-008: fail CLOSED before any write — a saturated legacy aggregate
+    # (inf delta) used to be committed as a real opening entry (proven:
+    # write-then-500 with inf lines). Writes never sanitize; they refuse.
+    if not math.isfinite(calc["capital"]) or any(
+            not math.isfinite(v) for v in calc["deltas"].values()):
+        raise HTTPException(409, "قيم غير صالحة في الأرصدة المحسوبة — راجع البيانات الموروثة قبل الترحيل")
 
     lines = []
     for code, delta in sorted(calc["deltas"].items()):
@@ -1389,7 +1450,7 @@ async def get_account_ledger(
         running = round(running + r["debit"] - r["credit"], 2)
         r["running_balance"] = running
 
-    return {
+    return _sft({  # p603-004: saturation doctrine (P593-005)
         "account_code": acc.get("code"),
         "account_name": acc.get("name_ar") or acc.get("name"),
         "account_type": acc.get("account_type"),
@@ -1403,7 +1464,7 @@ async def get_account_ledger(
         "closing_balance": running,
         "basis": "journal_lines",
         "generated_at": datetime.now(timezone.utc).isoformat()
-    }
+    })  # p603-004
 
 @router.get("/reports/tax-summary")
 async def get_tax_summary(
@@ -1461,7 +1522,7 @@ async def get_tax_summary(
     deductible = round(cogs_total + operating_total, 2)
     taxable_income = round(max(0.0, revenue_total - deductible), 2)
     tax_rate = 0.19  # Algeria: TAP/TVA/IBS estimate (unchanged from legacy)
-    return {
+    return _sft({  # p603-004: saturation doctrine (P593-005)
         "period": period,
         "window": {"start_date": start, "end_date": end},
         "total_revenue": revenue_total,
@@ -1485,7 +1546,7 @@ async def get_tax_summary(
             "احتفظ بجميع الفواتير لمدة 10 سنوات",
         ],
         "generated_at": datetime.now(timezone.utc).isoformat(),
-    }
+    })  # p603-004
 
 # ============ AUDIT LOG ============
 
@@ -1509,16 +1570,19 @@ async def get_audit_log(
     if action:
         query["action"] = action
     if start_date:
+        _iso_date(start_date, "تاريخ البداية")  # p603-006
         query["created_at"] = {"$gte": start_date}
     if end_date:
+        _iso_date(end_date, "تاريخ النهاية")  # p603-006
         query.setdefault("created_at", {})["$lte"] = end_date
 
     page, limit = _page_limit(page, limit)
     skip = (page - 1) * limit
     logs = await db.audit_logs.find(query, {"_id": 0}).sort("created_at", -1).skip(skip).limit(limit).to_list(limit)
     total = await db.audit_logs.count_documents(query)
-    
-    return {"items": logs, "total": total, "page": page, "limit": limit}
+
+    # p603-003: p587-006 doctrine — one legacy NaN doc blinded the log
+    return {"items": _sft(logs), "total": total, "page": page, "limit": limit}
 
 # ============ p209: FISCAL YEAR CLOSE ============
 
@@ -1577,14 +1641,14 @@ async def fiscal_close_preview(year: str, user=Depends(get_current_user)):
             "close_debit": round(-net, 2) if net < 0 else 0.0,
             "close_credit": net if net > 0 else 0.0,
         })
-    return {
+    return _sft({  # p603-009: saturated nets display 0, never a 500
         "year": year,
         "closed": closed,
         **_fiscal_close_payload(nets),
         "accounts": detail,
         "basis": "journal_lines",
         "generated_at": datetime.now(timezone.utc).isoformat(),
-    }
+    })
 
 
 @router.post("/fiscal-close")
@@ -1600,6 +1664,11 @@ async def fiscal_close_apply(body: dict, user=Depends(require_finance)):
     nets = await _fiscal_year_nets(db, year)
     if not nets:
         raise HTTPException(status_code=400, detail=f"لا حركات على حسابات 6xx/7xx في {year} — لا نتيجة للترحيل")
+    # p603-009: fail CLOSED before any write — saturated legacy lines (inf
+    # net) used to be committed as the CLOSING ENTRY of a fiscal year
+    # (proven: write-then-500 with inf lines). Writes refuse; reads sanitize.
+    if not _nets_finite(nets):
+        raise HTTPException(status_code=409, detail="قيم غير صالحة في قيود السنة — راجع البيانات الموروثة قبل الإقفال")
     payload = _fiscal_close_payload(nets)
 
     lines = []

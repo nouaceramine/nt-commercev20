@@ -6,7 +6,7 @@ Sources: sales (created_by), cashbox transactions, audit_log, attendance.
 from fastapi import APIRouter, Depends, HTTPException
 from typing import Optional
 
-from utils.money import finite_or_zero as _fz  # p583-003
+from utils.money import finite_or_zero as _fz, sanitize_finite_tree as _sft  # p583-003/p603-007
 
 
 def create_activity_routes(db, get_current_user) -> dict:
@@ -48,7 +48,7 @@ def create_activity_routes(db, get_current_user) -> dict:
                     "at": s.get("created_at", ""),
                     "by": s.get("created_by", ""),
                     "summary": f"بيع — فاتورة {s.get('invoice_number', '')} ({s.get('customer_name', '')})",
-                    "amount": s.get("total", 0),
+                    "amount": _fz(s.get("total")),  # p603-007: NaN killed the timeline (strict-JSON 500)
                     "ref": s.get("id"),
                     "status": s.get("status", ""),
                 })
@@ -67,7 +67,7 @@ def create_activity_routes(db, get_current_user) -> dict:
                     "at": t.get("created_at", ""),
                     "by": t.get("created_by", ""),
                     "summary": f"{kind} — {t.get('description', '')}",
-                    "amount": t.get("amount", 0),
+                    "amount": _fz(t.get("amount")),  # p603-007
                     "ref": t.get("id"),
                     "status": t.get("type", ""),
                 })
@@ -85,7 +85,7 @@ def create_activity_routes(db, get_current_user) -> dict:
                     "at": a.get("created_at", ""),
                     "by": a.get("performed_by", ""),
                     "summary": f"{a.get('action', '')} — {a.get('entity_ref', '')} (السبب: {a.get('reason', '')})",
-                    "amount": a.get("sale_total"),
+                    "amount": _fz(a.get("sale_total")),  # p603-007
                     "ref": a.get("id"),
                     "status": "deleted",
                 })
@@ -169,7 +169,7 @@ def create_activity_routes(db, get_current_user) -> dict:
                 "at": s.get("created_at", ""),
                 "by": s.get("created_by", ""),
                 "summary": f"بيع — فاتورة {s.get('invoice_number', '')} ({s.get('payment_type', '')})",
-                "amount": s.get("total", 0),
+                "amount": _fz(s.get("total")),  # p603-007
                 "ref": s.get("id"),
                 "status": s.get("status", ""),
             })
@@ -183,7 +183,7 @@ def create_activity_routes(db, get_current_user) -> dict:
                 "at": p.get("created_at", ""),
                 "by": p.get("created_by", ""),
                 "summary": f"تسديد دين ({p.get('payment_method', '')})",
-                "amount": p.get("amount", 0),
+                "amount": _fz(p.get("amount")),  # p603-007
                 "ref": p.get("id"),
                 "status": "paid",
             })
@@ -200,7 +200,10 @@ def create_activity_routes(db, get_current_user) -> dict:
                     "at": t.get("created_at", ""),
                     "by": "",
                     "summary": f"تذكرة تصليح {t.get('ticket_number') or ''} {device}".strip(),
-                    "amount": t.get("final_cost") or t.get("estimated_cost"),
+                    # p603-007: None-only fallback (P581-003 doctrine: a
+                    # LEGAL 0 cost must not re-read the estimate) + _fz
+                    "amount": _fz(t.get("final_cost") if t.get("final_cost") is not None
+                                  else t.get("estimated_cost")),
                     "ref": t.get("id"),
                     "status": t.get("status", ""),
                 })
@@ -214,7 +217,7 @@ def create_activity_routes(db, get_current_user) -> dict:
                     "at": o.get("created_at", ""),
                     "by": "",
                     "summary": f"طلب متجر إلكتروني {o.get('order_number') or ''}".strip(),
-                    "amount": o.get("total", 0),
+                    "amount": _fz(o.get("total")),  # p603-007
                     "ref": o.get("id"),
                     "status": o.get("status", ""),
                 })
@@ -361,7 +364,7 @@ def create_activity_routes(db, get_current_user) -> dict:
                 "at": p.get("created_at", ""),
                 "by": p.get("created_by", ""),
                 "summary": f"شراء — {p.get('invoice_number', '')}" + (f" (متبقٍ {p.get('remaining')})" if p.get("remaining") else ""),
-                "amount": p.get("total", 0),
+                "amount": _fz(p.get("total")),  # p603-007
                 "ref": p.get("id"),
                 "status": p.get("status", ""),
             })
@@ -373,7 +376,7 @@ def create_activity_routes(db, get_current_user) -> dict:
                     "at": pay.get("at", ""),
                     "by": "",
                     "summary": f"دفعة للمورد ({pay.get('method', '')}) — {p.get('invoice_number', '')}",
-                    "amount": pay.get("amount", 0),
+                    "amount": _fz(pay.get("amount")),  # p603-007
                     "ref": p.get("id"),
                     "status": "paid",
                 })
@@ -387,7 +390,7 @@ def create_activity_routes(db, get_current_user) -> dict:
                 "at": ap.get("created_at", ""),
                 "by": ap.get("created_by", ""),
                 "summary": f"دفعة مسبقة ({ap.get('payment_method', '')})" + (f" — {ap.get('notes')}" if ap.get("notes") else ""),
-                "amount": ap.get("amount", 0),
+                "amount": _fz(ap.get("amount")),  # p603-007
                 "ref": ap.get("id"),
                 "status": "paid",
             })
@@ -410,14 +413,20 @@ def create_activity_routes(db, get_current_user) -> dict:
         if date_q:
             match["created_at"] = date_q
 
+        # p603-007: P593-004 doctrine — $convert every numeric operand
+        # (text -> 0, missing/null -> 0); NaN converts cleanly and the exit
+        # sanitizer clamps it. One poisoned sale used to NaN the WHOLE board
+        # (no band, no sanitizer -> strict-JSON 500).
+        def _D(f):
+            return {"$convert": {"input": "$" + f, "to": "double", "onError": 0, "onNull": 0}}
         pipeline = [
             {"$match": match},
             {"$group": {
                 "_id": "$created_by",
-                "total_sales": {"$sum": "$total"},
-                "total_paid": {"$sum": "$paid_amount"},
+                "total_sales": {"$sum": _D("total")},
+                "total_paid": {"$sum": _D("paid_amount")},
                 "invoices": {"$sum": 1},
-                "avg_invoice": {"$avg": "$total"},
+                "avg_invoice": {"$avg": _D("total")},
                 "last_sale_at": {"$max": "$created_at"},
             }},
             {"$sort": {"total_sales": -1}},
@@ -433,21 +442,21 @@ def create_activity_routes(db, get_current_user) -> dict:
 
         employees = [{
             "name": r["_id"] or "—",
-            "total_sales": round(r.get("total_sales", 0) or 0, 2),
-            "total_paid": round(r.get("total_paid", 0) or 0, 2),
+            "total_sales": round(_fz(r.get("total_sales")), 2),  # p603-007
+            "total_paid": round(_fz(r.get("total_paid")), 2),  # p603-007
             "invoices": r.get("invoices", 0),
-            "avg_invoice": round(r.get("avg_invoice", 0) or 0, 2),
+            "avg_invoice": round(_fz(r.get("avg_invoice")), 2),  # p603-007
             "deleted_sales": deletions.get(r["_id"], 0),
             "last_sale_at": r.get("last_sale_at", ""),
         } for r in rows]
 
-        return {
+        return _sft({  # p603-007: exit sanitize (P593-005 doctrine)
             "period": {"start": start_date, "end": end_date},
             "employees": employees,
             "totals": {
                 "sales": round(sum(e["total_sales"] for e in employees), 2),
                 "invoices": sum(e["invoices"] for e in employees),
             },
-        }
+        })
 
     return router
