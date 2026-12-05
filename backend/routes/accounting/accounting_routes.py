@@ -1667,7 +1667,7 @@ async def fiscal_close_apply(body: dict, user=Depends(require_finance)):
     # p603-009: fail CLOSED before any write — saturated legacy lines (inf
     # net) used to be committed as the CLOSING ENTRY of a fiscal year
     # (proven: write-then-500 with inf lines). Writes refuse; reads sanitize.
-    if not _nets_finite(nets):
+    if not all(math.isfinite(n) for n in nets.values()):
         raise HTTPException(status_code=409, detail="قيم غير صالحة في قيود السنة — راجع البيانات الموروثة قبل الإقفال")
     payload = _fiscal_close_payload(nets)
 
