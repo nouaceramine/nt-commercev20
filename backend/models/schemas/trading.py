@@ -122,14 +122,14 @@ class PurchaseItem(BaseModel):
     product_name: str = Field(max_length=255)  # p580-004: stored 5000-char names
     # p558: fractional quantities (weight-sold products) — same wall as sales.
     quantity: float = Field(gt=0, le=1000000, allow_inf_nan=False)
-    unit_price: float = Field(ge=0, allow_inf_nan=False)
-    total: float = Field(ge=0, allow_inf_nan=False)
+    unit_price: float = Field(ge=0, le=1e12, allow_inf_nan=False)  # p601-006
+    total: float = Field(ge=0, le=1e15, allow_inf_nan=False)  # p601-006
     # p173: selling_price removed — retail_price (below) is the ONLY sale-price field.
     # purchase_price always syncs from unit_price; sale price syncs to retail_price
     # with a price_history row (see purchases_routes._sync_item_extras).
     update_product_prices: Optional[bool] = True   # default ON so user gets the obvious behavior
     # p168: direct sale-price column in the purchase form → retail_price + price_history
-    retail_price: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    retail_price: Optional[float] = Field(default=None, ge=0, le=1e12, allow_inf_nan=False)  # p601-006
     # p168: expiry date of the purchased lot → auto-creates a product_lots row (expiry alerts)
     expiry_date: Optional[str] = ""
     alert_days: Optional[int] = Field(default=30, ge=0, le=3650)
@@ -152,8 +152,8 @@ class PurchaseCreate(BaseModel):
     model_config = ConfigDict(extra="ignore")
     supplier_id: str
     items: List[PurchaseItem] = Field(min_length=1, max_length=500)  # p580-004: 20000-line invoices stored
-    total: float = Field(gt=0, allow_inf_nan=False)
-    paid_amount: float = Field(default=0, ge=0, allow_inf_nan=False)
+    total: float = Field(gt=0, le=1e15, allow_inf_nan=False)  # p601-006
+    paid_amount: float = Field(default=0, ge=0, le=1e15, allow_inf_nan=False)  # p601-006
     payment_method: Literal["cash", "bank", "wallet", "safe", "personal"] = "cash"  # p62: +خزنة/مال خاص
     payment_type: Optional[str] = "cash"
     notes: Optional[str] = Field(default="", max_length=1000)  # p580-004

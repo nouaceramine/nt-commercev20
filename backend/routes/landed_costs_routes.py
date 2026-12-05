@@ -174,6 +174,12 @@ def create_landed_costs_routes(db, get_current_user, get_tenant_admin) -> dict:
                 raise HTTPException(status_code=400, detail="بنود الفاتورة تحمل قيماً غير صالحة — يلزم إصلاح البيانات")
             if not (math.isfinite(_q) and math.isfinite(_u)):
                 raise HTTPException(status_code=400, detail="بنود الفاتورة تحمل قيماً غير منتهية (بيانات موروثة تالفة) — يلزم إصلاح البيانات")
+            if not math.isfinite(_q * _u):
+                # p601-002: finite fields can still OVERFLOW the line base
+                # (qty=2 x unit=1e308 -> inf); the share then becomes
+                # inf/inf=NaN and the NaN landed cost is $set onto the
+                # product (proven on staging: 25 -> nan + write-then-500).
+                raise HTTPException(status_code=400, detail="بنود الفاتورة تحمل قيماً تفيض عن النطاق الآمن (بيانات موروثة تالفة) — يلزم إصلاح البيانات")
         extras = [e.model_dump() for e in data.extras]
         errors = validate_landed(extras, data.method)
         if errors:
@@ -209,6 +215,10 @@ def create_landed_costs_routes(db, get_current_user, get_tenant_admin) -> dict:
                 pid = ln.get("product_id")
                 if not pid:
                     continue
+                if not math.isfinite(float(ln.get("landed_unit_cost") or 0)):
+                    # p601-002: defense in depth — never write a non-finite
+                    # landed cost onto a product.
+                    raise HTTPException(status_code=400, detail="تكلفة مُحتسبة غير منتهية — يلزم إصلاح البيانات")
                 prod = await db.products.find_one({"id": pid}, session=session)
                 if not prod:
                     continue

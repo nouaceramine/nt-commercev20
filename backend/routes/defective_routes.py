@@ -8,7 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional, List
 from datetime import datetime, timezone
 import math
+import re  # p601-005
 from utils.money import FINITE_BAND, finite_or_zero as _fz  # p583-005
+from utils.money import sanitize_finite_tree  # p601-005: p580-001 doctrine
 import uuid
 
 
@@ -42,7 +44,7 @@ def create_defective_routes(db, get_current_user, get_tenant_admin) -> dict:
         quantity: int = Field(default=1, ge=1, le=1000000)
         # p558: finite wall — 1e999 (inf) passed ge=0, was stored, then the
         # response serializer 500'd on the committed poison.
-        unit_cost: float = Field(default=0, ge=0, allow_inf_nan=False)
+        unit_cost: float = Field(default=0, ge=0, le=1e12, allow_inf_nan=False)  # p601-006
 
     class InspectionCreate(BaseModel):
         defective_goods_id: str
@@ -60,7 +62,7 @@ def create_defective_routes(db, get_current_user, get_tenant_admin) -> dict:
         description: Optional[str] = None
         supplier_id: Optional[str] = None
         supplier_name: Optional[str] = None
-        unit_cost: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+        unit_cost: Optional[float] = Field(default=None, ge=0, le=1e12, allow_inf_nan=False)  # p601-006
 
     _DEFECTIVE_IMMUTABLE = {"id", "defective_number", "product_id", "product_name",
                             "quantity", "total_cost", "status", "inspected_by",
@@ -80,6 +82,14 @@ def create_defective_routes(db, get_current_user, get_tenant_admin) -> dict:
                     or not math.isfinite(float(c)) or float(c) < 0):
                 raise HTTPException(status_code=422,
                                     detail="تكلفة البند يجب أن تكون رقمًا منتهيًا لا تقل عن صفر")
+            # p601-004: finite-but-absurd values overflowed the stored totals
+            # to inf (proven: qty=1e308 -> total_value=inf + write-then-500).
+            if float(q) > 1_000_000_000:
+                raise HTTPException(status_code=422, detail="كمية البند تتجاوز الحد الأقصى المسموح")
+            if float(c) > 1_000_000_000_000:
+                raise HTTPException(status_code=422, detail="تكلفة البند تتجاوز الحد الأقصى المسموح")
+            if not math.isfinite(float(q) * float(c)) or float(q) * float(c) > 1e15:
+                raise HTTPException(status_code=422, detail="إجمالي البند يفيض عن النطاق الآمن")
 
     async def _mirror_main_location(product, pid, delta, session):
         # p558: keep sum(warehouse_stock) == products.quantity — every stock
@@ -100,15 +110,17 @@ def create_defective_routes(db, get_current_user, get_tenant_admin) -> dict:
             session=session, initialize_from_product=True, allow_negative=True)
 
     class SupplierReturnCreate(BaseModel):
-        supplier_id: str
-        supplier_name: str
-        items: List[dict] = []
-        notes: str = ""
+        # p601-004: payload ceilings (P580-004 doctrine) — 1MB names/notes
+        # were stored verbatim (proven on staging).
+        supplier_id: str = Field(min_length=1, max_length=64)
+        supplier_name: str = Field(max_length=200)
+        items: List[dict] = Field(default=[], max_length=500)
+        notes: str = Field(default="", max_length=2000)
 
     class DisposalCreate(BaseModel):
-        items: List[dict] = []
-        disposal_method: str = "destroy"
-        reason: str = ""
+        items: List[dict] = Field(default=[], max_length=500)  # p601-004
+        disposal_method: str = Field(default="destroy", max_length=60)
+        reason: str = Field(default="", max_length=2000)
 
     # ── Defect Categories ──
     @router.get("/categories")
@@ -124,10 +136,18 @@ def create_defective_routes(db, get_current_user, get_tenant_admin) -> dict:
             ]
             await db.defect_categories.insert_many([dict(d) for d in defaults])
             return defaults
-        return cats
+        return sanitize_finite_tree(cats)  # p601-005
 
     @router.post("/categories")
     async def create_category(data: dict, admin: dict = Depends(get_tenant_admin)):
+        # p601-004: the raw dict stored a 1MB name verbatim (P580-004 class).
+        for _f, _lim in (("code", 40), ("name_ar", 200), ("name_fr", 200),
+                         ("description_ar", 2000), ("description_fr", 2000),
+                         ("severity", 20)):
+            _v = data.get(_f)
+            if _v is not None and (not isinstance(_v, str) or len(_v) > _lim):
+                raise HTTPException(status_code=422,
+                                    detail=f"الحقل {_f} غير صالح أو أطول من الحد ({_lim})")
         cat = {
             "id": str(uuid.uuid4()),
             "code": data.get("code", ""),
@@ -197,6 +217,12 @@ def create_defective_routes(db, get_current_user, get_tenant_admin) -> dict:
                             await db.products.update_one(
                                 {"id": data.product_id}, {"$inc": {stock_field: -data.quantity}},
                                 session=tx_session)
+                        if not math.isfinite(float(item["total_cost"])) or float(item["total_cost"]) > 1e15:
+                            # p601-006: a legacy NaN/absurd product cost used
+                            # to commit the stock deduction + a NaN loss
+                            # expense, then 500 the response (write-then-500).
+                            raise HTTPException(status_code=422,
+                                                detail="تكلفة المنتج الموروثة غير صالحة — يلزم إصلاح البيانات")
                             await _mirror_main_location(product, data.product_id,
                                                         -data.quantity, tx_session)
                         await db.defective_goods.insert_one(item, session=tx_session)
@@ -241,11 +267,15 @@ def create_defective_routes(db, get_current_user, get_tenant_admin) -> dict:
         if severity:
             query["defect_severity"] = severity
         if search:
+            # p601-005: raw search crashed the driver on invalid regex ("[")
+            # — p580-003 doctrine.
+            esc = re.escape(search)
             query["$or"] = [
-                {"defective_number": {"$regex": search, "$options": "i"}},
-                {"product_name": {"$regex": search, "$options": "i"}},
+                {"defective_number": {"$regex": esc, "$options": "i"}},
+                {"product_name": {"$regex": esc, "$options": "i"}},
             ]
-        return await db.defective_goods.find(query, {"_id": 0}).sort("created_at", -1).to_list(500)
+        rows = await db.defective_goods.find(query, {"_id": 0}).sort("created_at", -1).to_list(500)
+        return sanitize_finite_tree(rows)  # p601-005: p580-001 read doctrine
 
     @router.get("/goods/{item_id}")
     async def get_defective_item(item_id: str, user: dict = Depends(get_current_user)):
@@ -254,7 +284,7 @@ def create_defective_routes(db, get_current_user, get_tenant_admin) -> dict:
             raise HTTPException(status_code=404, detail="العنصر غير موجود")
         inspections = await db.defective_inspections.find({"defective_goods_id": item_id}, {"_id": 0}).to_list(20)
         item["inspections"] = inspections
-        return item
+        return sanitize_finite_tree(item)  # p601-005
 
     @router.put("/goods/{item_id}")
     async def update_defective(item_id: str, data: dict, admin: dict = Depends(get_tenant_admin)):
@@ -374,8 +404,16 @@ def create_defective_routes(db, get_current_user, get_tenant_admin) -> dict:
     @router.post("/returns")
     async def create_return(data: SupplierReturnCreate, admin: dict = Depends(get_tenant_admin)):
         _validate_movement_items(data.items)
+        # p601-004: a ghost supplier_id was accepted verbatim (proven: 200
+        # stored) — the return then tracked a nonexistent party (p588-008
+        # ghost-product doctrine).
+        if not await db.suppliers.find_one({"id": data.supplier_id}, {"_id": 0, "id": 1}):
+            raise HTTPException(status_code=404, detail="المورد غير موجود")
         total_qty = sum(i.get("quantity", 0) for i in data.items)
         total_val = sum(i.get("quantity", 0) * i.get("unit_cost", 0) for i in data.items)
+        if not math.isfinite(total_val) or total_val > 1e18:
+            # p601-004: defense in depth — never store a non-finite total.
+            raise HTTPException(status_code=422, detail="إجمالي المرتجع يفيض عن النطاق الآمن")
         ret = {
             "id": str(uuid.uuid4()),
             "return_number": await _next_number("RET", "supplier_returns"),
@@ -402,7 +440,8 @@ def create_defective_routes(db, get_current_user, get_tenant_admin) -> dict:
     @router.get("/returns")
     async def get_returns(status: Optional[str] = None, user: dict = Depends(get_current_user)):
         query = {"status": status} if status else {}
-        return await db.supplier_returns.find(query, {"_id": 0}).sort("created_at", -1).to_list(200)
+        rows = await db.supplier_returns.find(query, {"_id": 0}).sort("created_at", -1).to_list(200)
+        return sanitize_finite_tree(rows)  # p601-005
 
     @router.put("/returns/{return_id}")
     async def update_return(return_id: str, data: dict, admin: dict = Depends(get_tenant_admin)):
@@ -422,6 +461,10 @@ def create_defective_routes(db, get_current_user, get_tenant_admin) -> dict:
                     or not math.isfinite(float(rv)) or float(rv) < 0):
                 raise HTTPException(status_code=422,
                                     detail="مبلغ الاسترداد يجب أن يكون رقمًا منتهيًا لا يقل عن صفر")
+            if float(rv) > 1_000_000_000_000:
+                # p601-006: ceiling (P600-001 doctrine).
+                raise HTTPException(status_code=422,
+                                    detail="مبلغ الاسترداد يتجاوز الحد الأقصى المسموح")
         if "status" in data and not isinstance(data["status"], str):
             raise HTTPException(status_code=422, detail="الحالة يجب أن تكون نصًا")
         data = {k: v for k, v in data.items()
@@ -441,7 +484,7 @@ def create_defective_routes(db, get_current_user, get_tenant_admin) -> dict:
 
     @router.get("/returns/{return_id}/tracking")
     async def get_return_tracking(return_id: str, user: dict = Depends(get_current_user)):
-        return await db.return_tracking.find({"return_request_id": return_id}, {"_id": 0}).sort("event_date", -1).to_list(50)
+        return sanitize_finite_tree(await db.return_tracking.find({"return_request_id": return_id}, {"_id": 0}).sort("event_date", -1).to_list(50))  # p601-005
 
     # ── Disposals ──
     @router.post("/disposals")
@@ -449,6 +492,9 @@ def create_defective_routes(db, get_current_user, get_tenant_admin) -> dict:
         _validate_movement_items(data.items)
         total_qty = sum(i.get("quantity", 0) for i in data.items)
         total_val = sum(i.get("quantity", 0) * i.get("unit_cost", 0) for i in data.items)
+        if not math.isfinite(total_val) or total_val > 1e18:
+            # p601-004: defense in depth — never store a non-finite total.
+            raise HTTPException(status_code=422, detail="إجمالي التلف يفيض عن النطاق الآمن")
         disp = {
             "id": str(uuid.uuid4()),
             "disposal_number": await _next_number("DSP", "disposal_records"),
@@ -465,7 +511,7 @@ def create_defective_routes(db, get_current_user, get_tenant_admin) -> dict:
 
     @router.get("/disposals")
     async def get_disposals(user: dict = Depends(get_current_user)):
-        return await db.disposal_records.find({}, {"_id": 0}).sort("created_at", -1).to_list(200)
+        return sanitize_finite_tree(await db.disposal_records.find({}, {"_id": 0}).sort("created_at", -1).to_list(200))  # p601-005
 
     # ── Stats ──
     @router.get("/stats")

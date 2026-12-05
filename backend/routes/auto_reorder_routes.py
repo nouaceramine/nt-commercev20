@@ -55,9 +55,10 @@ class GenerateItem(BaseModel):
 
 
 class GenerateIn(BaseModel):
-    supplier_id: str = Field(min_length=1)
+    supplier_id: str = Field(min_length=1, max_length=64)
     items: List[GenerateItem] = Field(min_length=1, max_length=500)
-    notes: str = ""
+    # p601-007: 1MB notes were stored verbatim (P580-004 doctrine).
+    notes: str = Field(default="", max_length=1000)
 
 
 def create_auto_reorder_routes(db, get_current_user, get_tenant_admin, require_tenant):
@@ -143,6 +144,11 @@ def create_auto_reorder_routes(db, get_current_user, get_tenant_admin, require_t
             g = groups.setdefault(sid or "_none", {
                 "supplier_id": sid, "supplier_name": sname, "items": [], "total": 0.0,
             })
+            line_total = round(qty * unit_price, 2)
+            if not math.isfinite(line_total):
+                # p601-007: a legacy absurd price (1e308) must not blind the
+                # decision rail — clamp the line, keep the suggestion.
+                unit_price, line_total = 0.0, 0.0
             g["items"].append({
                 "product_id": p["id"],
                 "product_name": p.get("name") or p.get("name_en") or "",
@@ -151,9 +157,9 @@ def create_auto_reorder_routes(db, get_current_user, get_tenant_admin, require_t
                 "threshold": threshold,
                 "suggested_qty": qty,
                 "unit_price": unit_price,
-                "line_total": round(qty * unit_price, 2),
+                "line_total": line_total,
             })
-            g["total"] = round(g["total"] + qty * unit_price, 2)
+            g["total"] = round(g["total"] + line_total, 2)
         out = sorted(groups.values(), key=lambda g: -g["total"])
         return {
             "enabled": settings["enabled"],
@@ -184,17 +190,27 @@ def create_auto_reorder_routes(db, get_current_user, get_tenant_admin, require_t
                 skipped.append({"product_id": pid, "reason": "موجود في مسودة طلب تلقائي مفتوحة"})
                 continue
             unit_price = finite_or_zero(p.get("purchase_price"))  # P576
+            line_total = round(qty * unit_price, 2)
+            if not math.isfinite(line_total) or line_total > 1e15:
+                # p601-007: a legacy absurd purchase_price (1e308) overflowed
+                # the draft total to inf — write-then-500 (proven on staging).
+                skipped.append({"product_id": pid,
+                                "reason": "سعر شراء المنتج خارج النطاق الآمن — راجع البيانات"})
+                continue
             items.append({
                 "product_id": pid,
                 "product_name": p.get("name") or p.get("name_en") or "",
                 "quantity": int(qty),
                 "unit_price": unit_price,
-                "total": round(qty * unit_price, 2),
+                "total": line_total,
                 "update_product_prices": False,
             })
         if not items:
             raise HTTPException(status_code=409, detail="لا توجد أصناف صالحة للطلب")
         total = round(sum(i["total"] for i in items), 2)
+        if not math.isfinite(total) or total > 1e15:
+            # p601-007: defense in depth — never store a non-finite total.
+            raise HTTPException(status_code=422, detail="إجمالي الطلب يفيض عن النطاق الآمن")
         if total <= 0:
             raise HTTPException(status_code=422, detail="إجمالي الطلب يجب أن يكون أكبر من صفر — حدّث أسعار الشراء")
         # invoice number — same counter pattern as purchases_routes

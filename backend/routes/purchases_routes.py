@@ -608,6 +608,11 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
         # reversal — raising aborts the transaction and restores the claim.
         if not _doc_money_finite(purchase_doc):
             raise HTTPException(status_code=409, detail=NON_FINITE_DOC_DETAIL)
+        # p601-001: the p580-002 wall guarded the CONFIRM path's items only —
+        # the reversal paths $inc'd raw legacy item quantities into product
+        # stock (proven on staging: NaN quantity -> qty=nan, sc=200).
+        if not _finite_money(*[it.get("quantity") for it in purchase_doc.get("items", []) if isinstance(it, dict)]):
+            raise HTTPException(status_code=409, detail=NON_FINITE_DOC_DETAIL)
         await _apply_purchase_stock(
             purchase_doc.get("items", []), -1, now, sync_prices=False,
             ref=purchase_doc.get("invoice_number", ""), admin_name=admin["name"],
@@ -806,6 +811,11 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
             raise HTTPException(status_code=404, detail="Purchase not found")
         # p580-002: same NaN-spread wall as reopen (delete reverses payments).
         if not _doc_money_finite(purchase):
+            raise HTTPException(status_code=409, detail=NON_FINITE_DOC_DETAIL)
+        # p601-001: same items wall on the delete reversal — a legacy NaN
+        # quantity used to be $inc'd into product stock AFTER the document
+        # was already deleted (proven on staging: qty=nan, doc gone).
+        if not _finite_money(*[it.get("quantity") for it in purchase.get("items", []) if isinstance(it, dict)]):
             raise HTTPException(status_code=409, detail=NON_FINITE_DOC_DETAIL)
         now = datetime.now(timezone.utc).isoformat()
         financial_active = purchase.get("financial_status") == "active" or (

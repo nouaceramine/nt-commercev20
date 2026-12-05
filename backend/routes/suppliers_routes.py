@@ -119,6 +119,23 @@ def create_suppliers_routes(db, get_current_user):
                 status_code=400,
                 detail=f"لا يمكن حذف '{supplier.get('name', '')}': مورد حقيقي له {purchases_count} حركة شراء مسجلة",
             )
+        # p601-008: the guard ignored OPEN commitments — a supplier with a
+        # pending tracking order or pending return was deleted 200 and the
+        # commitments orphaned (proven on staging).
+        open_orders = await db["supplier_goods_orders"].count_documents(
+            {"supplier_id": id, "status": {"$in": ["pending", "confirmed", "shipped"]}})
+        if open_orders:
+            raise HTTPException(
+                status_code=400,
+                detail=f"لا يمكن حذف '{supplier.get('name', '')}': له {open_orders} طلبية توريد مفتوحة",
+            )
+        pending_returns = await db["supplier_returns"].count_documents(
+            {"supplier_id": id, "status": "pending"})
+        if pending_returns:
+            raise HTTPException(
+                status_code=400,
+                detail=f"لا يمكن حذف '{supplier.get('name', '')}': له {pending_returns} مرتجع قيد الانتظار",
+            )
         result = await db["suppliers"].delete_one({"id": id})
         if result.deleted_count == 0:
             # lost a concurrent delete race (parity with delete_customer)

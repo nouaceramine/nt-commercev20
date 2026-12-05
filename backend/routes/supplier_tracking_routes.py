@@ -33,7 +33,8 @@ def create_supplier_tracking_routes(db, get_current_user, get_tenant_admin) -> d
         product_id: str
         # p572-005: NaN bypassed `< 0` and was stored (500 on the response
         # after commit); Inf likewise. Finite walls at the schema.
-        purchase_price: float = Field(default=0, allow_inf_nan=False)
+        # p601-006: ceiling — 1e308 was stored 201 (P600-001 doctrine).
+        purchase_price: float = Field(default=0, le=1e12, allow_inf_nan=False)
         quality_rating: float = Field(default=5.0, allow_inf_nan=False)
         is_preferred: bool = False
 
@@ -58,6 +59,15 @@ def create_supplier_tracking_routes(db, get_current_user, get_tenant_admin) -> d
                 raise HTTPException(status_code=400, detail="الكمية يجب أن تكون أكبر من صفر")
             if not math.isfinite(price) or price < 0:
                 raise HTTPException(status_code=400, detail="السعر غير صالح")
+            # p601-003: per-field finiteness is not enough — qty=1e308 passed
+            # and the LINE PRODUCT overflowed to inf: total_amount=inf stored
+            # (create: write-then-500; update: silent inf — both proven).
+            if qty > 1_000_000_000:
+                raise HTTPException(status_code=400, detail="الكمية تتجاوز الحد الأقصى المسموح")
+            if price > 1_000_000_000_000:
+                raise HTTPException(status_code=400, detail="السعر يتجاوز الحد الأقصى المسموح")
+            if not math.isfinite(qty * price) or qty * price > 1e15:
+                raise HTTPException(status_code=400, detail="إجمالي البند يفيض عن النطاق الآمن")
 
     def _validate_delivery_date(v):
         # p572-008: regex-shaped but impossible calendar dates (2026-13-45)
@@ -149,6 +159,9 @@ def create_supplier_tracking_routes(db, get_current_user, get_tenant_admin) -> d
         order_number = await next_code(
             db, "supplier_goods_orders", "SPO-", 5, False, field="order_number")
         total = sum(float(i.get("quantity", 0)) * float(i.get("unit_price", 0)) for i in data.items)
+        if not math.isfinite(total) or total > 1e18:
+            # p601-003: defense in depth — never store a non-finite total.
+            raise HTTPException(status_code=422, detail="إجمالي الطلبية يفيض عن النطاق الآمن")
         order = {
             "id": str(uuid.uuid4()),
             "order_number": order_number,
@@ -225,6 +238,9 @@ def create_supplier_tracking_routes(db, get_current_user, get_tenant_admin) -> d
             updates["total_amount"] = sum(
                 float(i.get("quantity", 0)) * float(i.get("unit_price", 0))
                 for i in updates["items"])
+            if not math.isfinite(updates["total_amount"]) or updates["total_amount"] > 1e18:
+                # p601-003: defense in depth — never store a non-finite total.
+                raise HTTPException(status_code=400, detail="إجمالي الطلبية يفيض عن النطاق الآمن")
         updates["updated_at"] = now
 
         if new_status == "received" and current.get("status") != "received":
@@ -266,6 +282,13 @@ def create_supplier_tracking_routes(db, get_current_user, get_tenant_admin) -> d
                                     raise HTTPException(
                                         status_code=400,
                                         detail="بنود الطلبية تحمل قيماً غير منتهية (بيانات موروثة تالفة) — يلزم إصلاح البيانات")
+                                if qty > 1_000_000_000 or uprice > 1_000_000_000_000:
+                                    # p601-003: a legacy absurd-but-finite
+                                    # line used to be applied to stock
+                                    # verbatim (proven: qty 100 -> 1e308).
+                                    raise HTTPException(
+                                        status_code=400,
+                                        detail="بنود الطلبية تحمل قيماً خارج النطاق الآمن (بيانات موروثة تالفة) — يلزم إصلاح البيانات")
                                 if not pid or qty <= 0:
                                     continue
                                 product = await db.products.find_one({"id": pid}, {"_id": 0}, session=_tx)

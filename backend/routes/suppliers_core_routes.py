@@ -24,7 +24,9 @@ def create_suppliers_routes(db, get_current_user, get_tenant_admin, require_tena
         # safe=nan, advance_balance=nan) — the response then 500'd on strict
         # JSON AFTER the commit, and every later advance on that supplier
         # inherited the poison (nan + 100 = nan).
-        amount: float = Field(allow_inf_nan=False)
+        # p601-006: no ceiling — 1e308 debited the box and inflated the
+        # advance mirror (proven on staging: cash 100000 -> -1e308).
+        amount: float = Field(allow_inf_nan=False, le=1e12)
         payment_method: str = "cash"
         notes: str = Field(default="", max_length=1000)  # p580-004
 
