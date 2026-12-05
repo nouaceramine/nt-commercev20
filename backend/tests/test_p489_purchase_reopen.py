@@ -237,7 +237,9 @@ def test_failed_reopen_rolls_back_claim_stock_finance_and_outbox(tenant_info, te
     supplier_before = tenant_db.suppliers.find_one({"id": supplier["id"]}, {"_id": 0})
     cash_before = (tenant_db.cash_boxes.find_one({"id": "cash"}) or {}).get("balance", 0)
     failed = reopen(tenant_h, purchase["id"])
-    assert failed.status_code == 500
+    # p601-001: same fail-closed wall on reopen — 409 with the same
+    # rollback guarantees (was a 500 crash before the wall).
+    assert failed.status_code == 409
     assert tenant_db.purchases.find_one({"id": purchase["id"]}, {"_id": 0}) == purchase_before
     assert tenant_db.products.find_one({"id": product["id"]}, {"_id": 0}) == product_before
     assert tenant_db.suppliers.find_one({"id": supplier["id"]}, {"_id": 0}) == supplier_before

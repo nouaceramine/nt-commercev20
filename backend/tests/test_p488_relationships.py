@@ -442,7 +442,9 @@ def test_failed_purchase_delete_rolls_back_document_and_reversals(tenant_h, tena
     supplier_before = tenant_db.suppliers.find_one({"id": supplier["id"]}, {"_id": 0})
     cash_before = (tenant_db.cash_boxes.find_one({"id": "cash"}) or {}).get("balance", 0)
     failed = requests.delete(f"{BASE_URL}/purchases/{purchase['id']}", headers=tenant_h, timeout=30)
-    assert failed.status_code == 500
+    # p601-001: the reversal paths now fail CLOSED on legacy-poisoned item
+    # quantities (409, same rollback guarantees) instead of crashing 500.
+    assert failed.status_code == 409
     assert tenant_db.purchases.find_one({"id": purchase["id"]}, {"_id": 0}) == purchase_before
     assert tenant_db.products.find_one({"id": product["id"]}, {"_id": 0}) == product_before
     assert tenant_db.suppliers.find_one({"id": supplier["id"]}, {"_id": 0}) == supplier_before
