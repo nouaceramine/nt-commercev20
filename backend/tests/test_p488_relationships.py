@@ -286,7 +286,10 @@ def test_failed_sale_return_rolls_back_status_and_has_no_effects(tenant_h, tenan
     sale_before = tenant_db.sales.find_one({"id": sale_id}, {"_id": 0})
     product_before = tenant_db.products.find_one({"id": product["id"]}, {"_id": 0})
     failed = requests.post(f"{BASE_URL}/sales/{sale_id}/return", headers=tenant_h, timeout=30)
-    assert failed.status_code == 500
+    # P609-001: fail-closed 409 replaced the bare 500 for legacy-poisoned
+    # stored fields — the invariant this test protects (full rollback, zero
+    # effects) is unchanged and now reached through a clean client error
+    assert failed.status_code == 409
     assert tenant_db.sales.find_one({"id": sale_id}, {"_id": 0}) == sale_before
     assert tenant_db.products.find_one({"id": product["id"]}, {"_id": 0}) == product_before
     assert tenant_db.transactions.count_documents({"reference_id": sale_id}) == 0
