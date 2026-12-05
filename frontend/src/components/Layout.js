@@ -766,6 +766,7 @@ export const Layout = ({ children }) => {
         { path: '/product-families', icon: FolderTree, label: t.productFamilies, subFeature: 'categories' },
         { path: '/inventory-count', icon: ClipboardList, label: language === 'ar' ? 'جرد المخزون' : 'Inventaire', subFeature: 'inventory_count' },
         { path: '/price-history', icon: History, label: language === 'ar' ? 'سجل الأسعار' : 'Historique prix' },
+        { path: '/production', icon: ChefHat, label: language === 'ar' ? 'الوصفات والإنتاج' : 'Recettes & production', featureKey: 'production' },  // p603
       ]
     },
     {
