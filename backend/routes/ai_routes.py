@@ -60,6 +60,11 @@ def _read_remote_image(url: str) -> bytes:
 @router.post("/generate-description")
 async def generate_description(data: dict, admin: dict = Depends(get_tenant_admin)):
     """يولد وصف منتج بالذكاء الاصطناعي"""
+    # p608-005: P590-009 ceiling doctrine — unbounded fields were forwarded
+    # verbatim into the LLM prompt (50KB accepted, measured)
+    for _f in ("name", "category", "features"):
+        if len(str(data.get(_f) or "")) > 4000:
+            raise HTTPException(status_code=400, detail=f"الحقل {_f} أطول من الحد المسموح (4000 حرف)")
     result = await ai_service.generate_product_description(
         name=data.get("name", ""),
         category=data.get("category", ""),
@@ -139,12 +144,19 @@ async def product_images(data: dict, admin: dict = Depends(get_tenant_admin)):
 @router.post("/translate")
 async def translate_text(data: dict, admin: dict = Depends(get_tenant_admin)):
     """يترجم نص إلى الفرنسية"""
+    # p608-005: P590-009 ceiling doctrine (50KB accepted, measured)
+    if len(str(data.get("text") or "")) > 4000:
+        raise HTTPException(status_code=400, detail="النص أطول من الحد المسموح (4000 حرف)")
     result = await ai_service.translate_to_french(text=data.get("text", ""))
     return result
 
 @router.post("/social-post")
 async def generate_social_post(data: dict, admin: dict = Depends(get_tenant_admin)):
     """ينشئ منشوراً لوسائل التواصل"""
+    # p608-005: P590-009 ceiling doctrine (50KB accepted, measured)
+    for _f in ("product_name", "store_name"):
+        if len(str(data.get(_f) or "")) > 4000:
+            raise HTTPException(status_code=400, detail=f"الحقل {_f} أطول من الحد المسموح (4000 حرف)")
     result = await ai_service.generate_social_media_post(
         product_name=data.get("product_name", ""),
         price=data.get("price", 0),

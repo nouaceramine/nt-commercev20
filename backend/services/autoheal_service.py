@@ -15,6 +15,7 @@ Safety rules (from the AutoHeal spec):
 """
 import asyncio
 import hashlib
+import math
 import re
 import logging
 import os
@@ -118,6 +119,17 @@ def _now() -> datetime:
 
 def _iso(dt: datetime) -> str:
     return dt.isoformat()
+
+
+def _fin(v) -> bool:
+    """p608-002: finite-number guard for raw DB values."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _fsum(rows, field) -> float:
+    """p608-002: finite-only sum — a poisoned doc is skipped, never crashes
+    the sweep and never blinds it with nan."""
+    return sum(float(x.get(field)) for x in rows if _fin(x.get(field)))
 
 
 def _sig(module: str, key: str) -> str:
@@ -697,8 +709,14 @@ class AutoHealEngine:
                 ).to_list(5000)
             except Exception:  # noqa: BLE001
                 entries = []
+            # p608-002: raw subtraction outside any try — one TEXT debit
+            # killed the WHOLE advisories sweep for every tenant, and a NaN
+            # debit made its unbalanced entry invisible (nan > 0.01 is False).
+            # A corrupt entry IS an imbalance signal: flag it, never crash
+            # (short-circuit: abs() is only evaluated on two finite numbers).
             bad = [e for e in entries
-                   if abs((e.get("total_debit") or 0) - (e.get("total_credit") or 0)) > 0.01]
+                   if not (_fin(e.get("total_debit")) and _fin(e.get("total_credit")))
+                   or abs(e["total_debit"] - e["total_credit"]) > 0.01]
             if bad:
                 nums = ", ".join(str(e.get("entry_number", "?")) for e in bad[:5])
                 findings.append(self._finding(
@@ -758,8 +776,12 @@ class AutoHealEngine:
                     {"_id": 0, "total": 1}).to_list(10000)
             except Exception:  # noqa: BLE001
                 continue
-            cur_total = sum(float(x.get("total") or 0) for x in cur)
-            prev_total = sum(float(x.get("total") or 0) for x in prev)
+            # p608-002: raw float() sums used to live outside any try — one
+            # TEXT total killed the WHOLE check for every tenant, and a NaN
+            # silently blinded the poisoned tenant's own advisories (finite-only
+            # sums cannot raise — the poisoned doc is skipped, not fatal).
+            cur_total = _fsum(cur, "total")
+            prev_total = _fsum(prev, "total")
 
             # 1) sales drop
             if len(prev) >= 5 and prev_total > 0 and cur_total < prev_total * 0.4:
@@ -778,7 +800,7 @@ class AutoHealEngine:
                     {"_id": 0, "total": 1}).to_list(5000)
             except Exception:  # noqa: BLE001
                 rets = []
-            ret_total = sum(float(x.get("total") or 0) for x in rets)
+            ret_total = _fsum(rets, "total")  # p608-002
             if len(rets) >= 3 and cur_total > 0 and ret_total > cur_total * 0.25:
                 findings.append(self._finding(
                     "Medium", "Subscriber", "sales", f"retspike:{t['id']}",

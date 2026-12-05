@@ -10,6 +10,7 @@ Configured per tenant in store_settings:
 """
 import asyncio
 import logging
+import math
 from datetime import datetime, timezone, timedelta
 
 import httpx
@@ -38,6 +39,17 @@ async def send_telegram(bot_token: str, chat_id: str, text: str) -> tuple[bool, 
         return False, str(exc)[:150]
 
 
+def _ff(v) -> float:
+    """p608-003: finite guard — one poisoned financial row used to kill the
+    tenant's daily summary forever (ValueError on TEXT, ValueError on
+    round(nan)); the summary must always build."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    return f if math.isfinite(f) else 0.0
+
+
 async def build_daily_summary(tdb, day: str) -> str:
     """Arabic summary of `day` (YYYY-MM-DD, Algiers) from the tenant's ecom box."""
     orders = await tdb.ecom_orders.find(
@@ -55,11 +67,11 @@ async def build_daily_summary(tdb, day: str) -> str:
         f = fin_by_id.get(o.get("id")) or {}
         if f.get("status") == "realized":
             delivered_n += 1
-            revenue += float(f.get("revenue") or 0)
-            profit += float(f.get("realized_profit") or 0)
+            revenue += _ff(f.get("revenue"))
+            profit += _ff(f.get("realized_profit"))
         elif f.get("status") == "returned":
             returned_n += 1
-            losses += float(f.get("losses") or 0)
+            losses += _ff(f.get("losses"))
 
     net = round(profit - losses, 2)
     # p102: bleeding traffic sources over the last 30 days (>=5 orders, return rate >= 40%)

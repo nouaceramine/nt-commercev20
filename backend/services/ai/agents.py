@@ -266,24 +266,35 @@ class SmartReporterAgent:
         """Generate Balance Sheet"""
         # Get assets (cash boxes)
         cash_boxes = await self.db.cash_boxes.find({}, {"_id": 0}).to_list(100)
-        total_cash = sum(cb.get("balance", 0) for cb in cash_boxes)
-        
+        # p608-001: one poisoned balance used to nan the whole sheet and 500
+        # the /ai/agents/run response (nan in payload -> strict-JSON ValueError)
+        total_cash = sum(cb["balance"] for cb in cash_boxes
+                         if isinstance(cb.get("balance"), (int, float))
+                         and not isinstance(cb.get("balance"), bool)
+                         and math.isfinite(cb["balance"]))
+
         # Get receivables
         receivables_pipeline = [
+            {"$match": {"balance": {"$gte": -1e15, "$lte": 1e15}}},  # p608-001
             {"$group": {"_id": None, "total": {"$sum": "$balance"}}}
         ]
         receivables = await self.db.customers.aggregate(receivables_pipeline).to_list(1)
         total_receivables = receivables[0]["total"] if receivables else 0
-        
+
         # Get inventory value
         inventory_pipeline = [
+            # p608-001: band BOTH operands before $multiply (NaN qty/price
+            # poisoned the sum; a text operand errored the whole aggregate)
+            {"$match": {"quantity": {"$gte": -1e15, "$lte": 1e15},
+                        "purchase_price": {"$gte": -1e15, "$lte": 1e15}}},
             {"$group": {"_id": None, "total": {"$sum": {"$multiply": ["$quantity", "$purchase_price"]}}}}
         ]
         inventory = await self.db.products.aggregate(inventory_pipeline).to_list(1)
         total_inventory = inventory[0]["total"] if inventory else 0
-        
+
         # Get payables
         payables_pipeline = [
+            {"$match": {"balance": {"$gte": -1e15, "$lte": 1e15}}},  # p608-001
             {"$group": {"_id": None, "total": {"$sum": "$balance"}}}
         ]
         payables = await self.db.suppliers.aggregate(payables_pipeline).to_list(1)
@@ -323,7 +334,8 @@ class SmartReporterAgent:
         """Generate Cash Flow statement"""
         # Operating activities
         sales_cash = await self.db.sales.aggregate([
-            {"$match": {"created_at": {"$gte": start, "$lte": end}, "payment_type": "cash"}},
+            {"$match": {"created_at": {"$gte": start, "$lte": end}, "payment_type": "cash",
+                        "paid_amount": {"$gte": -1e15, "$lte": 1e15}}},  # p608-001
             {"$group": {"_id": None, "total": {"$sum": "$paid_amount"}}}
         ]).to_list(1)
         
@@ -335,7 +347,8 @@ class SmartReporterAgent:
         ]).to_list(1)
         
         purchases_cash = await self.db.purchases.aggregate([
-            {"$match": {"created_at": {"$gte": start, "$lte": end}}},
+            {"$match": {"created_at": {"$gte": start, "$lte": end},
+                        "paid_amount": {"$gte": -1e15, "$lte": 1e15}}},  # p608-001
             {"$group": {"_id": None, "total": {"$sum": "$paid_amount"}}}
         ]).to_list(1)
         

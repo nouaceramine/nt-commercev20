@@ -431,7 +431,14 @@ def create_smart_router(db, main_db, require_tenant, get_tenant_admin, limiter=N
         for s in sales:
             for it in (s.get("items") or []):
                 nm = it.get("name") or it.get("product_name") or "منتج"
-                counter[nm] = counter.get(nm, 0) + float(it.get("quantity") or 1)
+                # p608-004: raw float — a TEXT quantity 500'd the whole report
+                try:
+                    _q = float(it.get("quantity") or 1)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(_q):
+                    continue
+                counter[nm] = counter.get(nm, 0) + _q
         best = max(counter.items(), key=lambda kv: kv[1])[0] if counter else None
 
         parts = [f"صباح الخير! تقرير الأمس ({y0.strftime('%Y-%m-%d')}):"]
@@ -470,6 +477,23 @@ def create_smart_router(db, main_db, require_tenant, get_tenant_admin, limiter=N
             raise HTTPException(status_code=400,
                                 detail=f"لا يمكن الاسترجاع من حالة «{order.get('status')}» — الطلب يجب أن يكون مشحوناً أو مسلّماً")
 
+        # p608-004: parse quantities BEFORE any mutation — a TEXT qty used
+        # to crash AFTER change_order_status (write-then-500: the refund ran,
+        # the audit log was never written, and the client saw a false failure).
+        restocked = []
+        for it in (order.get("items") or []):
+            if not it.get("product_id"):
+                continue
+            try:
+                _q = float(it.get("qty") or it.get("quantity") or 1)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=409,
+                                    detail="بيانات كمية في الطلب تالفة — راجع الطلب يدوياً")
+            if not math.isfinite(_q):
+                raise HTTPException(status_code=409,
+                                    detail="بيانات كمية في الطلب تالفة — راجع الطلب يدوياً")
+            restocked.append({"product_id": it.get("product_id"), "qty": _q})
+
         from services.application.ecom_order_service import change_order_status
         # State machine path: shipped/delivered → refunded (returned == refunded في هذا النظام)
         await change_order_status(db, order["id"], "refunded",
@@ -478,9 +502,6 @@ def create_smart_router(db, main_db, require_tenant, get_tenant_admin, limiter=N
         # (_sync_inventory_on_status_change restores exactly the recorded
         # deductions under an atomic flag claim) — the manual loop that used
         # to live here DOUBLED every restored quantity on each QR scan.
-        restocked = [{"product_id": it.get("product_id"),
-                      "qty": float(it.get("qty") or it.get("quantity") or 1)}
-                     for it in (order.get("items") or []) if it.get("product_id")]
         await db.ecom_returns_log.insert_one({
             "id": str(uuid.uuid4()), "order_id": order["id"], "order_code": order.get("order_code"),
             "tracking": tracking, "restocked": restocked, "by": user.get("id"),
