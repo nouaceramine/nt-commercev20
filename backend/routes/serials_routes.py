@@ -5,6 +5,8 @@ from typing import Optional, List
 from datetime import datetime, timezone
 import uuid
 
+from utils.money import finite_or_zero as _fz, sanitize_finite_tree as _sft
+
 
 class RegisterSerials(BaseModel):
     product_id: str
@@ -66,6 +68,9 @@ def create_serials_routes(db, get_current_user, get_tenant_admin) -> dict:
     def _out(d):
         d = dict(d)
         d.pop("_id", None)
+        # P604: legacy NaN warranty_months strict-JSON 500'd list/lookup.
+        if "warranty_months" in d:
+            d["warranty_months"] = _fz(d.get("warranty_months"))
         return d
 
     @router.get("/product/{product_id}")
@@ -143,7 +148,9 @@ def create_serials_routes(db, get_current_user, get_tenant_admin) -> dict:
         out["product_barcode"] = product.get("barcode") if product else None
         if doc.get("sale_id"):
             sale = await db.sales.find_one({"id": doc["sale_id"]}, {"_id": 0, "invoice_number": 1, "code": 1, "created_at": 1, "customer_name": 1, "total": 1})
-            out["sale"] = sale
+            # P604: embedded sale doc was raw — a legacy NaN total 500'd
+            # the lookup surface.
+            out["sale"] = _sft(sale)
         out.update(warranty_info(doc))  # D1
         out["events"] = doc.get("events", [])
         return out
@@ -207,7 +214,8 @@ def create_serials_routes(db, get_current_user, get_tenant_admin) -> dict:
         if not doc:
             raise HTTPException(status_code=404, detail="غير موجود")
         return {"serial": doc.get("serial"), "status": doc.get("status"),
-                "warranty_months": doc.get("warranty_months"),
+                # P604: legacy NaN warranty_months 500'd the history surface.
+                "warranty_months": _fz(doc.get("warranty_months")),
                 **warranty_info(doc), "events": doc.get("events", [])}
 
     return {"router": router}

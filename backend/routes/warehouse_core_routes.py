@@ -10,6 +10,7 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from config.database import client
 from services.warehouse_stock import adjust_warehouse_stock
+from utils.money import finite_or_zero as _fz, sanitize_finite_tree as _sft
 
 
 def create_warehouse_routes(db, get_current_user, get_tenant_admin, require_tenant) -> dict:
@@ -213,7 +214,13 @@ def create_warehouse_routes(db, get_current_user, get_tenant_admin, require_tena
 
     @router.get("/stock-transfers")
     async def get_stock_transfers(user: dict = Depends(require_permission("warehouses.view"))):
-        return await db.stock_transfers.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
+        _docs = await db.stock_transfers.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
+        # P604: legacy NaN/inf/TEXT quantities in transfer docs strict-JSON
+        # 500'd the whole list — sanitize the three numeric fields.
+        for _t in _docs:
+            for _f in ("quantity", "from_quantity", "to_quantity"):
+                _t[_f] = _fz(_t.get(_f))
+        return _docs
 
     # ── Inventory Sessions ──
     async def _create_inventory_session_impl(s, session):
@@ -251,7 +258,10 @@ def create_warehouse_routes(db, get_current_user, get_tenant_admin, require_tena
 
     @router.get("/inventory-sessions")
     async def get_inventory_sessions(user: dict = Depends(require_permission("warehouses.view"))):
-        return await db.inventory_sessions.find({}, {"_id": 0}).sort("started_at", -1).to_list(100)
+        _docs = await db.inventory_sessions.find({}, {"_id": 0}).sort("started_at", -1).to_list(100)
+        # P604: legacy NaN counted_items/adjustments strict-JSON 500'd the
+        # sessions list — sanitize the whole doc tree.
+        return [_sft(_d) for _d in _docs]
 
     async def _update_inventory_session_impl(session_id: str, updates: dict, session):
         current = await db.inventory_sessions.find_one({"id": session_id}, session=session)

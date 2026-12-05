@@ -6,7 +6,7 @@ class ProductLotCreate(BaseModel):
     model_config = ConfigDict(extra="ignore")
     lot_number: Optional[str] = ""
     expiry_date: str
-    quantity: float = Field(ge=0, allow_inf_nan=False)
+    quantity: float = Field(ge=0, le=1e12, allow_inf_nan=False)
     alert_days: int = Field(default=30, ge=0, le=3650)
 
     @field_validator("expiry_date")
@@ -25,7 +25,8 @@ class ProductLotCreate(BaseModel):
 class ProductSupplierLinkCreate(BaseModel):
     model_config = ConfigDict(extra="ignore")
     supplier_id: str = Field(min_length=1)
-    purchase_price: float = Field(default=0, ge=0, allow_inf_nan=False)
+    purchase_price: float = Field(default=0, ge=0, le=1e12,
+                                  allow_inf_nan=False)
     is_default: bool = False
 
     @field_validator("supplier_id")
@@ -40,7 +41,8 @@ class ProductSupplierLinkCreate(BaseModel):
 class ProductSupplierLinkUpdate(BaseModel):
     model_config = ConfigDict(extra="ignore")
     supplier_id: Optional[str] = None
-    purchase_price: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    purchase_price: Optional[float] = Field(default=None, ge=0, le=1e12,
+                                            allow_inf_nan=False)
     is_default: Optional[bool] = None
 
     @field_validator("supplier_id")
@@ -134,6 +136,10 @@ class ProductCreate(BaseModel):
         import math
         if v is not None and (not math.isfinite(v) or v < 0):
             raise ValueError('السعر يجب أن يكون رقمًا منتهيًا يساوي صفر أو أكثر')
+        # P604: money ceiling (P603-005 doctrine) — 1e308 passes
+        # finite+ge0 and was stored verbatim, seeding saturation.
+        if v is not None and v > 1e12:
+            raise ValueError('السعر يتجاوز السقف المسموح')
         return v or 0
     
     @field_validator('images')
@@ -149,6 +155,10 @@ class ProductCreate(BaseModel):
         import math
         if v is not None and (not math.isfinite(v) or v < 0):
             raise ValueError('الكمية يجب أن تكون رقمًا منتهيًا يساوي صفر أو أكثر')
+        # P604: quantity ceiling — 1e308 passed finite+ge0 and was
+        # committed into products.quantity / warehouse rows.
+        if v is not None and v > 1e12:
+            raise ValueError('الكمية تتجاوز السقف المسموح')
         return v or 0
 
     # p501: the remaining numeric fields accepted NaN/Inf (stored poison, then
@@ -161,6 +171,9 @@ class ProductCreate(BaseModel):
             raise ValueError('القيمة الرقمية يجب أن تكون منتهية')
         if v is not None and v < 0:
             raise ValueError('القيمة الرقمية يجب أن تساوي صفر أو أكثر')
+        # P604: ceiling on the remaining numeric money fields.
+        if v is not None and v > 1e12:
+            raise ValueError('القيمة الرقمية تتجاوز السقف المسموح')
         return v
 
 class ProductUpdate(BaseModel):
@@ -241,6 +254,10 @@ class ProductUpdate(BaseModel):
         import math
         if v is not None and (not math.isfinite(v) or v < 0):
             raise ValueError('السعر يجب أن يكون رقمًا منتهيًا يساوي صفر أو أكثر')
+        # P604: money ceiling (P603-005 doctrine) — 1e308 passes
+        # finite+ge0 and was stored verbatim, seeding saturation.
+        if v is not None and v > 1e12:
+            raise ValueError('السعر يتجاوز السقف المسموح')
         return v
 
     @field_validator('quantity', 'low_stock_threshold')
@@ -249,6 +266,10 @@ class ProductUpdate(BaseModel):
         import math
         if v is not None and (not math.isfinite(v) or v < 0):
             raise ValueError('الكمية يجب أن تكون رقمًا منتهيًا يساوي صفر أو أكثر')
+        # P604: quantity ceiling — 1e308 passed finite+ge0 and was
+        # committed into products.quantity / warehouse rows.
+        if v is not None and v > 1e12:
+            raise ValueError('الكمية تتجاوز السقف المسموح')
         return v
 
     @field_validator('tariff_a', 'tariff_b', 'tariff_c', 'tariff_d', 'tax_rate',
@@ -260,6 +281,9 @@ class ProductUpdate(BaseModel):
             raise ValueError('القيمة الرقمية يجب أن تكون منتهية')
         if v is not None and v < 0:
             raise ValueError('القيمة الرقمية يجب أن تساوي صفر أو أكثر')
+        # P604: ceiling on the remaining numeric money fields.
+        if v is not None and v > 1e12:
+            raise ValueError('القيمة الرقمية تتجاوز السقف المسموح')
         return v
 
     @field_validator('images')

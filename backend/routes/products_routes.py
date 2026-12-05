@@ -214,7 +214,6 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
             if family is None:
                 raise HTTPException(status_code=400, detail="عائلة المنتجات المحددة غير موجودة")
             family_name = family.get("name_en") or family.get("name") or family.get("name_ar") or ""  # p602: French canonical key
-            family_name_ar = family.get("name_ar") or family.get("name") or ""  # p602
 
         brand_name = ""  # p217
         if p.brand_id:
@@ -1079,6 +1078,10 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
         if not product:
             raise HTTPException(status_code=404, detail="المنتج غير موجود")
         links = await db.product_supplier_links.find({"product_id": product_id}, {"_id": 0}).to_list(100)
+        # P604: read surfaces sanitize legacy poison — a stored NaN
+        # purchase_price strict-JSON 500'd the whole list.
+        for _link in links:
+            _link["purchase_price"] = finite_or_zero(_link.get("purchase_price"))
         return links
 
     @router.post("/{product_id}/suppliers", status_code=201)
@@ -1152,6 +1155,13 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
                         )
                         if not existing:
                             raise HTTPException(status_code=404, detail="الربط غير موجود")
+                        # P604: a legacy poisoned stored price fails CLOSED on
+                        # mutation — the replacement path re-committed the NaN
+                        # into the new _id doc, then crashed the response
+                        # (write-then-500).
+                        _stored_finite_number_or_409(
+                            existing.get("purchase_price", 0),
+                            "سعر الشراء المخزن في رابط المورد")
                         await _lock_product_supplier_links(product_id, tx_session)
                         supplier_id = update_data.get("supplier_id", existing.get("supplier_id"))
                         if "supplier_id" in update_data:
@@ -1178,9 +1188,12 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
                             await db.product_supplier_links.update_one(
                                 {"_id": existing["_id"]}, {"$set": update_data}, session=tx_session,
                             )
-                        return await db.product_supplier_links.find_one(
+                        _res = await db.product_supplier_links.find_one(
                             {"_id": target_mongo_id}, {"_id": 0}, session=tx_session,
                         )
+                        # P604: mutation responses are read surfaces too.
+                        _res["purchase_price"] = finite_or_zero(_res.get("purchase_price"))
+                        return _res
             except DuplicateKeyError:
                 if attempt == 4:
                     raise HTTPException(status_code=409, detail="هذا المورد مرتبط بالمنتج مسبقاً")

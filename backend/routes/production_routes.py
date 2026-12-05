@@ -14,30 +14,31 @@ class Component(BaseModel):
     product_id: str
     # p558: finite+positive — NaN slipped past every `<= 0` comparison guard
     # (nan <= 0 is False) and a negative component made a run INFLATE stock.
-    quantity: float = Field(gt=0, allow_inf_nan=False)  # per one output batch
+    quantity: float = Field(gt=0, le=1e12, allow_inf_nan=False)  # per one output batch
 
 
 class RecipeCreate(BaseModel):
     product_id: str  # output product
     name: str
-    output_qty: float = Field(default=1, gt=0, allow_inf_nan=False)
+    output_qty: float = Field(default=1, gt=0, le=1e12, allow_inf_nan=False)
     components: List[Component]
 
 
 class RecipeUpdate(BaseModel):
     name: Optional[str] = None
-    output_qty: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    output_qty: Optional[float] = Field(default=None, gt=0, le=1e12,
+                                        allow_inf_nan=False)
     components: Optional[List[Component]] = None
 
 
 class RunCreate(BaseModel):
     recipe_id: str
-    batches: float = Field(default=1, gt=0, allow_inf_nan=False)
+    batches: float = Field(default=1, gt=0, le=1e12, allow_inf_nan=False)
 
 
 class WasteCreate(BaseModel):
     product_id: str
-    quantity: float = Field(gt=0, allow_inf_nan=False)
+    quantity: float = Field(gt=0, le=1e12, allow_inf_nan=False)
     reason: Optional[str] = ""
 
 
@@ -104,6 +105,12 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
                 "unit_cost": _stored_finite_or_409(cp.get("purchase_price", 0), "تكلفة المكوّن"),
             })
         unit_cost = sum(c["quantity"] * c["unit_cost"] for c in enriched) / output_qty
+        # P604: fail closed on a SATURATED result — a finite-huge legacy cost
+        # (1e308 passes the per-cost wall) overflows the sum to inf and the
+        # recipe COMMITTED unit_cost=inf (write-then-500).
+        if not math.isfinite(unit_cost):
+            raise HTTPException(status_code=409,
+                                detail="تكلفة الوصفة تجاوزت النطاق المنتهي — راجع أسعار المكوّنات")
         return enriched, round(unit_cost, 2)
 
     # ---------- Recipes ----------
@@ -244,6 +251,11 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
         # refuse them instead of inflating or poisoning stock.
         if not (math.isfinite(output_qty) and output_qty > 0):
             raise HTTPException(status_code=422, detail="كمية إنتاج الوصفة غير صالحة")
+        # P604: output ceiling before $inc (P603 lesson 4) — batches x
+        # output_qty reached 1e15 finite and was committed into the output
+        # product's stock with no wall.
+        if output_qty > 1e12:
+            raise HTTPException(status_code=422, detail="كمية الإنتاج تتجاوز السقف المسموح")
         for c in comp_snap:
             if not (math.isfinite(c["consumed"]) and c["consumed"] > 0):
                 raise HTTPException(
@@ -351,6 +363,12 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
         # one transaction — never let a legacy NaN/TEXT cost commit first.
         unit_cost = _stored_finite_or_409(p.get("purchase_price", 0), "تكلفة المنتج")
         total_cost = round(unit_cost * data.quantity, 2)
+        # P604: fail closed BEFORE the stock claim and the journal entry —
+        # finite-huge legacy cost x quantity saturated to inf and committed
+        # waste_log.total_cost=inf plus an official JE with inf lines.
+        if not math.isfinite(total_cost):
+            raise HTTPException(status_code=409,
+                                detail="تكلفة الهالك تجاوزت النطاق المنتهي — راجع سعر المنتج")
         wid = "wst_" + uuid.uuid4().hex[:12]
         doc = {
             "id": wid,

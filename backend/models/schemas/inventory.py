@@ -97,6 +97,10 @@ def validate_counted_items(value):
             raise ValueError("معرف المنتج في الجرد مطلوب")
         if not math.isfinite(quantity) or quantity < 0:
             raise ValueError("الكمية المجردة يجب أن تكون رقمًا غير سالب ومنتهيًا")
+        # P604: counted ceiling — 1e308 passed finite+ge0 and the close
+        # committed it into products.quantity + the main location row.
+        if quantity > 1e12:
+            raise ValueError("الكمية المجردة تتجاوز السقف المسموح")
     return value
 
 
