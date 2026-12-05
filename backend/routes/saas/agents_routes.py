@@ -168,6 +168,16 @@ async def delete_agent(agent_id: str, admin: dict = Depends(get_super_admin)):
 @router.get("/saas/agents/{agent_id}/transactions")
 async def get_agent_transactions(agent_id: str, admin: dict = Depends(get_super_admin)):
     transactions = await db.saas_agent_transactions.find({"agent_id": agent_id}, {"_id": 0}).sort("created_at", -1).to_list(100)
+    # p610-003: the ADMIN sibling of the P579-001 sanitize-on-read contract.
+    # The agent-facing /saas/agent/transactions and the admin
+    # /saas/agent-withdrawals lists sanitize legacy NaN amounts; this raw
+    # list did not — one legacy NaN blinded the whole per-agent ledger with
+    # a strict-JSON 500 (proven at baseline). Poison is displayed as 0.
+    import math as _math
+    for _t in transactions:
+        _v = _t.get("amount")
+        if isinstance(_v, float) and not _math.isfinite(_v):
+            _t["amount"] = 0
     return transactions
 
 

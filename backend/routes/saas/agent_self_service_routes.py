@@ -155,6 +155,12 @@ async def get_agent_profile(agent: dict = Depends(get_current_agent)):
     if assigned:
         tenants_count = max(tenants_count, len(assigned))
     data = {k: v for k, v in agent.items() if k not in ["_id", "password"]}
+    # p610-002: this surface returned the raw stored agent doc — one legacy
+    # NaN (earnings/commission_fixed/credit_limit) blinded the agent's own
+    # dashboard with a strict-JSON 500 (proven at baseline). Sanitize on
+    # read: the poison is displayed as 0 and the surface stays alive.
+    from utils.money import sanitize_finite_tree
+    data = sanitize_finite_tree(data)
     data["tenants_count"] = tenants_count
     return data
 
@@ -224,6 +230,27 @@ async def agent_create_tenant(tenant: TenantCreate, agent: dict = Depends(get_cu
     plan = await db.saas_plans.find_one({"id": tenant.plan_id}, {"_id": 0})
     if not plan:
         raise HTTPException(status_code=404, detail="الخطة غير موجودة")
+
+    # p610-001: the THIRD sibling of the P597-005 (admin) / P607-004 (public)
+    # stored-poison contract. This path had NO guard: a legacy NaN/Inf/TEXT/
+    # negative plan price or commission_rate (or a poisoned agent
+    # commission_fixed) made the commission amount non-finite, so
+    # _create_agent_commission silently SKIPPED it — the tenant was created
+    # (200) and the agent's earned commission was never written (proven at
+    # baseline: 200 + tenant created + 0 commission rows). Fail CLOSED
+    # before reserve_identity and any write, mirroring the two siblings.
+    _rate = plan.get("commission_rate")
+    _nums = [
+        plan.get("monthly_price", 0) or 0,
+        plan.get("six_month_price", 0) or 0,
+        plan.get("yearly_price", 0) or 0,
+        10.0 if _rate is None else _rate,
+        agent.get("commission_fixed", 0) or 0,
+    ]
+    if any(isinstance(v, bool) or not isinstance(v, (int, float))
+           or not math.isfinite(v) or v < 0 for v in _nums):
+        raise HTTPException(status_code=409,
+                            detail="بيانات الخطة/الوكيل تالفة — راجع الدعم")
 
     now = datetime.now(timezone.utc)
     trial_ends_at = now + timedelta(days=14)

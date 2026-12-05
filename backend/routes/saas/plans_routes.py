@@ -21,7 +21,12 @@ async def get_plans(include_inactive: bool = False):
 @router.get("/saas/plans/public")
 async def get_public_plans():
     plans = await db.saas_plans.find({"is_active": True}, {"_id": 0}).sort("sort_order", 1).to_list(100)
-    return plans
+    # p610-004: the PUBLIC pricing surface returned raw stored docs — one
+    # legacy NaN/Inf price blinded registration pricing for everyone with a
+    # strict-JSON 500 (proven at baseline). Sanitize on read: the poisoned
+    # number is displayed as 0 and the page stays alive (P604-003 doctrine).
+    from utils.money import sanitize_finite_tree
+    return sanitize_finite_tree(plans)
 
 
 @router.get("/saas/plans/{plan_id}", response_model=PlanResponse)
