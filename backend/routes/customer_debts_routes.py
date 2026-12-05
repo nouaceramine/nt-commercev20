@@ -42,10 +42,22 @@ def create_customer_debts_routes(db, get_current_user, get_tenant_admin, require
         customer = await db.customers.find_one({"id": customer_id}, {"_id": 0})
         if not customer:
             raise HTTPException(status_code=404, detail="Customer not found")
-        sales = await db.sales.find({"customer_id": customer_id, "debt_amount": {"$gt": 0}}, {"_id": 0}).sort("created_at", -1).to_list(100)
+        # P609-003/P609-006: align with the summary's P594-004 semantics —
+        # the old debt_amount-only $gt query hid LEGACY remaining-only rows
+        # (the view said "no debt" while /debts/summary counted 800) and never
+        # surfaced TEXT rows ($gt never matches strings); and a RETURNED sale
+        # stayed listed — its effects were already reversed, so collecting it
+        # was P609-006's phantom collection. Per-row debt = max of the finite
+        # readings of both fields (poison -> 0, surface alive).
+        from utils.sale_sanitize import finite_or_zero as _fz
+        sales = await db.sales.find(
+            {"customer_id": customer_id, "status": {"$ne": "returned"},
+             "$or": [{"remaining": {"$gt": 0}}, {"debt_amount": {"$gt": 0}},
+                     {"remaining": {"$type": "string"}}, {"debt_amount": {"$type": "string"}}]},
+            {"_id": 0}).sort("created_at", -1).to_list(100)
         sales = [sanitize_sale_numbers(s) for s in sales]  # P577
         payments = await db.debt_payments.find({"customer_id": customer_id}, {"_id": 0}).sort("created_at", -1).to_list(100)
-        total_debt = sum(s.get("debt_amount", 0) for s in sales)
+        total_debt = sum(max(_fz(s.get("remaining")), _fz(s.get("debt_amount"))) for s in sales)
         return {"customer_id": customer_id, "customer_name": customer.get("name", ""), "total_debt": total_debt, "unpaid_sales": sales, "payment_history": payments}
 
     @router.post("/customers/{customer_id}/debt/pay")

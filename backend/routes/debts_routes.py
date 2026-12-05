@@ -364,11 +364,15 @@ def create_debts_routes(db, get_current_user, get_tenant_admin, require_tenant) 
         debt = await db.debts.find_one({"id": debt_id})
         if not debt:
             raise HTTPException(status_code=404, detail="Debt not found")
-        _rem0 = debt.get("remaining_amount")
-        if not isinstance(_rem0, (int, float)) or not math.isfinite(_rem0):
-            # p587-002: NaN remaining made every guard False — cash moved
-            # while the debt stayed NaN forever
-            raise HTTPException(status_code=409, detail="رصيد الدين تالف (قيمة غير منتهية موروثة) — راجع الدعم لإصلاح البيانات")
+        # P609-005: paid_amount joins the guard — a legacy NaN paid_amount
+        # passed the remaining-only check and was PROPAGATED (nan + 40) and
+        # re-stored by an otherwise-clean payment (probe: 200, paid=nan)
+        for _f in ("remaining_amount", "paid_amount"):
+            _v0 = debt.get(_f)
+            if not isinstance(_v0, (int, float)) or not math.isfinite(_v0):
+                # p587-002: NaN remaining made every guard False — cash moved
+                # while the debt stayed NaN forever
+                raise HTTPException(status_code=409, detail="رصيد الدين تالف (قيمة غير منتهية موروثة) — راجع الدعم لإصلاح البيانات")
         if p.amount > debt["remaining_amount"]:
             raise HTTPException(status_code=400, detail="Payment exceeds remaining")
         payment_id = str(uuid.uuid4())
@@ -397,9 +401,10 @@ def create_debts_routes(db, get_current_user, get_tenant_admin, require_tenant) 
                         debt = await db.debts.find_one({"id": debt_id}, session=_tx)
                         if not debt:
                             raise HTTPException(status_code=404, detail="Debt not found")
-                        _rem = debt.get("remaining_amount")
-                        if not isinstance(_rem, (int, float)) or not math.isfinite(_rem):
-                            raise HTTPException(status_code=409, detail="رصيد الدين تالف (قيمة غير منتهية موروثة) — راجع الدعم لإصلاح البيانات")
+                        for _f in ("remaining_amount", "paid_amount"):  # P609-005
+                            _vr = debt.get(_f)
+                            if not isinstance(_vr, (int, float)) or not math.isfinite(_vr):
+                                raise HTTPException(status_code=409, detail="رصيد الدين تالف (قيمة غير منتهية موروثة) — راجع الدعم لإصلاح البيانات")
                         if p.amount > debt["remaining_amount"]:
                             raise HTTPException(status_code=400, detail="Payment exceeds remaining")
                         new_paid = debt["paid_amount"] + p.amount

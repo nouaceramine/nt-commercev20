@@ -9,6 +9,41 @@ import uuid
 from fastapi import HTTPException
 
 
+def _sale_stored_fields_guard(sale):
+    """P609-001: fail CLOSED on legacy-poisoned stored money/stock fields
+    before any reversal mutation. The PUT path got this wall in P594-002/003
+    and the installment path in P594-006, but return/delete had NONE: a NaN
+    remaining/total was $inc'd straight into the customer mirror (COMMITTED —
+    the whole balance became NaN), a NaN item quantity poisoned the product
+    stock, a NaN paid_amount skipped the box reversal entirely (the money
+    stayed in the drawer after the refund), and any TEXT value raised a bare
+    500 that locked the sale out of return/delete forever."""
+    import math as _m
+
+    def _bad(v):
+        return (not isinstance(v, (int, float)) or isinstance(v, bool)
+                or not _m.isfinite(v))
+
+    for _f in ("total", "paid_amount", "remaining"):
+        if _bad(sale.get(_f, 0)):
+            raise HTTPException(
+                status_code=409,
+                detail="فاتورة بقيم مالية تالفة موروثة — راجع الدعم لإصلاح البيانات")
+    for _it in sale.get("items") or []:
+        if not isinstance(_it, dict):
+            continue
+        for _f in ("quantity", "unit_price", "purchase_price", "total"):
+            if _it.get(_f) is not None and _bad(_it.get(_f)):
+                raise HTTPException(
+                    status_code=409,
+                    detail="فاتورة بقيم مالية تالفة موروثة — راجع الدعم لإصلاح البيانات")
+    for _p in sale.get("payments") or []:
+        if isinstance(_p, dict) and _p.get("amount") is not None and _bad(_p.get("amount")):
+            raise HTTPException(
+                status_code=409,
+                detail="فاتورة بقيم مالية تالفة موروثة — راجع الدعم لإصلاح البيانات")
+
+
 async def generate_invoice_number(db, prefix: str) -> str:
     today = datetime.now(timezone.utc).strftime("%Y%m%d")
     count = await db.counters.find_one_and_update(
@@ -627,6 +662,7 @@ async def _delete_sale_impl(db, sale_id: str, reason: str, user: dict, _tx) -> N
         raise HTTPException(
             status_code=409,
             detail="الفاتورة مُرجعة مسبقاً وأُعيدت آثارها كاملة — لا تُحذف")
+    _sale_stored_fields_guard(sale)  # P609-001: fail closed before any reversal
     # P577-003: an installment sale with OPEN installments must not be
     # deleted — the orphaned rows stayed payable, crediting real cash boxes
     # against a vanished invoice (proven: orphan pay 200, box +100)
@@ -779,6 +815,10 @@ async def _return_sale_impl(db, sale_id: str, user: dict, _tx, reason: str = "")
         if existing:
             raise HTTPException(status_code=409, detail="Sale already returned")
         raise HTTPException(status_code=404, detail="Sale not found")
+
+    # P609-001: poisoned stored fields abort the transaction — the claim
+    # above rolls back with it, so the sale stays exactly as it was
+    _sale_stored_fields_guard(sale)
 
     # p503/M9: the return re-credits the ORIGINAL location for warehouse-tagged
     # sales (mirror of the create-side location deduction).

@@ -5,7 +5,7 @@ Advanced reports, employee sales, peak hours, returns analysis
 from fastapi import APIRouter, Depends, HTTPException, Query
 from typing import Optional
 from datetime import datetime, timezone, timedelta
-from utils.sale_sanitize import sanitize_sale_numbers  # P577
+from utils.sale_sanitize import sanitize_sale_numbers, finite_or_zero  # P577 + P609-002
 
 # p494b: business-hour grouping follows Africa/Algiers (fixed UTC+1, no DST)
 # like every other report in the system (restaurant reports use the same
@@ -44,9 +44,12 @@ def create_advanced_sales_routes(db, get_current_user, get_tenant_admin, require
         sales = [sanitize_sale_numbers(s) for s in sales]  # P577
         if product_id:
             sales = [s for s in sales if any(i.get("product_id") == product_id for i in s.get("items", []))]
-        total_amount = sum(s.get("total", 0) for s in sales)
-        total_paid = sum(s.get("paid_amount", 0) for s in sales)
-        total_discount = sum(s.get("discount", 0) for s in sales)
+        # P609-002: the P577 clamp fixes non-finite FLOATS only — legacy
+        # TEXT slips through (the P594-005 lesson) and used to 500 the whole
+        # report. Coerce at consumption; poison counts 0, the surface lives.
+        total_amount = sum(finite_or_zero(s.get("total")) for s in sales)
+        total_paid = sum(finite_or_zero(s.get("paid_amount")) for s in sales)
+        total_discount = sum(finite_or_zero(s.get("discount")) for s in sales)
         # p564-010: p548-002 doctrine — a legacy row without a purchase_price
         # snapshot falls back to the PRODUCT cost; the old 0.7x heuristic
         # fabricated a 30% margin on every legacy line
@@ -58,22 +61,25 @@ def create_advanced_sales_routes(db, get_current_user, get_tenant_admin, require
                 _pp = i.get("purchase_price")
                 if _pp is None:
                     _pp = _costs.get(i.get("product_id"), 0)
-                total_profit += (i.get("unit_price", 0) - _pp) * i.get("quantity", 1)
+                _iq = i.get("quantity")
+                _iq = 1 if _iq is None else finite_or_zero(_iq)  # missing -> 1 (legacy default)
+                total_profit += (finite_or_zero(i.get("unit_price")) - finite_or_zero(_pp)) * _iq
         by_employee, by_payment, product_sales = {}, {}, {}
         for sale in sales:
             eid = sale.get("employee_id", "unknown")
             by_employee.setdefault(eid, {"employee_id": eid, "name": sale.get("employee_name", "غير محدد"), "count": 0, "total": 0})
             by_employee[eid]["count"] += 1
-            by_employee[eid]["total"] += sale.get("total", 0)
+            by_employee[eid]["total"] += finite_or_zero(sale.get("total"))
             m = sale.get("payment_method", "cash")
             by_payment.setdefault(m, {"count": 0, "total": 0})
             by_payment[m]["count"] += 1
-            by_payment[m]["total"] += sale.get("total", 0)
+            by_payment[m]["total"] += finite_or_zero(sale.get("total"))
             for i in sale.get("items", []):
                 pid = i.get("product_id", "unknown")
                 product_sales.setdefault(pid, {"name": i.get("product_name", "غير محدد"), "quantity": 0, "total": 0})
-                product_sales[pid]["quantity"] += i.get("quantity", 1)
-                product_sales[pid]["total"] += i.get("total", 0)
+                _pq = i.get("quantity")
+                product_sales[pid]["quantity"] += 1 if _pq is None else finite_or_zero(_pq)
+                product_sales[pid]["total"] += finite_or_zero(i.get("total"))
         return {"sales": sales, "statistics": {"total_sales": len(sales), "total_amount": total_amount, "total_paid": total_paid, "total_remaining": total_amount - total_paid, "total_discount": total_discount, "total_profit": total_profit, "average_sale": total_amount / len(sales) if sales else 0}, "by_employee": list(by_employee.values()), "by_payment_method": by_payment, "top_products": sorted(product_sales.values(), key=lambda x: x["total"], reverse=True)[:10]}
 
     @router.get("/employee-report/{employee_id}")
@@ -90,8 +96,8 @@ def create_advanced_sales_routes(db, get_current_user, get_tenant_admin, require
             # p494b: sales made by tenant users (owner/manager) carry their user
             # id; fall back to the users collection so the report still names them
             employee = await db.users.find_one({"id": employee_id}, {"_id": 0, "id": 1, "name": 1, "email": 1, "role": 1})
-        total_amount = sum(s.get("total", 0) for s in sales)
-        total_paid = sum(s.get("paid_amount", 0) for s in sales)
+        total_amount = sum(finite_or_zero(s.get("total")) for s in sales)
+        total_paid = sum(finite_or_zero(s.get("paid_amount")) for s in sales)
         by_hour = {}
         for sale in sales:
             local = _local_dt(sale.get("created_at"))
@@ -100,7 +106,7 @@ def create_advanced_sales_routes(db, get_current_user, get_tenant_admin, require
             hour = f"{local.hour:02d}"
             by_hour.setdefault(hour, {"count": 0, "total": 0})
             by_hour[hour]["count"] += 1
-            by_hour[hour]["total"] += sale.get("total", 0)
+            by_hour[hour]["total"] += finite_or_zero(sale.get("total"))
         return {"employee": employee, "sales": sales, "statistics": {"total_sales": len(sales), "total_amount": total_amount, "total_paid": total_paid, "total_remaining": total_amount - total_paid, "average_sale": total_amount / len(sales) if sales else 0}, "by_hour": by_hour}
 
     @router.get("/peak-hours")
@@ -117,9 +123,9 @@ def create_advanced_sales_routes(db, get_current_user, get_tenant_admin, require
                 continue
             hour = f"{local.hour:02d}"
             by_hour[hour]["count"] += 1
-            by_hour[hour]["total"] += sale.get("total", 0)
+            by_hour[hour]["total"] += finite_or_zero(sale.get("total"))
             by_day[local.weekday()]["count"] += 1
-            by_day[local.weekday()]["total"] += sale.get("total", 0)
+            by_day[local.weekday()]["total"] += finite_or_zero(sale.get("total"))
         return {"by_hour": by_hour, "by_day": list(by_day.values()), "peak_hour": max(by_hour.items(), key=lambda x: x[1]["total"])[0] if by_hour else None, "peak_day": max(by_day.items(), key=lambda x: x[1]["total"])[0] if by_day else None}
 
     @router.get("/returns-report")
@@ -136,8 +142,8 @@ def create_advanced_sales_routes(db, get_current_user, get_tenant_admin, require
             reason = ret.get("return_reason") or "غير محدد"
             by_reason.setdefault(reason, {"count": 0, "total": 0})
             by_reason[reason]["count"] += 1
-            by_reason[reason]["total"] += ret.get("total", 0)
-        return {"returns": returns, "statistics": {"total_returns": len(returns), "total_amount": sum(r.get("total", 0) for r in returns)}, "by_reason": by_reason}
+            by_reason[reason]["total"] += finite_or_zero(ret.get("total"))
+        return {"returns": returns, "statistics": {"total_returns": len(returns), "total_amount": sum(finite_or_zero(r.get("total")) for r in returns)}, "by_reason": by_reason}
 
     @router.get("/{sale_id}/audit-log")
     async def get_sale_audit_log(sale_id: str, admin: dict = Depends(get_tenant_admin)):

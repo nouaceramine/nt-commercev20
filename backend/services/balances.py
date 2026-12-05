@@ -23,7 +23,11 @@ async def customer_debt_aggregates(db, limit: int = 1000):
         # onError/onNull -> 0 INSIDE the $max so the finite legacy field
         # still counts, and clamp the group sum at the exit (poison -> 0,
         # surface alive — the P581 display doctrine).
-        {"$match": {"$or": [{"remaining": {"$gt": 0}}, {"debt_amount": {"$gt": 0}},
+        # P609-006: a RETURNED sale reversed every effect (mirror
+        # decremented) — counting it again was a phantom debt that could be
+        # COLLECTED (real cash, negative mirror, sale resurrected to "paid")
+        {"$match": {"status": {"$ne": "returned"},
+                    "$or": [{"remaining": {"$gt": 0}}, {"debt_amount": {"$gt": 0}},
                             {"remaining": {"$type": "string"}},
                             {"debt_amount": {"$type": "string"}}]}},
         {"$group": {"_id": "$customer_id",
@@ -89,6 +93,7 @@ async def allocate_customer_payment(db, customer_id: str, amount: float, method:
     # before any movement (p587-002 fail-closed doctrine).
     _poisoned = await db.sales.count_documents({
         "customer_id": customer_id,
+        "status": {"$ne": "returned"},  # P609-006: dead rows block nothing
         "$or": [
             {"remaining": {"$in": [float("nan"), float("inf"), float("-inf")]}},
             {"debt_amount": {"$in": [float("nan"), float("inf"), float("-inf")]}},
@@ -103,8 +108,12 @@ async def allocate_customer_payment(db, customer_id: str, amount: float, method:
         raise HTTPException(
             status_code=409,
             detail="صف بيع تالف بقيمة غير صالحة (موروثة) — راجع الدعم لإصلاح البيانات")
+    # P609-006: never settle a RETURNED sale — its remaining is a phantom
+    # (the return already reversed it); the old finder resurrected returned
+    # sales to "paid" while collecting real cash against them
     sales = await db.sales.find(
-        {"customer_id": customer_id, "$or": [{"remaining": {"$gt": 0}}, {"debt_amount": {"$gt": 0}}]},
+        {"customer_id": customer_id, "status": {"$ne": "returned"},
+         "$or": [{"remaining": {"$gt": 0}}, {"debt_amount": {"$gt": 0}}]},
         session=session,
     ).sort("created_at", 1).to_list(100)
     remaining_payment = float(amount)
@@ -139,6 +148,28 @@ async def allocate_supplier_payment(db, supplier_id: str, amount: float, method:
 
     Oldest purchase first. Returns (applied_amount, purchases_updated).
     """
+    # P609-004: the supplier half of the shared settlement service never
+    # got the P594-001 guard — poisoned purchase rows (TEXT/NaN/Inf remaining
+    # or paid_amount) are INVISIBLE to the $gt-0 find below, so the virt-debt
+    # path moved REAL money (box + mirror committed, probe: -900 on a 900
+    # balance with only 100 settled) while the poisoned row stayed open for
+    # a second collection. Fail CLOSED before any movement.
+    _poisoned = await db.purchases.count_documents({
+        "supplier_id": supplier_id,
+        "$or": [
+            {"remaining": {"$in": [float("nan"), float("inf"), float("-inf")]}},
+            {"paid_amount": {"$in": [float("nan"), float("inf"), float("-inf")]}},
+            {"remaining": {"$type": "string"}},
+            {"paid_amount": {"$type": "string"}},
+            {"remaining": {"$type": "object"}},
+            {"paid_amount": {"$type": "object"}},
+            {"remaining": {"$type": "array"}},
+            {"paid_amount": {"$type": "array"}},
+        ]}, session=session)
+    if _poisoned:
+        raise HTTPException(
+            status_code=409,
+            detail="صف شراء تالف بقيمة غير صالحة (موروثة) — راجع الدعم لإصلاح البيانات")
     purchases = await db.purchases.find({"supplier_id": supplier_id, "remaining": {"$gt": 0}}, session=session).sort("created_at", 1).to_list(100)
     remaining_payment = float(amount)
     purchases_updated = []
