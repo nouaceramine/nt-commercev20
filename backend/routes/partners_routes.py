@@ -7,9 +7,12 @@ Distribution is report + record only (no automatic cash movements).
 from fastapi import APIRouter, HTTPException, Depends
 from typing import Optional
 from datetime import datetime, timezone, date, timedelta
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from pymongo.errors import PyMongoError, DuplicateKeyError
+import math
 import uuid
+
+from utils.money import FINITE_BAND, finite_or_zero
 
 
 def create_partners_routes(db, get_current_user, get_tenant_admin) -> APIRouter:
@@ -27,29 +30,52 @@ def create_partners_routes(db, get_current_user, get_tenant_admin) -> APIRouter:
         return await db.partners.find({}, {"_id": 0}).sort("created_at", 1).to_list(500)
 
     def _with_shares(partners):
-        """Attach share_pct (active partners only share the pie)."""
-        total_cap = sum(float(p.get("capital", 0)) for p in partners if p.get("active", True))
+        """Attach share_pct (active partners only share the pie).
+        p600-002: legacy-poisoned capitals read as 0 (finite_or_zero +
+        clamp) so one NaN doc can never blind the whole list again."""
+        def _cap(p):
+            return max(0.0, finite_or_zero(p.get("capital", 0)))
+        total_cap = sum(_cap(p) for p in partners if p.get("active", True))
         out = []
         for p in partners:
-            cap = float(p.get("capital", 0))
+            cap = _cap(p)
             pct = round(cap / total_cap * 100, 4) if (p.get("active", True) and total_cap > 0) else 0.0
-            out.append({**p, "share_pct": pct})
-        return out, total_cap
+            out.append({**p, "capital": cap, "share_pct": pct})
+        return out, round(total_cap, 2)
 
-    async def _due_map(session=None):
-        """partner_id -> profits due = sum(distributions) - sum(profit withdrawals)."""
+    async def _due_map(session=None, strict=False):
+        """partner_id -> profits due = sum(distributions) - sum(withdrawals).
+        p600-003: READs sanitize legacy poison (finite_or_zero); WRITEs pass
+        strict=True and fail closed (409) — booking against an unknowable
+        due is how the old code committed write-then-500 poison."""
+        def _bad(v):
+            return (not isinstance(v, (int, float)) or isinstance(v, bool)
+                    or not math.isfinite(v))
         dues = {}
+        bad = False
         dists = await db.partner_distributions.find(
             {}, {"_id": 0, "shares": 1}, session=session).to_list(1000)
         for d in dists:
             for s in d.get("shares", []):
-                dues[s["partner_id"]] = dues.get(s["partner_id"], 0.0) + float(s.get("amount", 0))
+                amount = s.get("amount", 0)
+                if _bad(amount):
+                    bad = True
+                    amount = 0.0
+                dues[s["partner_id"]] = dues.get(s["partner_id"], 0.0) + float(amount)
         withdrawals = await db.partner_movements.find(
             {"type": "profit_withdrawal"}, {"_id": 0, "partner_id": 1, "amount": 1},
             session=session
         ).to_list(10000)
         for w in withdrawals:
-            dues[w["partner_id"]] = dues.get(w["partner_id"], 0.0) - float(w.get("amount", 0))
+            amount = w.get("amount", 0)
+            if _bad(amount):
+                bad = True
+                amount = 0.0
+            dues[w["partner_id"]] = dues.get(w["partner_id"], 0.0) - float(amount)
+        if strict and bad:
+            raise HTTPException(
+                status_code=409,
+                detail="سجلات مالية موروثة بقيم غير صالحة — راجع الدعم لإصلاح البيانات")
         return dues
 
     def _day_range(start_date: str, end_date: str):
@@ -73,7 +99,8 @@ def create_partners_routes(db, get_current_user, get_tenant_admin) -> APIRouter:
         start_day, _end_day, end_excl = _day_range(start_date, end_date)
         rng = {"$gte": start_day, "$lt": end_excl}
         sales_agg = await db.sales.aggregate([
-            {"$match": {"created_at": rng, "status": {"$ne": "cancelled"}}},
+            {"$match": {"created_at": rng, "status": {"$ne": "cancelled"},
+                        "total": FINITE_BAND}},  # p600-002
             {"$group": {"_id": None, "revenue": {"$sum": "$total"}, "count": {"$sum": 1}}},
         ]).to_list(1)
         revenue = round(float(sales_agg[0]["revenue"]), 2) if sales_agg else 0.0
@@ -82,6 +109,8 @@ def create_partners_routes(db, get_current_user, get_tenant_admin) -> APIRouter:
         cogs_agg = await db.sales.aggregate([
             {"$match": {"created_at": rng, "status": {"$ne": "cancelled"}}},
             {"$unwind": "$items"},
+            {"$match": {"items.purchase_price": FINITE_BAND,
+                        "items.quantity": FINITE_BAND}},  # p600-002
             {"$group": {"_id": None, "cogs": {"$sum": {
                 "$multiply": [
                     {"$ifNull": ["$items.purchase_price", 0]},
@@ -92,7 +121,7 @@ def create_partners_routes(db, get_current_user, get_tenant_admin) -> APIRouter:
         cogs = round(float(cogs_agg[0]["cogs"]), 2) if cogs_agg else 0.0
 
         exp_agg = await db.expenses.aggregate([
-            {"$match": {"date": rng}},
+            {"$match": {"date": rng, "amount": FINITE_BAND}},  # p600-002
             {"$group": {"_id": None, "total": {"$sum": "$amount"}}},
         ]).to_list(1)
         expenses_total = round(float(exp_agg[0]["total"]), 2) if exp_agg else 0.0
@@ -111,15 +140,16 @@ def create_partners_routes(db, get_current_user, get_tenant_admin) -> APIRouter:
     # ---------- partners CRUD ----------
 
     class PartnerCreate(BaseModel):
-        name: str
-        capital: float = 0
-        phone: Optional[str] = ""
-        notes: Optional[str] = ""
+        # p600-001/004: numeric wall + payload ceilings (P592/P599 doctrine)
+        name: str = Field(max_length=200)
+        capital: float = Field(default=0, ge=0, le=1e12, allow_inf_nan=False)
+        phone: Optional[str] = Field(default="", max_length=40)
+        notes: Optional[str] = Field(default="", max_length=2000)
 
     class PartnerUpdate(BaseModel):
-        name: Optional[str] = None
-        phone: Optional[str] = None
-        notes: Optional[str] = None
+        name: Optional[str] = Field(default=None, max_length=200)
+        phone: Optional[str] = Field(default=None, max_length=40)
+        notes: Optional[str] = Field(default=None, max_length=2000)
         active: Optional[bool] = None
 
     @router.get("/partners")
@@ -199,9 +229,9 @@ def create_partners_routes(db, get_current_user, get_tenant_admin) -> APIRouter:
     # ---------- capital movements ----------
 
     class CapitalMove(BaseModel):
-        amount: float
-        direction: str  # in | out
-        notes: Optional[str] = ""
+        amount: float = Field(gt=0, le=1e12, allow_inf_nan=False)
+        direction: str = Field(max_length=8)  # in | out
+        notes: Optional[str] = Field(default="", max_length=2000)
 
     @router.post("/partners/{partner_id}/capital", status_code=201)
     async def capital_move(partner_id: str, body: CapitalMove, admin: dict = Depends(get_tenant_admin)):
@@ -303,9 +333,9 @@ def create_partners_routes(db, get_current_user, get_tenant_admin) -> APIRouter:
     # ---------- distributions ----------
 
     class DistributionCreate(BaseModel):
-        period_start: str
-        period_end: str
-        notes: Optional[str] = ""
+        period_start: str = Field(max_length=40)
+        period_end: str = Field(max_length=40)
+        notes: Optional[str] = Field(default="", max_length=2000)
         force: bool = False
 
     @router.post("/partners/distributions", status_code=201)
@@ -324,8 +354,30 @@ def create_partners_routes(db, get_current_user, get_tenant_admin) -> APIRouter:
                     status_code=409,
                     detail="يوجد توزيع مسجل مسبقاً لنفس الفترة — أعد الإرسال مع force=true للتأكيد",
                 )
+        # p600-003: a distribution is a financial RECORD — never book it
+        # on poisoned period data or a poisoned active partner (fail closed;
+        # the READ path — profit-report — stays sanitized).
+        _rng = {"$gte": start_day, "$lt": _excl}
+        _poison = await db.sales.count_documents(
+            {"created_at": _rng, "status": {"$ne": "cancelled"},
+             "total": {"$exists": True, "$not": FINITE_BAND}})
+        _poison += await db.expenses.count_documents(
+            {"date": _rng, "amount": {"$exists": True, "$not": FINITE_BAND}})
+        if _poison:
+            raise HTTPException(
+                status_code=409,
+                detail="الفترة تحمل سندات موروثة بقيم غير صالحة — راجع الدعم لإصلاح البيانات")
+        _raw = await _all_partners()
+        if any(p.get("active", True) and (
+                not isinstance(p.get("capital", 0), (int, float))
+                or isinstance(p.get("capital"), bool)
+                or not math.isfinite(p.get("capital", 0)))
+               for p in _raw):
+            raise HTTPException(
+                status_code=409,
+                detail="شريك نشط برأس مال غير صالح — راجع البيانات الموروثة")
         profit = await _compute_profit(body.period_start, body.period_end)
-        partners, _ = _with_shares(await _all_partners())
+        partners, _ = _with_shares(_raw)
         active = [p for p in partners if p.get("active", True)]
         if not active:
             raise HTTPException(status_code=400, detail="لا يوجد شركاء نشطون للتوزيع عليهم")
@@ -374,8 +426,8 @@ def create_partners_routes(db, get_current_user, get_tenant_admin) -> APIRouter:
     # ---------- profit withdrawal ----------
 
     class ProfitWithdrawal(BaseModel):
-        amount: float
-        notes: Optional[str] = ""
+        amount: float = Field(gt=0, le=1e12, allow_inf_nan=False)
+        notes: Optional[str] = Field(default="", max_length=2000)
 
     @router.post("/partners/{partner_id}/withdraw-profit", status_code=201)
     async def withdraw_profit(partner_id: str, body: ProfitWithdrawal, admin: dict = Depends(get_tenant_admin)):
@@ -407,7 +459,7 @@ def create_partners_routes(db, get_current_user, get_tenant_admin) -> APIRouter:
                         await db.partners.update_one(
                             {"id": partner_id}, {"$set": {"updated_at": _now()}},
                             session=_tx)
-                        dues = await _due_map(session=_tx)
+                        dues = await _due_map(session=_tx, strict=True)  # p600-003
                         due = round(dues.get(partner_id, 0.0), 2)
                         if amount > due:
                             raise HTTPException(

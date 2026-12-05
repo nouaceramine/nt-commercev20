@@ -20,6 +20,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from utils.ids import new_id
+from utils.money import finite_or_zero, sanitize_finite_tree
+import math
 
 COD_ACCOUNTS = [
     ("534", "المتجر الإلكتروني", "asset"),
@@ -29,14 +31,15 @@ COD_ACCOUNTS = [
 
 
 class BatchCreate(BaseModel):
-    courier: str = ""
-    notes: str = ""
+    # p600-009: payload ceilings (P578-007 class)
+    courier: str = Field(default="", max_length=120)
+    notes: str = Field(default="", max_length=2000)
 
 
 class ReceiveIn(BaseModel):
-    received_amount: float = Field(ge=0, le=1e12)
-    target_box: str = "cash"
-    notes: str = ""
+    received_amount: float = Field(ge=0, le=1e12, allow_inf_nan=False)
+    target_box: str = Field(default="cash", max_length=60)
+    notes: str = Field(default="", max_length=2000)
 
 
 def _now() -> str:
@@ -67,6 +70,14 @@ def create_cod_settlements_routes(db, get_current_user, get_tenant_admin, requir
                 "account_name": acc.get("name_ar") or acc.get("name"),
                 "debit": round(float(debit), 2), "credit": round(float(credit), 2)}
 
+    def _poisoned(v) -> bool:
+        """p600-008: present-and-non-finite (None/missing is legitimate)."""
+        if v is None:
+            return False
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return True
+        return not math.isfinite(v)
+
     # ── Create batch from delivered+unpaid orders ──
     @router.post("", status_code=201)
     async def create_batch(body: BatchCreate, user: dict = Depends(get_tenant_admin)):
@@ -78,9 +89,18 @@ def create_cod_settlements_routes(db, get_current_user, get_tenant_admin, requir
         else:
             q["$or"] = [{"courier": None}, {"courier": ""}]
         candidates = await db.ecom_orders.find(
-            q, {"_id": 0, "id": 1}).to_list(5000)
+            q, {"_id": 0, "id": 1, "total": 1, "shipping_fee": 1}).to_list(5000)
         if not candidates:
             raise HTTPException(status_code=400, detail="لا توجد طلبات مسلَّمة غير محصَّلة لهذا الناقل")
+        # p600-008: fail CLOSED before claiming anything — a poisoned order
+        # total used to be locked into a phantom batch whose stored
+        # expected_amount=NaN then poisoned the receive path (write-then-500)
+        _bad = [o["id"] for o in candidates
+                if _poisoned(o.get("total")) or _poisoned(o.get("shipping_fee"))]
+        if _bad:
+            raise HTTPException(
+                status_code=409,
+                detail="طلبات بقيم موروثة غير صالحة — راجع الدعم لإصلاح البيانات")
         # p502: atomic order claim — lock only orders still unassigned, with the
         # settlement_id-exists filter inside the update itself. The old code
         # found-then-locked without the filter, so two concurrent creates could
@@ -95,7 +115,8 @@ def create_cod_settlements_routes(db, get_current_user, get_tenant_admin, requir
             {"_id": 0, "id": 1, "order_code": 1, "total": 1, "shipping_fee": 1}).to_list(5000)
         if not orders:  # a concurrent batch claimed everything first
             raise HTTPException(status_code=400, detail="لا توجد طلبات مسلَّمة غير محصَّلة لهذا الناقل")
-        expected = round(sum(float(o.get("total") or 0) - float(o.get("shipping_fee") or 0)
+        expected = round(sum(finite_or_zero(o.get("total"))
+                             - finite_or_zero(o.get("shipping_fee"))
                              for o in orders), 2)
         from services.code_generator import next_code
         doc = {
@@ -123,7 +144,9 @@ def create_cod_settlements_routes(db, get_current_user, get_tenant_admin, requir
         if status and status != "all":
             q["status"] = status
         items = await db.cod_settlements.find(q, {"_id": 0}).sort("created_at", -1).to_list(300)
-        open_expected = round(sum(b["expected_amount"] for b in items if b["status"] == "open"), 2)
+        items = [sanitize_finite_tree(b) for b in items]  # p600-008
+        open_expected = round(sum(finite_or_zero(b.get("expected_amount"))
+                                  for b in items if b["status"] == "open"), 2)
         return {"items": items, "open_expected": open_expected}
 
     # ── Detail with orders ──
@@ -136,7 +159,11 @@ def create_cod_settlements_routes(db, get_current_user, get_tenant_admin, requir
             {"id": {"$in": b.get("order_ids", [])}},
             {"_id": 0, "id": 1, "order_code": 1, "customer_name": 1, "total": 1,
              "shipping_fee": 1, "tracking_number": 1, "payment_status": 1}).to_list(5000)
-        return {"batch": b, "orders": orders}
+        # p600-008: never leak raw poison on the read surface
+        orders = [{**o, "total": finite_or_zero(o.get("total")),
+                   "shipping_fee": finite_or_zero(o.get("shipping_fee"))}
+                  for o in orders]
+        return {"batch": sanitize_finite_tree(b), "orders": orders}
 
     # ── Receive the courier payout (money move + journal + order flips) ──
     @router.post("/{batch_id}/receive")
@@ -152,6 +179,17 @@ def create_cod_settlements_routes(db, get_current_user, get_tenant_admin, requir
             if not exists:
                 raise HTTPException(status_code=404, detail="الدفعة غير موجودة")
             raise HTTPException(status_code=400, detail="الدفعة مسوّاة أو ملغاة مسبقاً")
+        # p600-008: the STORED expected is the money rail — a poisoned one
+        # used to $inc NaN into the box and post a NaN journal (write-then-
+        # 500). Fail closed and roll the claim back BEFORE any money moves.
+        _exp = b.get("expected_amount")
+        if _exp is None or _poisoned(_exp):
+            await db.cod_settlements.update_one(
+                {"id": batch_id, "status": "receiving"},
+                {"$set": {"status": "open", "updated_at": _now()}})
+            raise HTTPException(
+                status_code=409,
+                detail="الدفعة تحمل قيمة موروثة غير صالحة — راجع الدعم لإصلاح البيانات")
         box = await db.cash_boxes.find_one({"id": body.target_box})
         if not box or box.get("type") == "ecom":
             await db.cod_settlements.update_one(

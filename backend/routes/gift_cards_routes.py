@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 
 from utils.ids import new_id
 from utils.sale_sanitize import sanitize_gift_card_numbers, finite_or_zero  # P586
+from utils.money import sanitize_finite_tree  # p600-010
 
 CARD_STATUSES = ("active", "depleted", "disabled", "expired")
 TX_TYPES = ("issue", "topup", "redeem", "adjust")
@@ -29,10 +30,10 @@ TX_TYPES = ("issue", "topup", "redeem", "adjust")
 
 class IssueIn(BaseModel):
     balance: float = Field(gt=0, le=10_000_000)
-    customer_id: Optional[str] = None
+    customer_id: Optional[str] = Field(default=None, max_length=64)
     # P586-008: bounded payloads (P585-005 class)
     customer_name: str = Field("", max_length=200)
-    expires_at: Optional[str] = None  # ISO date; None = no expiry
+    expires_at: Optional[str] = Field(default=None, max_length=40)  # ISO date
     notes: str = Field("", max_length=2000)
 
 
@@ -42,13 +43,16 @@ class TopupIn(BaseModel):
 
 
 class RedeemIn(BaseModel):
-    code: str
+    # p600-010: payload ceilings (P585-005 class)
+    code: str = Field(max_length=40)
     amount: float = Field(gt=0, le=10_000_000)
-    sale_id: Optional[str] = None
+    sale_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class AdjustIn(BaseModel):
-    amount: float  # signed; result must stay within [0, 10M]
+    # p600-010: explicit NaN/±inf wall — the bare abs() check caught ±inf
+    # but let NaN slip into a misleading "out of range" 400
+    amount: float = Field(allow_inf_nan=False)  # signed; result in [0, 10M]
     reason: str = Field(min_length=2, max_length=300)
 
 
@@ -186,7 +190,8 @@ def create_gift_cards_routes(db, get_current_user, get_tenant_admin, require_ten
     async def card_transactions(card_id: str, user: dict = Depends(require_tenant)):
         txs = await db.gift_card_transactions.find({"card_id": card_id}, {"_id": 0}) \
             .sort("created_at", -1).to_list(200)
-        return {"items": txs}
+        # p600-010: clamp legacy non-finite amounts on the read surface too
+        return {"items": [sanitize_finite_tree(t) for t in txs]}
 
     # ── Top up ──
     @router.post("/{card_id}/topup")

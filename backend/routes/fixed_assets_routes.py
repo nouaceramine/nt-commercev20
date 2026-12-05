@@ -21,6 +21,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from utils.ids import new_id
+from utils.money import finite_or_zero, sanitize_finite_tree
+import math
 
 ASSET_ACCOUNTS = [
     ("340", "الأصول الثابتة", "asset"),
@@ -31,26 +33,27 @@ ASSET_ACCOUNTS = [
 
 
 class AssetCreate(BaseModel):
+    # p600-007: payload ceilings + explicit NaN/±inf walls (P578-007 class)
     name: str = Field(min_length=2, max_length=200)
-    category: str = "general"
-    purchase_date: str  # YYYY-MM-DD
-    cost: float = Field(gt=0, le=1e12)
-    salvage_value: float = Field(default=0, ge=0)
+    category: str = Field(default="general", max_length=100)
+    purchase_date: str = Field(max_length=10)  # YYYY-MM-DD
+    cost: float = Field(gt=0, le=1e12, allow_inf_nan=False)
+    salvage_value: float = Field(default=0, ge=0, le=1e12, allow_inf_nan=False)
     useful_life_months: int = Field(gt=0, le=600)
-    payment_method: str = "cash"   # cash box id, or "credit" for supplier credit
-    supplier_id: Optional[str] = None
-    notes: str = ""
+    payment_method: str = Field(default="cash", max_length=60)   # cash box id, or "credit"
+    supplier_id: Optional[str] = Field(default=None, max_length=64)
+    notes: str = Field(default="", max_length=2000)
 
 
 class DisposeIn(BaseModel):
-    sale_amount: float = Field(default=0, ge=0, le=1e12)
-    payment_method: str = "cash"
-    disposal_date: Optional[str] = None
-    notes: str = ""
+    sale_amount: float = Field(default=0, ge=0, le=1e12, allow_inf_nan=False)
+    payment_method: str = Field(default="cash", max_length=60)
+    disposal_date: Optional[str] = Field(default=None, max_length=10)
+    notes: str = Field(default="", max_length=2000)
 
 
 class DepRunIn(BaseModel):
-    period: str  # YYYY-MM
+    period: str = Field(max_length=7)  # YYYY-MM
 
 
 def _now() -> datetime:
@@ -110,6 +113,25 @@ def create_fixed_assets_routes(db, get_current_user, get_tenant_admin, require_t
         return monthly_depreciation(asset["cost"], asset.get("salvage_value") or 0,
                                     asset["useful_life_months"])
 
+    def _poisoned(v) -> bool:
+        """p600-006: present-and-non-finite (None/missing is legitimate)."""
+        if v is None:
+            return False
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return True
+        return not math.isfinite(v)
+
+    async def _fiscal_guard(date_str: str):
+        """p600-005: the p209 fiscal-year lock (P587-001 doctrine) — this
+        module posts via _insert_entry DIRECTLY, so every user-supplied
+        journal date must pass the lock HERE, before any write."""
+        from routes.accounting.accounting_routes import _closed_fiscal_years
+        year = (date_str or "")[:4]
+        if year in await _closed_fiscal_years(db):
+            raise HTTPException(
+                status_code=403,
+                detail=f"السنة المالية {year} مقفلة — لا يمكن تسجيل قيد بتاريخ داخلها")
+
     # ── Create (purchase entry) ──
     @router.post("", status_code=201)
     async def create_asset(body: AssetCreate, user: dict = Depends(get_tenant_admin)):
@@ -119,6 +141,7 @@ def create_fixed_assets_routes(db, get_current_user, get_tenant_admin, require_t
             datetime.strptime(body.purchase_date, "%Y-%m-%d")
         except ValueError:
             raise HTTPException(status_code=400, detail="تاريخ الشراء بصيغة YYYY-MM-DD")
+        await _fiscal_guard(body.purchase_date)  # p600-005 — before any write
         accs = await _ensure_accounts()
         if body.payment_method == "credit":
             from services.accounting_auto import ensure_accounts
@@ -167,10 +190,14 @@ def create_fixed_assets_routes(db, get_current_user, get_tenant_admin, require_t
         if status and status != "all":
             query["status"] = status
         items = await db.fixed_assets.find(query, {"_id": 0}).sort("created_at", -1).to_list(500)
+        # p600-006: legacy-poisoned numbers read as 0 — one NaN cost must
+        # never blind the register again (P575-001 read-sanitize doctrine)
+        items = [sanitize_finite_tree(a) for a in items]
         for a in items:
-            a["book_value"] = round(a["cost"] - a.get("accumulated", 0), 2)
-        total_cost = round(sum(a["cost"] for a in items), 2)
-        total_accum = round(sum(a.get("accumulated", 0) for a in items), 2)
+            a["book_value"] = round(finite_or_zero(a.get("cost"))
+                                    - finite_or_zero(a.get("accumulated")), 2)
+        total_cost = round(sum(finite_or_zero(a.get("cost")) for a in items), 2)
+        total_accum = round(sum(finite_or_zero(a.get("accumulated")) for a in items), 2)
         return {"items": items, "summary": {
             "total_cost": total_cost, "total_accumulated": total_accum,
             "net_book_value": round(total_cost - total_accum, 2),
@@ -185,10 +212,15 @@ def create_fixed_assets_routes(db, get_current_user, get_tenant_admin, require_t
             raise HTTPException(status_code=404, detail="الأصل غير موجود")
         rows = await db.depreciation_records.find({"asset_id": asset_id}, {"_id": 0}) \
             .sort("period", 1).to_list(600)
-        remaining = round(a["cost"] - a.get("salvage_value", 0) - a.get("accumulated", 0), 2)
-        remaining_months = 0 if a["monthly_depreciation"] <= 0 else \
-            int((remaining + a["monthly_depreciation"] - 0.01) // a["monthly_depreciation"])
-        return {"asset": a, "book_value": round(a["cost"] - a.get("accumulated", 0), 2),
+        a = sanitize_finite_tree(a)  # p600-006
+        rows = [sanitize_finite_tree(r) for r in rows]
+        _cost = finite_or_zero(a.get("cost"))
+        _accum = finite_or_zero(a.get("accumulated"))
+        _monthly = finite_or_zero(a.get("monthly_depreciation"))
+        remaining = round(_cost - finite_or_zero(a.get("salvage_value")) - _accum, 2)
+        remaining_months = 0 if _monthly <= 0 else \
+            int((remaining + _monthly - 0.01) // _monthly)
+        return {"asset": a, "book_value": round(_cost - _accum, 2),
                 "records": rows, "remaining_to_depreciate": max(0.0, remaining),
                 "remaining_months": max(0, remaining_months)}
 
@@ -199,8 +231,21 @@ def create_fixed_assets_routes(db, get_current_user, get_tenant_admin, require_t
             datetime.strptime(body.period + "-01", "%Y-%m-%d")
         except ValueError:
             raise HTTPException(status_code=400, detail="الفترة بصيغة YYYY-MM")
+        await _fiscal_guard(body.period + "-01")  # p600-005 — before any write
         accs = await _ensure_accounts()
         assets = await db.fixed_assets.find({"status": "active"}).to_list(1000)
+        # p600-006: fail CLOSED before the first journal line when an active
+        # asset carries legacy-poisoned numbers — the old code silently
+        # posted depreciation for NaN-cost assets.
+        _bad = [str(a.get("name") or a.get("id")) for a in assets
+                if any(_poisoned(a.get(k)) for k in
+                       ("cost", "salvage_value", "accumulated",
+                        "monthly_depreciation"))]
+        if _bad:
+            raise HTTPException(
+                status_code=409,
+                detail="أصول بقيم موروثة غير صالحة: " + "، ".join(_bad[:5])
+                       + " — راجع الدعم لإصلاح البيانات")
         posted, skipped, fully_done, done_assets = 0, 0, 0, []
         for a in assets:
             monthly = a.get("monthly_depreciation") or _monthly(a)
@@ -258,6 +303,15 @@ def create_fixed_assets_routes(db, get_current_user, get_tenant_admin, require_t
         try:
             accs = await _ensure_accounts()
             date = body.disposal_date or _now().strftime("%Y-%m-%d")
+            # p600-005/006: fiscal lock + poison guard INSIDE the claim —
+            # the except below rolls the status back to active on raise,
+            # and no journal/box write has happened yet
+            await _fiscal_guard(date)
+            if any(_poisoned(a.get(k))
+                   for k in ("cost", "accumulated", "salvage_value")):
+                raise HTTPException(
+                    status_code=409,
+                    detail="الأصل يحمل قيماً موروثة غير صالحة — راجع الدعم لإصلاح البيانات")
             cost = round(a["cost"], 2)
             accum = round(a.get("accumulated", 0), 2)
             book_value = round(cost - accum, 2)
