@@ -1,6 +1,8 @@
 # p186: Restaurant mode — tables + kitchen orders (POS adaptation, not a new module)
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from utils.sale_sanitize import finite_or_zero
+from utils.permissions import create_permission_checker
+from pydantic import BaseModel, Field
 from typing import Optional, List
 from datetime import datetime, timezone, timedelta
 import uuid
@@ -8,6 +10,7 @@ import re
 import asyncio  # p494: تراجع قصير في حلقات الادعاء الذري
 import secrets  # p323: rotating QR table tokens
 import logging
+import math
 
 logger = logging.getLogger(__name__)
 
@@ -2953,28 +2956,49 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         return {"date": day.isoformat(), "families": out}
 
     # ---------- p597: برنامج العمال — ملفات، حضور يومي، سلف، تسديدات، مستحقات ----------
+    # p599-002: البرنامج يلتحق بنسيج صلاحيات الموظفين (عقيدة P531/P578) —
+    # الإدمن/المدير/المالك يتجاوزون، البائع يحتفظ بالحضور فقط
+    # (DEFAULT_PERMISSIONS)، والكاشير والطباخ محجوبان عن الأجور والمال.
+    _perm = create_permission_checker(db, get_current_user)
+    _workers_view = _perm("employees.view")
+    _workers_edit = _perm("employees.edit")
+    _workers_att = _perm("employees.attendance")
+
+    # p599-001/005: جدران الأرقام والسقوف (عقيدة P521/P592) — allow_inf_nan
+    # يغلق NaN/±inf عند pydantic (422)، والسقوف النصية تغلق الحمولات الجامحة.
     class WorkerCreate(BaseModel):
-        name: str
-        daily_wage: float
-        role: Optional[str] = ""
-        phone: Optional[str] = ""
+        name: str = Field(max_length=200)
+        daily_wage: float = Field(allow_inf_nan=False)
+        role: Optional[str] = Field(default="", max_length=100)
+        phone: Optional[str] = Field(default="", max_length=50)
 
     class WorkerUpdate(BaseModel):
-        name: Optional[str] = None
-        daily_wage: Optional[float] = None
-        role: Optional[str] = None
-        phone: Optional[str] = None
+        name: Optional[str] = Field(default=None, max_length=200)
+        daily_wage: Optional[float] = Field(default=None, allow_inf_nan=False)
+        role: Optional[str] = Field(default=None, max_length=100)
+        phone: Optional[str] = Field(default=None, max_length=50)
         active: Optional[bool] = None
 
     class AttendanceBody(BaseModel):
-        date: Optional[str] = None
+        date: Optional[str] = Field(default=None, max_length=40)
         present: bool = True
 
     class MoneyBody(BaseModel):
-        amount: float
-        expense_id: Optional[str] = None
-        notes: Optional[str] = ""
-        date: Optional[str] = None
+        amount: float = Field(allow_inf_nan=False)
+        expense_id: Optional[str] = Field(default=None, max_length=100)
+        notes: Optional[str] = Field(default="", max_length=500)
+        date: Optional[str] = Field(default=None, max_length=40)
+
+    def _fnum(v, cap=1e12):
+        """p599-001 (عقيدة P577/P591-004): وثائق ما قبل الجدران قد تحمل
+        NaN/±inf أو قيمًا فوق السقف — القراءة لا يجوز أن تعمي السطح:
+        غير المنتهي يُصفَّر، والفائض عن السقف يُثبَّت عنده."""
+        x = finite_or_zero(v)
+        if x > cap:
+            return cap
+        if x < -cap:
+            return -cap
+        return x
 
     _dz = timezone(timedelta(hours=1))
 
@@ -2985,7 +3009,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         w = await db.workers.find_one({"id": wid}, {"_id": 0})
         if not w:
             raise HTTPException(status_code=404, detail="العامل غير موجود")
-        wage = float(w.get("daily_wage") or 0)
+        wage = _fnum(w.get("daily_wage"))
         att = await db.worker_attendance.find(
             {"worker_id": wid, "present": True}, {"_id": 0, "date": 1}
         ).to_list(5000)
@@ -2993,11 +3017,11 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         adv = await db.worker_advances.find(
             {"worker_id": wid}, {"_id": 0, "amount": 1}
         ).to_list(5000)
-        adv_total = round(sum(float(a.get("amount") or 0) for a in adv), 2)
+        adv_total = round(sum(_fnum(a.get("amount")) for a in adv), 2)
         pays = await db.worker_payouts.find(
             {"worker_id": wid}, {"_id": 0, "amount": 1}
         ).to_list(5000)
-        pay_total = round(sum(float(x.get("amount") or 0) for x in pays), 2)
+        pay_total = round(sum(_fnum(x.get("amount")) for x in pays), 2)
         return {
             "present_days": len(att),
             "wages_accrued": accrued,
@@ -3007,28 +3031,35 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         }
 
     @router.get("/workers")
-    async def list_workers(user: dict = Depends(get_current_user)):
+    async def list_workers(user: dict = Depends(_workers_view)):
         ws = await db.workers.find({}, {"_id": 0}).sort("created_at", 1).to_list(500)
         out = []
         for w in ws:
-            out.append({**w, **await _worker_fin(w["id"])})
+            # p599-001: الحقل الخام نفسه قد يكون مسمومًا (موروث ما قبل الجدران)
+            out.append({**w, "daily_wage": _fnum(w.get("daily_wage")),
+                        **await _worker_fin(w["id"])})
         return {"workers": out}
 
     @router.post("/workers")
     async def create_worker(
-        data: WorkerCreate, user: dict = Depends(get_current_user)
+        data: WorkerCreate, user: dict = Depends(_workers_edit)
     ):
         name = (data.name or "").strip()
         if not name:
             raise HTTPException(status_code=400, detail="اسم العامل مطلوب")
-        if data.daily_wage is None or float(data.daily_wage) <= 0:
+        wage = float(data.daily_wage or 0)
+        if not math.isfinite(wage) or wage <= 0:
             raise HTTPException(
                 status_code=400, detail="الأجرة اليومية يجب أن تكون أكبر من صفر"
+            )
+        if wage > 1e12:  # p599-001: عقيدة السقف (P592-001)
+            raise HTTPException(
+                status_code=400, detail="الأجرة اليومية تتجاوز الحد المسموح"
             )
         doc = {
             "id": str(uuid.uuid4()),
             "name": name,
-            "daily_wage": round(float(data.daily_wage), 2),
+            "daily_wage": round(wage, 2),
             "role": (data.role or "").strip(),
             "phone": (data.phone or "").strip(),
             "active": True,
@@ -3041,17 +3072,22 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
 
     @router.put("/workers/{wid}")
     async def update_worker(
-        wid: str, data: WorkerUpdate, user: dict = Depends(get_current_user)
+        wid: str, data: WorkerUpdate, user: dict = Depends(_workers_edit)
     ):
         upd = {}
         if data.name is not None and data.name.strip():
             upd["name"] = data.name.strip()
         if data.daily_wage is not None:
-            if float(data.daily_wage) <= 0:
+            _w = float(data.daily_wage)
+            if not math.isfinite(_w) or _w <= 0:
                 raise HTTPException(
                     status_code=400, detail="الأجرة اليومية يجب أن تكون أكبر من صفر"
                 )
-            upd["daily_wage"] = round(float(data.daily_wage), 2)
+            if _w > 1e12:  # p599-001
+                raise HTTPException(
+                    status_code=400, detail="الأجرة اليومية تتجاوز الحد المسموح"
+                )
+            upd["daily_wage"] = round(_w, 2)
         if data.role is not None:
             upd["role"] = data.role.strip()
         if data.phone is not None:
@@ -3063,10 +3099,11 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             if res.matched_count != 1:
                 raise HTTPException(status_code=404, detail="العامل غير موجود")
         w = await db.workers.find_one({"id": wid}, {"_id": 0})
-        return {**w, **await _worker_fin(wid)}
+        return {**w, "daily_wage": _fnum(w.get("daily_wage")),
+                **await _worker_fin(wid)}
 
     @router.delete("/workers/{wid}")
-    async def archive_worker(wid: str, user: dict = Depends(get_current_user)):
+    async def archive_worker(wid: str, user: dict = Depends(_workers_edit)):
         res = await db.workers.update_one({"id": wid}, {"$set": {"active": False}})
         if res.matched_count != 1:
             raise HTTPException(status_code=404, detail="العامل غير موجود")
@@ -3074,7 +3111,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
 
     @router.get("/workers-attendance")
     async def workers_attendance(
-        date: Optional[str] = None, user: dict = Depends(get_current_user)
+        date: Optional[str] = None, user: dict = Depends(_workers_view)
     ):
         day = _day_iso(date)
         ws = await db.workers.find(
@@ -3092,10 +3129,19 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
 
     @router.post("/workers/{wid}/attendance")
     async def set_attendance(
-        wid: str, data: AttendanceBody, user: dict = Depends(get_current_user)
+        wid: str, data: AttendanceBody, user: dict = Depends(_workers_att)
     ):
+        # p599-003/004: لا حضور لشبح ولا لعامل مؤرشف — وإلا استمر الاستحقاق
+        # في القسيمة بينما تستثنيه العمليات اليومية (سطحان متناقضان).
+        _w = await db.workers.find_one({"id": wid}, {"_id": 0, "active": 1})
+        if not _w:
+            raise HTTPException(status_code=404, detail="العامل غير موجود")
+        if _w.get("active") is False:
+            raise HTTPException(
+                status_code=400,
+                detail="العامل مؤرشف — أعد تفعيله قبل تسجيل الحضور")
         day = _day_iso(data.date)
-        res = await db.worker_attendance.update_one(
+        await db.worker_attendance.update_one(
             {"worker_id": wid, "date": day},
             {
                 "$set": {
@@ -3115,9 +3161,13 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
     ) -> dict:
         await _worker_fin(wid)  # 404 إن لم يوجد العامل
         amt = float(data.amount or 0)
-        if amt <= 0:
+        if not math.isfinite(amt) or amt <= 0:
             raise HTTPException(
                 status_code=400, detail="المبلغ يجب أن يكون أكبر من صفر"
+            )
+        if amt > 1e12:  # p599-001: عقيدة السقف (P592-007)
+            raise HTTPException(
+                status_code=400, detail="المبلغ يتجاوز الحد المسموح"
             )
         doc = {
             "id": str(uuid.uuid4()),
@@ -3135,22 +3185,22 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
 
     @router.post("/workers/{wid}/advance")
     async def add_advance(
-        wid: str, data: MoneyBody, user: dict = Depends(get_current_user)
+        wid: str, data: MoneyBody, user: dict = Depends(_workers_edit)
     ):
         return await _add_money(wid, data, user, "worker_advances")
 
     @router.post("/workers/{wid}/payout")
     async def add_payout(
-        wid: str, data: MoneyBody, user: dict = Depends(get_current_user)
+        wid: str, data: MoneyBody, user: dict = Depends(_workers_edit)
     ):
         return await _add_money(wid, data, user, "worker_payouts")
 
     @router.get("/workers/{wid}/ledger")
-    async def worker_ledger(wid: str, user: dict = Depends(get_current_user)):
+    async def worker_ledger(wid: str, user: dict = Depends(_workers_view)):
         w = await db.workers.find_one({"id": wid}, {"_id": 0})
         if not w:
             raise HTTPException(status_code=404, detail="العامل غير موجود")
-        wage = float(w.get("daily_wage") or 0)
+        wage = _fnum(w.get("daily_wage"))
         att = await db.worker_attendance.find(
             {"worker_id": wid}, {"_id": 0, "date": 1, "present": 1}
         ).to_list(5000)
@@ -3174,7 +3224,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 "kind": "advance",
                 "date": x.get("date") or "",
                 "present": None,
-                "amount": float(x.get("amount") or 0),
+                "amount": _fnum(x.get("amount")),
                 "notes": x.get("notes") or "",
             })
         for x in pays:
@@ -3182,11 +3232,12 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 "kind": "payout",
                 "date": x.get("date") or "",
                 "present": None,
-                "amount": float(x.get("amount") or 0),
+                "amount": _fnum(x.get("amount")),
                 "notes": x.get("notes") or "",
             })
         rows.sort(key=lambda r: r.get("date") or "", reverse=True)
-        return {"worker": w, "rows": rows, **await _worker_fin(wid)}
+        return {"worker": {**w, "daily_wage": wage}, "rows": rows,
+                **await _worker_fin(wid)}
 
     # ---------- p558: لوحة العمليات اليومية — مدخول/مخروج/صافي اليوم داخل POS المطعم ----------
     @router.get("/daily-ops")
@@ -3247,7 +3298,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             {
                 "worker_id": w["id"],
                 "name": w.get("name") or "",
-                "daily_wage": float(w.get("daily_wage") or 0),
+                "daily_wage": _fnum(w.get("daily_wage")),
             }
             for w in w_docs
         ]
