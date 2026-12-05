@@ -286,7 +286,11 @@ def build_card_stock_router(db, main_db=None, require_tenant=None, get_tenant_ad
 
     @router.get("/cards/purchases")
     async def list_card_purchases(admin: dict = Depends(get_tenant_admin)):
-        return await db.card_purchases.find({}, {"_id": 0}).sort("created_at", -1).to_list(200)
+        rows = await db.card_purchases.find({}, {"_id": 0}).sort("created_at", -1).to_list(200)
+        # p605-008: sanitize on read — one legacy NaN total_cost blinded the
+        # list with a strict-JSON 500 (measured).
+        from utils.money import sanitize_finite_tree as _sft
+        return _sft(rows)
 
     # ============ SELL ============
 

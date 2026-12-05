@@ -69,11 +69,17 @@ def build_sim_offers_router(db, main_db=None, require_tenant=None, get_tenant_ad
         query = {"active": True}
         if operator:
             query["operator"] = operator
-        return await db.sim_offers.find(query, {"_id": 0}).sort("offer_value", 1).to_list(200)
+        rows = await db.sim_offers.find(query, {"_id": 0}).sort("offer_value", 1).to_list(200)
+        # p605-008: sanitize on read — one legacy NaN offer_value blinded the
+        # list with a strict-JSON 500 (measured).
+        from utils.money import sanitize_finite_tree as _sft
+        return _sft(rows)
 
     @router.get("/sim/offers/all")
     async def list_all_offers(admin: dict = Depends(get_tenant_admin)):
-        return await db.sim_offers.find({}, {"_id": 0}).sort([("operator", 1), ("offer_value", 1)]).to_list(500)
+        rows = await db.sim_offers.find({}, {"_id": 0}).sort([("operator", 1), ("offer_value", 1)]).to_list(500)
+        from utils.money import sanitize_finite_tree as _sft  # p605-008
+        return _sft(rows)
 
     @router.post("/sim/offers", status_code=201)
     async def create_offer(payload: SimOfferIn, admin: dict = Depends(get_tenant_admin)):
@@ -130,7 +136,11 @@ def build_sim_offers_router(db, main_db=None, require_tenant=None, get_tenant_ad
 
     @router.get("/sim/activations")
     async def list_activations(user: dict = Depends(require_tenant)):
-        return await db.sim_activations.find({}, {"_id": 0}).sort("created_at", -1).to_list(200)
+        rows = await db.sim_activations.find({}, {"_id": 0}).sort("created_at", -1).to_list(200)
+        # p605-008: sanitize on read — one legacy NaN sale_price blinded the
+        # list with a strict-JSON 500 (measured).
+        from utils.money import sanitize_finite_tree as _sft
+        return _sft(rows)
 
     @router.post("/sim/activations", status_code=201)
     async def create_activation(payload: SimActivationIn, user: dict = Depends(require_tenant)):

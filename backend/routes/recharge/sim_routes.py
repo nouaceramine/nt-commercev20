@@ -212,6 +212,18 @@ def build_sim_router(db, main_db=None, require_tenant=None, get_tenant_admin=Non
                         if total > 0 and not await db.cash_boxes.find_one({"id": payload.payment_method}, {"_id": 1}, session=_tx):
                             raise HTTPException(status_code=404, detail="الصندوق غير موجود")
 
+                        # p605-003: fail closed BEFORE the weighted average when
+                        # the STORED stock/cost is legacy poison (P596-006 parity
+                        # — it never reached this surface). NaN empty_sims used
+                        # to debit the cash box REAL money (-100 measured) while
+                        # the stock stayed NaN: commit-then-500 inside a tx.
+                        for _v, _lbl in ((slot.get("empty_sims", 0), "مخزون الشرائح الفارغة المخزن"),
+                                         (slot.get("sim_unit_cost", 0), "تكلفة الشريحة المخزنة")):
+                            if (isinstance(_v, bool) or not isinstance(_v, (int, float))
+                                    or not math.isfinite(float(_v))):
+                                raise HTTPException(
+                                    status_code=409,
+                                    detail=_lbl + " تالف — راجع الدعم لإصلاح البيانات")
                         old_qty = float(slot.get("empty_sims", 0) or 0)
                         old_cost = float(slot.get("sim_unit_cost", 0) or 0)
                         new_qty = old_qty + qty

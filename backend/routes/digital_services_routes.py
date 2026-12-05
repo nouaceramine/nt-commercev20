@@ -150,6 +150,11 @@ def create_digital_services_routes(db, main_db, get_current_user, get_tenant_adm
                 # p506: NaN passed the old `value < 0` check and poisoned orders.
                 if not math.isfinite(numeric) or numeric < 0:
                     raise HTTPException(status_code=400, detail="السعر غير صالح")
+                # p605-007: ceiling le=1e12 (P604 doctrine) — a finite 1e308
+                # price was stored verbatim (measured 201) and price x qty
+                # overflows to inf at order time.
+                if numeric > 1e12:
+                    raise HTTPException(status_code=400, detail="السعر يتجاوز الحد المسموح")
                 payload[field] = numeric
         if "name" in payload and not (payload["name"] or "").strip():
             raise HTTPException(status_code=400, detail="اسم المنتج مطلوب")
@@ -496,7 +501,10 @@ def create_digital_services_routes(db, main_db, get_current_user, get_tenant_adm
             {"user_id": user.get("id")}, {"_id": 0}
         ).sort("created_at", -1).limit(20).to_list(20)
         wallet.pop("_id", None)
-        return {"wallet": wallet, "transactions": txns}
+        # p605-008: sanitize on read — a raw wallet/ledger with one legacy
+        # NaN blinded this endpoint with a strict-JSON 500 (measured).
+        from utils.money import sanitize_finite_tree as _sft
+        return {"wallet": _sft(wallet), "transactions": _sft(txns)}
 
     @router.post("/wallet/deposit")
     async def wallet_deposit(data: DepositBody, user: dict = Depends(block_cashier)):
@@ -505,7 +513,16 @@ def create_digital_services_routes(db, main_db, get_current_user, get_tenant_adm
         if data.amount > 1e8:
             # p589-005: ceiling — uncapped deposits overflowed the balance to +Inf
             raise HTTPException(status_code=400, detail="المبلغ يتجاوز الحد المسموح")
-        await _get_wallet(user.get("id"))
+        _w = await _get_wallet(user.get("id"))
+        # p605-006: fail CLOSED on a legacy-poisoned stored balance — a NaN
+        # balance used to absorb the $inc (staying NaN), commit a ledger row
+        # with balance_after=NaN, and crash the response (500 after commit,
+        # measured); a TEXT balance crashed the $inc itself (500 measured).
+        _bal = (_w or {}).get("balance", 0)
+        if (isinstance(_bal, bool) or not isinstance(_bal, (int, float))
+                or not math.isfinite(float(_bal))):
+            raise HTTPException(status_code=409,
+                                detail="رصيد المحفظة المخزن تالف — راجع الدعم لإصلاح البيانات")
         # p549-005: atomic read-modify-write — the old read-then-$inc broke the
         # ledger chain (two concurrent deposits both logged before=X/after=X+amt)
         # and one response returned a stale balance.

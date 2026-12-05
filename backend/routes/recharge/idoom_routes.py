@@ -69,7 +69,10 @@ def build_idoom_router(db, main_db, require_tenant, get_tenant_admin):
             query["denomination"] = denomination
         docs = await db.idoom_codes.find(query, {"_id": 0}).sort("created_at", -1).skip(skip).limit(limit).to_list(limit)
         total = await db.idoom_codes.count_documents(query)
-        return {"items": docs, "total": total}
+        # p605-008: sanitize on read — one legacy NaN denomination blinded
+        # the list with a strict-JSON 500 (measured).
+        from utils.money import sanitize_finite_tree as _sft
+        return {"items": _sft(docs), "total": total}
 
     @router.post("/idoom/codes/bulk")
     async def idoom_bulk_upload(file: UploadFile = File(...), admin: dict = Depends(get_tenant_admin)):

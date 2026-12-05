@@ -106,13 +106,36 @@ def create_digital_panel_routes(db, main_db, require_tenant, get_tenant_admin) -
         query = {}
         if category:
             query["category"] = category
-        return await db.digital_services.find(query, {"_id": 0}).sort("created_at", -1).to_list(1000)
+        rows = await db.digital_services.find(query, {"_id": 0}).sort("created_at", -1).to_list(1000)
+        # p605-002: sanitize on read (P604-003 doctrine) — one legacy NaN
+        # duration_months blinded this list with a strict-JSON 500 (measured).
+        from utils.money import sanitize_finite_tree as _sft
+        return _sft(rows)
 
     @router.post("/services", status_code=201)
     async def create_service(payload: dict, user: dict = Depends(block_cashier)):
         name = (payload.get("name") or "").strip()
         if not name:
             raise HTTPException(status_code=400, detail="اسم الخدمة مطلوب")
+        # p605-002: duration_months write wall (P596-003 parity) — it was
+        # stored RAW: NaN committed with a write-then-500 on create, 700
+        # accepted, "abc" accepted; and one NaN doc blinds GET /services
+        # forever (strict-JSON 500, measured).
+        duration = payload.get("duration_months")
+        if duration is not None:
+            try:
+                duration = int(float(duration))
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="مدة الخدمة غير صالحة")
+            if duration < 1 or duration > 600:
+                raise HTTPException(status_code=400,
+                                    detail="مدة الخدمة يجب أن تكون بين 1 و 600 شهر")
+        default_cost = _to_float(payload.get("default_cost"))
+        default_price = _to_float(payload.get("default_price"))
+        # p605-002: sign wall (P563-004 parity) — negative default economics
+        # stored freely (measured: default_cost=-100, default_price=-50 → 201).
+        if default_cost < 0 or default_price < 0:
+            raise HTTPException(status_code=400, detail="القيم السالبة غير مقبولة")
         now = datetime.now(timezone.utc).isoformat()
         doc = {
             "id": str(uuid.uuid4()),
@@ -120,9 +143,9 @@ def create_digital_panel_routes(db, main_db, require_tenant, get_tenant_admin) -
             "category": payload.get("category") or "iptv",  # iptv | recharge | other
             "supplier_name": payload.get("supplier_name") or "",
             "server_name": payload.get("server_name") or "",
-            "duration_months": payload.get("duration_months"),
-            "default_cost": _to_float(payload.get("default_cost")),
-            "default_price": _to_float(payload.get("default_price")),
+            "duration_months": duration,
+            "default_cost": default_cost,
+            "default_price": default_price,
             "notes": payload.get("notes") or "",
             "active": payload.get("active", True),
             "created_at": now,
@@ -209,9 +232,13 @@ def create_digital_panel_routes(db, main_db, require_tenant, get_tenant_admin) -
 
     @router.get("/resellers/{reseller_id}/transactions")
     async def reseller_transactions(reseller_id: str, user: dict = Depends(block_cashier)):
-        return await db.reseller_transactions.find(
+        rows = await db.reseller_transactions.find(
             {"reseller_id": reseller_id}, {"_id": 0}
         ).sort("created_at", -1).to_list(1000)
+        # p605-008: sanitize on read — one legacy NaN amount blinded the
+        # ledger with a strict-JSON 500 (measured).
+        from utils.money import sanitize_finite_tree as _sft
+        return _sft(rows)
 
     @router.post("/resellers/{reseller_id}/balance")
     async def adjust_reseller_balance(reseller_id: str, payload: dict, user: dict = Depends(block_cashier)):
@@ -781,7 +808,11 @@ def create_digital_panel_routes(db, main_db, require_tenant, get_tenant_admin) -
 
     @router.get("/panel-balance/transactions")
     async def panel_balance_transactions(admin: dict = Depends(get_tenant_admin)):
-        return await db.digital_panel_transactions.find({}, {"_id": 0}).sort("created_at", -1).to_list(200)
+        rows = await db.digital_panel_transactions.find({}, {"_id": 0}).sort("created_at", -1).to_list(200)
+        # p605-008: sanitize on read — one legacy NaN amount blinded the
+        # ledger with a strict-JSON 500 (measured).
+        from utils.money import sanitize_finite_tree as _sft
+        return _sft(rows)
 
     # ============================================================
     # Platform catalog (read-only for tenants + purchase)

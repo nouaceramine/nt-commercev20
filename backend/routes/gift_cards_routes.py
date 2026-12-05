@@ -14,6 +14,7 @@ Design decisions (documented):
 """
 from datetime import datetime, timezone
 from typing import Optional
+import math
 import re
 import secrets
 
@@ -107,6 +108,16 @@ def create_gift_cards_routes(db, get_current_user, get_tenant_admin, require_ten
     @router.post("", status_code=201)
     async def issue_card(body: IssueIn, user: dict = Depends(get_tenant_admin)):
         await _ensure_index()
+        # p605-001: strict expiry wall (P596-003 write-side doctrine) — a
+        # free-string expires_at ("not-a-date") was stored verbatim and the
+        # lexicographic compare in _fresh_status made the card IMMORTAL
+        # (measured: 201 stored, /check returns status=active forever).
+        if body.expires_at:
+            try:
+                datetime.fromisoformat(body.expires_at.replace("Z", "+00:00"))
+            except ValueError:
+                raise HTTPException(status_code=400,
+                                    detail="تاريخ انتهاء غير صالح — استخدم صيغة ISO")
         if body.customer_id:
             cust = await db.customers.find_one({"id": body.customer_id}, {"_id": 0, "id": 1, "name": 1})
             if not cust:
@@ -199,6 +210,17 @@ def create_gift_cards_routes(db, get_current_user, get_tenant_admin, require_ten
         # p544: expiry must gate topup too — check/redeem compute the fresh
         # status from expires_at, but the stored status lags, so an expired card
         # still matched the claim filter and accepted money it can never spend.
+        # p605-001: fail CLOSED on a legacy-poisoned stored balance — a NaN
+        # balance used to absorb the $inc (staying NaN), commit a topup ledger
+        # row with balance_after=NaN, and then crash the response (money
+        # accepted against a poisoned ledger — write-then-500 measured).
+        _pre = await db.gift_cards.find_one({"id": card_id}, {"_id": 0, "balance": 1})
+        if _pre is not None:
+            _bal = _pre.get("balance", 0)
+            if (isinstance(_bal, bool) or not isinstance(_bal, (int, float))
+                    or not math.isfinite(float(_bal))):
+                raise HTTPException(status_code=409,
+                                    detail="رصيد البطاقة المخزن تالف — راجع الدعم لإصلاح البيانات")
         card = await db.gift_cards.find_one_and_update(
             {"id": card_id, "status": {"$in": ["active", "depleted"]},
              "$or": [{"expires_at": None}, {"expires_at": {"$exists": False}},

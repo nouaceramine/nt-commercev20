@@ -315,6 +315,10 @@ def create_shipping_loyalty_routes(db, require_tenant, get_tenant_admin, CURRENC
             {"customer_id": customer_id},
             {"_id": 0}
         ).sort("created_at", -1).to_list(50)
+        # p605-008: sanitize on read — one legacy NaN balance_after blinded
+        # the whole customer loyalty read with a strict-JSON 500 (measured).
+        from utils.money import sanitize_finite_tree as _sft
+        transactions = [_sft(t) for t in transactions]
 
         # Get loyalty settings for point value
         settings = await db.loyalty_settings.find_one({"id": "global"}, {"_id": 0})
@@ -337,6 +341,21 @@ def create_shipping_loyalty_routes(db, require_tenant, get_tenant_admin, CURRENC
         # subtracted points without any redeem-style guard.
         if transaction.points <= 0:
             raise HTTPException(status_code=400, detail="قيمة النقاط يجب أن تكون موجبة")
+
+        # p605-004: fail CLOSED on a legacy-poisoned stored balance BEFORE
+        # moving money — a NaN loyalty_points used to absorb the $inc (staying
+        # NaN), commit an earn ledger row with balance_after=NaN, and then
+        # crash the response (write-then-500 measured; TEXT points crashed the
+        # $inc itself, 500 measured).
+        _cust = await db.customers.find_one({"id": transaction.customer_id},
+                                            {"_id": 0, "loyalty_points": 1})
+        if not _cust:
+            raise HTTPException(status_code=404, detail="العميل غير موجود")
+        _pts = _cust.get("loyalty_points", 0)
+        if (isinstance(_pts, bool) or not isinstance(_pts, (int, float))
+                or not math.isfinite(float(_pts))):
+            raise HTTPException(status_code=409,
+                                detail="رصيد نقاط العميل المخزن تالف — راجع الدعم لإصلاح البيانات")
 
         # p515: atomic $inc — the old read-modify-write lost concurrent updates
         # (4 uvicorn workers: N parallel earns could credit fewer points than sold).
@@ -587,10 +606,14 @@ def create_shipping_loyalty_routes(db, require_tenant, get_tenant_admin, CURRENC
     # ── p357: إعادة تنشيط الزبائن الغائبين ──
     class ReactivationSettings(BaseModel):
         enabled: bool = False
-        dormant_days: int = 30
-        cooldown_days: int = 30
+        # p605-005: days ceilings (P596-004 Query-ceiling doctrine) — an
+        # unbounded dormant_days (10**18 measured, stored 200) overflowed
+        # timedelta in run_reactivation into a 500; negatives silently
+        # re-clamped to 7. max_per_run capped against SMS storms.
+        dormant_days: int = Field(30, ge=0, le=3650)
+        cooldown_days: int = Field(30, ge=0, le=3650)
         message: Optional[str] = None
-        max_per_run: int = 50
+        max_per_run: int = Field(50, ge=1, le=10000)
 
     @router.get("/loyalty/reactivation/settings")
     async def get_reactivation_settings(admin: dict = Depends(get_tenant_admin)):
