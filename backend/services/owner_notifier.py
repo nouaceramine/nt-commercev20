@@ -15,6 +15,7 @@ import os
 from datetime import datetime, timezone
 
 from config.database import main_db
+from services.crypto_fields import decrypt_field, encrypt_field  # p612-005
 
 logger = logging.getLogger(__name__)
 
@@ -23,9 +24,12 @@ _DOC_ID = "owner_notifications"
 
 async def get_owner_notification_settings() -> dict:
     doc = await main_db.platform_settings.find_one({"_id": _DOC_ID}, {"_id": 0}) or {}
+    # p612-005: the token is encrypted at rest (the p272 sibling gap — it was
+    # stored PLAINTEXT while alert_settings/email_settings encrypt). Legacy
+    # plaintext passes decrypt_field through untouched (back-compat).
     return {
         "email": doc.get("email") or os.environ.get("OWNER_EMAIL", ""),
-        "telegram_bot_token": doc.get("telegram_bot_token") or os.environ.get("TELEGRAM_BOT_TOKEN", ""),
+        "telegram_bot_token": decrypt_field(doc.get("telegram_bot_token", "")) or os.environ.get("TELEGRAM_BOT_TOKEN", ""),
         "telegram_chat_id": doc.get("telegram_chat_id") or os.environ.get("TELEGRAM_CHAT_ID", ""),
         "on_error": doc.get("on_error", True),
         "on_fixed": doc.get("on_fixed", True),
@@ -33,8 +37,30 @@ async def get_owner_notification_settings() -> dict:
 
 
 async def save_owner_notification_settings(data: dict) -> dict:
-    allowed = {"email", "telegram_bot_token", "telegram_chat_id", "on_error", "on_fixed"}
-    clean = {k: v for k, v in data.items() if k in allowed}
+    # p612-005: type walls before any write — an email LIST and an
+    # on_error="no" string (truthy, defeats the toggle) were stored verbatim
+    # (measured). The token is encrypted at rest (p272 doctrine).
+    from fastapi import HTTPException
+    clean = {}
+    for k, v in data.items():
+        if k not in ("email", "telegram_bot_token", "telegram_chat_id", "on_error", "on_fixed"):
+            continue
+        if k in ("on_error", "on_fixed"):
+            if not isinstance(v, bool):
+                raise HTTPException(status_code=400, detail="قيمة المفتاح يجب أن تكون منطقية (true/false)")
+            clean[k] = v
+        elif k == "email":
+            if not isinstance(v, str) or len(v) > 254 or (v.strip() and "@" not in v):
+                raise HTTPException(status_code=400, detail="بريد المالك غير صالح")
+            clean[k] = v.strip()
+        elif k == "telegram_chat_id":
+            if not isinstance(v, str) or len(v.strip()) > 64:
+                raise HTTPException(status_code=400, detail="معرّف المحادثة غير صالح")
+            clean[k] = v.strip()
+        else:  # telegram_bot_token
+            if not isinstance(v, str) or len(v.strip()) > 256:
+                raise HTTPException(status_code=400, detail="توكن البوت غير صالح")
+            clean[k] = encrypt_field(v.strip()) if v.strip() else ""
     await main_db.platform_settings.update_one(
         {"_id": _DOC_ID}, {"$set": clean}, upsert=True
     )

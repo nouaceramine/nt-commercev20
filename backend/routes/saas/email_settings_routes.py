@@ -65,7 +65,17 @@ async def update_email_settings(body: dict, admin: dict = Depends(get_super_admi
             val = body[key]
             if val is None:
                 continue
-            cleaned = str(val).strip()
+            # p612-006: type/length walls (P578-007 class) — a LIST was
+            # stringified and stored ("['a@b.co']") and a 1MB sender_email
+            # was stored verbatim (measured).
+            if not isinstance(val, str):
+                raise HTTPException(status_code=400, detail=f"قيمة {key} يجب أن تكون نصًا")
+            cleaned = val.strip()
+            if key == "sender_email":
+                if len(cleaned) > 254 or (cleaned and "@" not in cleaned):
+                    raise HTTPException(status_code=400, detail="بريد المُرسِل غير صالح")
+            if key.endswith("_api_key") and len(cleaned) > 512:
+                raise HTTPException(status_code=400, detail="مفتاح المزوِّد طويل جدًا")
             if key == "provider_preference" and cleaned not in ("auto", "resend", "sendgrid", "brevo", "mock"):
                 raise HTTPException(status_code=400, detail=f"قيمة مزوِّد غير صالحة: {cleaned}")
             if key.endswith("_api_key") and cleaned:
@@ -137,13 +147,20 @@ async def update_alert_settings(body: dict, admin: dict = Depends(get_super_admi
     existing = await main_db.platform_settings.find_one({"_id": "alert_settings"}) or {}
     updates = {"updated_at": datetime.now(timezone.utc).isoformat(), "updated_by": admin.get("id")}
     if body.get("telegram_bot_token"):
-        tok = str(body["telegram_bot_token"]).strip()
-        if ":" not in tok:
+        # p612-006: type wall before str() coercion (an int/list was coerced
+        # and stored) + length cap.
+        if not isinstance(body["telegram_bot_token"], str):
+            raise HTTPException(status_code=400, detail="توكن البوت غير صالح")
+        tok = body["telegram_bot_token"].strip()
+        if ":" not in tok or len(tok) > 256:
             raise HTTPException(status_code=400, detail="صيغة توكن البوت غير صحيحة (يجب أن تحتوي :)")
         from services.crypto_fields import encrypt_field as _ef  # p272
         updates["telegram_bot_token"] = _ef(tok)
     if "telegram_chat_id" in body:
-        updates["telegram_chat_id"] = str(body["telegram_chat_id"]).strip()
+        cid = body["telegram_chat_id"]
+        if not isinstance(cid, str) or len(cid.strip()) > 64:
+            raise HTTPException(status_code=400, detail="معرّف المحادثة غير صالح")
+        updates["telegram_chat_id"] = cid.strip()
     merged = {**existing, **updates, "_id": "alert_settings"}
     await main_db.platform_settings.update_one({"_id": "alert_settings"}, {"$set": merged}, upsert=True)
     return {"ok": True}
