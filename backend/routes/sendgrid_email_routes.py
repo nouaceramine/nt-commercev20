@@ -3,13 +3,17 @@ SendGrid Email Notifications & Email Reports & Smart Reports Routes
 Extracted from server.py
 """
 from fastapi import APIRouter, HTTPException, Depends
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field
 from datetime import datetime, timezone, timedelta
 from utils.inventory_queries import low_stock_filter
 import uuid
 import os
 import logging
 import asyncio
+import math
+import re
+
+from utils.sale_sanitize import finite_or_zero as _f0
 
 logger = logging.getLogger(__name__)
 
@@ -64,9 +68,11 @@ def create_sendgrid_email_routes(db, main_db, get_current_user, get_tenant_admin
         report_data: dict
 
     class SmartReportSettings(BaseModel):
+        # p611-003: recipients was unbounded (1MB stored verbatim — the
+        # P578-007 class) and daily_report_time took "99:99" (P571-005 class).
         daily_report_enabled: bool = False
-        daily_report_time: str = "08:00"
-        daily_report_recipients: str = ""
+        daily_report_time: str = Field(default="08:00", max_length=5)
+        daily_report_recipients: str = Field(default="", max_length=2000)
         include_ai_tips: bool = True
         include_sales_summary: bool = True
         include_low_stock_alerts: bool = True
@@ -93,6 +99,17 @@ def create_sendgrid_email_routes(db, main_db, get_current_user, get_tenant_admin
         except Exception as e:
             logger.error(f"SendGrid error: {str(e)}")
             raise HTTPException(status_code=500, detail="Internal server error")
+
+    def _is_num(v) -> bool:
+        # p611-004: numeric-or-absent validator for the free notification dict
+        if v is None:
+            return True
+        if isinstance(v, bool):
+            return False
+        try:
+            return math.isfinite(float(v))
+        except (TypeError, ValueError):
+            return False
 
     def generate_sale_notification_html(sale_data: dict) -> dict:
         return f"""<div dir="rtl" style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #f8f9fa; padding: 20px;"><div style="background: white; border-radius: 12px; padding: 30px;"><div style="text-align: center; margin-bottom: 20px;"><h1 style="color: #22c55e;">عملية بيع جديدة</h1></div><div style="background: #f0fdf4; border-radius: 8px; padding: 15px;"><p><strong>رقم الفاتورة:</strong> {sale_data.get('invoice_number', 'N/A')}</p><p><strong>الزبون:</strong> {sale_data.get('customer_name', 'زبون عام')}</p><p><strong>المبلغ:</strong> <span style="color: #16a34a; font-size: 1.2em; font-weight: bold;">{sale_data.get('total', 0):,.2f} دج</span></p><p><strong>طريقة الدفع:</strong> {sale_data.get('payment_method', 'نقداً')}</p></div></div></div>"""
@@ -182,13 +199,27 @@ def create_sendgrid_email_routes(db, main_db, get_current_user, get_tenant_admin
             raise HTTPException(status_code=400, detail="إشعارات البريد غير مفعلة")
         subject = request.subject
         html_content = ""
+        # p611-004: the HTML builders format a FREE caller-supplied data dict
+        # with :,.2f and [:20] — a TEXT total or a dict "products" crashed with
+        # an unhandled ValueError/TypeError (500) BEFORE the send stage.
+        # Fail closed with 400 on malformed operands.
+        _bad = HTTPException(status_code=400, detail="بيانات الإشعار غير صالحة")
         if request.notification_type == "new_sale":
+            _d = request.data or {}
+            if not isinstance(_d, dict) or not _is_num(_d.get("total", 0)):
+                raise _bad
             subject = subject or f"عملية بيع جديدة - {request.data.get('invoice_number', '')}"
             html_content = generate_sale_notification_html(request.data)
         elif request.notification_type == "low_stock":
+            _prods = request.data.get("products", [])
+            if not isinstance(_prods, list)                     or any(not isinstance(x, dict) for x in _prods)                     or any(not _is_num(x.get("stock", 0)) or not _is_num(x.get("min_quantity", 10))
+                           for x in _prods):
+                raise _bad
             subject = subject or "تنبيه انخفاض المخزون"
             html_content = generate_low_stock_notification_html(request.data.get("products", []))
         elif request.notification_type == "daily_report":
+            if not _is_num(request.data.get("total_sales", 0)):
+                raise _bad
             subject = subject or f"التقرير اليومي - {datetime.now().strftime('%Y-%m-%d')}"
             html_content = generate_daily_report_html(request.data)
         else:
@@ -249,7 +280,7 @@ def create_sendgrid_email_routes(db, main_db, get_current_user, get_tenant_admin
                                      "status": {"$ne": "returned"}}).to_list(1000)
         expenses = await db.expenses.find({"date": {"$gte": today.strftime("%Y-%m-%d"),
                                                     "$lt": tomorrow.strftime("%Y-%m-%d")}}).to_list(1000)
-        total_sales = sum(s.get("total", 0) for s in sales)
+        total_sales = sum(min(_f0(s.get("total", 0)), 1e12) for s in sales)  # p611-001
         from services.reporting import product_price_map
         _pmap = await product_price_map(
             db, (it.get("product_id") for s in sales for it in s.get("items", [])))
@@ -259,17 +290,17 @@ def create_sendgrid_email_routes(db, main_db, get_current_user, get_tenant_admin
                 _pp = it.get("purchase_price")
                 if _pp is None:
                     _pp = _pmap.get(it.get("product_id"), 0)
-                _cogs += float(it.get("quantity", 0) or 0) * float(_pp or 0)
+                _cogs += min(_f0(it.get("quantity", 0)), 1e12) * min(_f0(_pp), 1e12)  # p611-001
         total_profit = round(total_sales - _cogs, 2)
-        total_expenses = sum(e.get("amount", 0) for e in expenses)
+        total_expenses = sum(min(_f0(e.get("amount", 0)), 1e12) for e in expenses)  # p611-001
         product_sales = {}
         for s in sales:
             for item in s.get("items", []):
                 pid = item.get("product_id", "")
-                product_sales[pid] = product_sales.get(pid, 0) + item.get("quantity", 0)
+                product_sales[pid] = product_sales.get(pid, 0) + _f0(item.get("quantity", 0))  # p611-001
         top_product_id = max(product_sales, key=product_sales.get) if product_sales else None
         top_product = await db.products.find_one({"id": top_product_id}) if top_product_id else None
-        report_data = {"date": today.strftime('%Y-%m-%d'), "total_sales": total_sales, "sales_count": len(sales), "total_profit": total_profit, "total_expenses": total_expenses, "top_product": top_product.get("name", "N/A") if top_product else "N/A", "new_customers": await db.customers.count_documents({"created_at": {"$gte": today_start.isoformat()}}), "new_debts": sum(s.get("remaining", 0) for s in sales if s.get("payment_status") == "partial"), "collected_debts": 0}
+        report_data = {"date": today.strftime('%Y-%m-%d'), "total_sales": total_sales, "sales_count": len(sales), "total_profit": total_profit, "total_expenses": total_expenses, "top_product": top_product.get("name", "N/A") if top_product else "N/A", "new_customers": await db.customers.count_documents({"created_at": {"$gte": today_start.isoformat()}}), "new_debts": sum(min(_f0(s.get("remaining", 0)), 1e12) for s in sales if s.get("payment_status") == "partial"), "collected_debts": 0}
         html_content = generate_daily_report_html(report_data)
         try:
             await send_email_with_sendgrid(recipient, f"التقرير اليومي - {today.strftime('%Y-%m-%d')}", html_content, settings)
@@ -372,6 +403,9 @@ def create_sendgrid_email_routes(db, main_db, get_current_user, get_tenant_admin
     async def update_smart_report_settings(settings: SmartReportSettings, user: dict = Depends(require_tenant)):
         if user.get("role") not in ["admin", "manager"]:
             raise HTTPException(status_code=403, detail="غير مصرح")
+        # p611-003: HH:MM wall — the scheduler parses this string.
+        if not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", settings.daily_report_time or ""):
+            raise HTTPException(status_code=400, detail="وقت التقرير غير صالح (HH:MM)")
         await db.system_settings.update_one(
             {"type": "smart_reports"},
             {"$set": {**settings.model_dump(), "type": "smart_reports", "updated_at": datetime.now(timezone.utc).isoformat()}},
@@ -396,8 +430,11 @@ def create_sendgrid_email_routes(db, main_db, get_current_user, get_tenant_admin
         _not_ret = {"status": {"$ne": "returned"}}
         today_sales = await db.sales.find({"created_at": {"$gte": today_start.isoformat()}, **_not_ret}).to_list(1000)
         yesterday_sales = await db.sales.find({"created_at": {"$gte": yesterday_start.isoformat(), "$lt": today_start.isoformat()}, **_not_ret}).to_list(1000)
-        today_total = sum(s.get("total", 0) for s in today_sales)
-        yesterday_total = sum(s.get("total", 0) for s in yesterday_sales)
+        # p611-001: sanitize legacy-poisoned operands — one TEXT total made
+        # sum() raise TypeError (500) and one NaN total poisoned the whole
+        # aggregate into a strict-JSON 500 (the P578-001/P591-004 doctrine).
+        today_total = sum(min(_f0(s.get("total", 0)), 1e12) for s in today_sales)
+        yesterday_total = sum(min(_f0(s.get("total", 0)), 1e12) for s in yesterday_sales)
         from services.reporting import product_price_map
         _pmap = await product_price_map(
             db, (it.get("product_id") for s in today_sales for it in s.get("items", [])))
@@ -407,7 +444,8 @@ def create_sendgrid_email_routes(db, main_db, get_current_user, get_tenant_admin
                 _pp = it.get("purchase_price")
                 if _pp is None:
                     _pp = _pmap.get(it.get("product_id"), 0)
-                _cogs += float(it.get("quantity", 0) or 0) * float(_pp or 0)
+                # p611-001: TEXT quantity/purchase_price raised ValueError (500)
+                _cogs += min(_f0(it.get("quantity", 0)), 1e12) * min(_f0(_pp), 1e12)
         today_profit = round(today_total - _cogs, 2)
         change = ((today_total - yesterday_total) / yesterday_total) * 100 if yesterday_total > 0 else 0
         low_stock = await db.products.find(low_stock_filter(), {"_id": 0, "name_ar": 1, "name_en": 1, "quantity": 1}).to_list(20)

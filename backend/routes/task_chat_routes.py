@@ -158,7 +158,10 @@ def create_task_routes(db, get_current_user, get_tenant_admin) -> dict:
         task = await db.tasks.find_one({"id": task_id}, {"_id": 0, "id": 1})
         if not task:
             raise HTTPException(status_code=404, detail="المهمة غير موجودة")
-        content = (data.get("content") or "").strip()
+        content = data.get("content")  # p611-005: type wall (same class)
+        if not isinstance(content, str):
+            raise HTTPException(status_code=400, detail="نوع التعليق غير صالح")
+        content = content.strip()
         if not content:
             raise HTTPException(status_code=400, detail="التعليق فارغ")
         if len(content) > 5000:  # p578-007
@@ -213,6 +216,10 @@ def create_chat_routes(db, get_current_user) -> dict:
                 raise HTTPException(status_code=400, detail="عضو الغرفة غير موجود")
         name_ar = data.get("name_ar", "غرفة جديدة")
         name_fr = data.get("name_fr", "")
+        # p611-005: raw dict values — a LIST name passed len(str(...)) and was
+        # stored as a list; non-strings are rejected before any storage.
+        if not isinstance(name_ar, str) or not isinstance(name_fr, str):
+            raise HTTPException(status_code=400, detail="اسم الغرفة غير صالح")
         if len(str(name_ar)) > 200 or len(str(name_fr)) > 200:  # p578-007
             raise HTTPException(status_code=400, detail="اسم الغرفة طويل جداً")
         room = {
@@ -259,7 +266,12 @@ def create_chat_routes(db, get_current_user) -> dict:
     @router.post("/rooms/{room_id}/messages")
     async def send_message(room_id: str, data: dict, user: dict = Depends(block_cashier)):  # p531
         await _member_room(room_id, user.get("id", ""))
-        content = (data.get("content") or "").strip()
+        # p611-005: content=123/list/dict crashed .strip() with AttributeError
+        # (500) — wall the type before touching it.
+        content = data.get("content")
+        if not isinstance(content, str):
+            raise HTTPException(status_code=400, detail="نوع الرسالة غير صالح")
+        content = content.strip()
         if not content:
             raise HTTPException(status_code=400, detail="الرسالة فارغة")
         if len(content) > 5000:  # p578-007

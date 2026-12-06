@@ -3,7 +3,7 @@ Notifications Routes - Extracted from legacy_inline_routes.py
 """
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Query
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional, List
 from datetime import datetime, timezone, timedelta
 from utils.inventory_queries import low_stock_filter, fefo_projection
@@ -561,21 +561,24 @@ def create_notifications_routes(db, require_tenant, get_tenant_admin, get_curren
         return {"sidebar_order": None}  # Return null to use default order
 
     class SidebarMenuItem(BaseModel):
-        id: str
-        path: Optional[str] = None
-        icon: Optional[str] = None
-        labelAr: Optional[str] = None
-        labelFr: Optional[str] = None
+        # p611-002: the 200-SECTION cap alone did not bound document size —
+        # a 1MB labelAr or a 5000-item section was stored verbatim toward
+        # the 16MB BSON cap (the P578-007/P585-005 class).
+        id: str = Field(max_length=100)
+        path: Optional[str] = Field(default=None, max_length=300)
+        icon: Optional[str] = Field(default=None, max_length=100)
+        labelAr: Optional[str] = Field(default=None, max_length=200)
+        labelFr: Optional[str] = Field(default=None, max_length=200)
         visible: bool = True
 
     class SidebarSection(BaseModel):
-        id: str
-        titleAr: Optional[str] = None
-        titleFr: Optional[str] = None
-        icon: Optional[str] = None
+        id: str = Field(max_length=100)
+        titleAr: Optional[str] = Field(default=None, max_length=200)
+        titleFr: Optional[str] = Field(default=None, max_length=200)
+        icon: Optional[str] = Field(default=None, max_length=100)
         visible: bool = True
         isCustom: bool = False
-        items: List[SidebarMenuItem] = []
+        items: List[SidebarMenuItem] = Field(default=[], max_length=200)
 
     @router.put("/settings/sidebar-order")
     async def update_sidebar_order(order: List[SidebarSection], user: dict = Depends(block_cashier)):

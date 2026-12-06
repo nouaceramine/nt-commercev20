@@ -1,14 +1,17 @@
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from typing import Optional, Literal
 # ============ EMPLOYEE MODELS ============
 
 class EmployeeCreate(BaseModel):
+    # p611-006: position/phone/email were unbounded — a 1MB position was
+    # stored verbatim and a 900KB email crashed account provisioning with a
+    # 500 (the P578-007 class; name was already route-capped at 200).
     name: str
-    phone: Optional[str] = ""
-    email: Optional[str] = ""
-    position: Optional[str] = ""
+    phone: Optional[str] = Field(default="", max_length=50)
+    email: Optional[str] = Field(default="", max_length=200)
+    position: Optional[str] = Field(default="", max_length=100)
     salary: float = 0
-    hire_date: Optional[str] = None
+    hire_date: Optional[str] = Field(default=None, max_length=10)
     commission_rate: float = 0  # نسبة العمولة على المبيعات
     max_discount_percent: float = 0  # حد الخصم المسموح
     max_debt_amount: float = 0  # حد الدين المسموح
@@ -47,7 +50,7 @@ class AttendanceCreate(BaseModel):
     employee_id: str
     date: str
     status: Literal["present", "absent", "late", "leave"]
-    notes: Optional[str] = ""
+    notes: Optional[str] = Field(default="", max_length=500)  # p611-006
 
 class AttendanceResponse(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -61,7 +64,7 @@ class AttendanceResponse(BaseModel):
 class AdvanceCreate(BaseModel):
     employee_id: str
     amount: float
-    notes: Optional[str] = ""
+    notes: Optional[str] = Field(default="", max_length=500)  # p611-006
 
 class AdvanceResponse(BaseModel):
     model_config = ConfigDict(extra="ignore")

@@ -130,6 +130,13 @@ def create_employees_routes(db, get_current_user, get_tenant_admin, require_tena
                 raise HTTPException(status_code=400, detail=f"{label} غير صالح")
             if float(value or 0) > cap:
                 raise HTTPException(status_code=400, detail=f"{label} يتجاوز الحد المسموح")
+        # p611-006: hire_date accepted non-date garbage verbatim ("not-a-date"
+        # stored with 200) — the P571-006 calendar-wall class.
+        if e.hire_date:
+            try:
+                datetime.strptime(e.hire_date, "%Y-%m-%d")
+            except ValueError:
+                raise HTTPException(status_code=400, detail="تاريخ التعيين غير صالح (YYYY-MM-DD)")
         eid = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
         from services.code_generator import generate_code
@@ -309,6 +316,18 @@ def create_employees_routes(db, get_current_user, get_tenant_admin, require_tena
             if em and not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", em):
                 raise HTTPException(status_code=400, detail="البريد الإلكتروني غير صالح")
             update_data["email"] = em
+        # p611-006: PUT parity with the POST caps (the P571-001 doctrine) —
+        # the raw-dict update must not bypass the length/calendar walls.
+        for key, cap in (("phone", 50), ("position", 100), ("email", 200)):
+            if key in update_data and len(str(update_data[key] or "")) > cap:
+                raise HTTPException(status_code=400, detail=f"حقل {key} يتجاوز الحد المسموح")
+        if "hire_date" in update_data:
+            hd = update_data["hire_date"]
+            if hd:
+                try:
+                    datetime.strptime(str(hd), "%Y-%m-%d")
+                except ValueError:
+                    raise HTTPException(status_code=400, detail="تاريخ التعيين غير صالح (YYYY-MM-DD)")
         # p592-001: same ceilings on the PUT path — the raw-dict update must
         # not bypass the POST walls (the P571-001 parity doctrine).
         _PUT_CAPS = {"salary": 1e12, "commission_rate": 100,
