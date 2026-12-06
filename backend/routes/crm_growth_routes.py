@@ -5,11 +5,12 @@ assignment, internal notes, evaluation; and marketer performance ranking.
 Tenant-scoped (tenant db). Codes: CMP_YYYY / CNV_YYYY counters.
 """
 from datetime import datetime, timezone
-from typing import Optional, List
+from typing import Optional
 import math
+import re
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from pymongo.errors import DuplicateKeyError
 
 from utils.ids import new_id
@@ -114,6 +115,10 @@ class NoteIn(BaseModel):
 class EvalIn(BaseModel):
     rating: int  # 1..5
     note: str = ""
+
+
+# p613-004: real calendar months only (same contract as payroll MONTH_RE)
+MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
 
 def create_crm_growth_routes(db, get_current_user, get_tenant_admin, require_tenant):
@@ -380,12 +385,21 @@ def create_crm_growth_routes(db, get_current_user, get_tenant_admin, require_ten
         Writes db.crm_commissions {employee_id, month} — payroll (M6) adds
         that amount to the employee's commission when generating the payslip.
         """
+        # p613-004: rate/month walls — NaN was STORED then 500'd the
+        # response (write-then-500), 1e308 stored finite-but-absurd (P592-001
+        # class), float(dict) 500'd, and any 7-char month (incl. 2026-13)
+        # passed. Real calendar months + finite positive rate only.
         month = (payload or {}).get("month") or ""
-        rate = float((payload or {}).get("rate_per_conversion") or 0)
-        if not month or len(month) != 7:
+        if not isinstance(month, str) or not MONTH_RE.match(month):
             raise HTTPException(status_code=422, detail="month_required_YYYY-MM")
-        if rate <= 0:
+        try:
+            rate = float((payload or {}).get("rate_per_conversion"))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="rate_required") from None
+        if not math.isfinite(rate) or rate <= 0:
             raise HTTPException(status_code=422, detail="rate_required")
+        if rate > 1e12:
+            raise HTTPException(status_code=422, detail="rate_exceeds_ceiling")
         # p532: unique (employee_id, month) makes concurrent applies collapse to
         # one commission doc instead of a duplicate pair double-paid by payroll
         try:

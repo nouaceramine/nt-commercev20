@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from utils.sale_sanitize import finite_or_zero
 
@@ -19,11 +19,13 @@ def create_commissions_routes(db, get_current_user) -> dict:
         return datetime.now(timezone.utc).isoformat()
 
     class RuleIn(BaseModel):
-        name: str
-        beneficiary: str
-        scope: str = "all"            # all | family | channel
-        family_id: Optional[str] = None
-        channel: Optional[str] = None  # pos | online | ...
+        # p613-006: payload ceilings (P578-007 class) — 1MB name/beneficiary
+        # and a 500-char channel were stored verbatim (201).
+        name: str = Field(..., max_length=200)
+        beneficiary: str = Field(..., max_length=200)
+        scope: str = Field("all", max_length=16)  # all | family | channel
+        family_id: Optional[str] = Field(None, max_length=64)
+        channel: Optional[str] = Field(None, max_length=40)  # pos | online | ...
         rate_type: str = "percent"    # percent | fixed
         value: float = 0.0
         min_amount: float = 0.0

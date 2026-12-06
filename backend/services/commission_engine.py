@@ -11,6 +11,7 @@ are reversed in place (status: earned -> reversed) so the summary stays exact.
 """
 from datetime import datetime, timezone
 import logging
+import math
 import uuid
 
 log = logging.getLogger("commission_engine")
@@ -33,9 +34,24 @@ async def record_platform_commission(
     if existing:
         return existing
 
-    gross = round(float(gross_amount), 2)
-    tenant_margin = round(gross * float(tenant_commission_pct) / 100, 2)
-    platform_margin = round(gross * float(platform_commission_pct) / 100, 2) - tenant_margin
+    # p613-005: `platform_margin <= 0` is NaN-blind — a NaN gross or rate
+    # (poisoned caller payload) used to be STORED as a NaN platform margin.
+    # Fail closed: no finite inputs, no ledger row.
+    try:
+        gross_f = float(gross_amount)
+        tcp = float(tenant_commission_pct)
+        pcp = float(platform_commission_pct)
+    except (TypeError, ValueError):
+        log.warning("platform commission %s/%s rejected: non-numeric input (p613-005)",
+                    reference_type, reference_id)
+        return None
+    if not (math.isfinite(gross_f) and math.isfinite(tcp) and math.isfinite(pcp)):
+        log.warning("platform commission %s/%s rejected: non-finite input (p613-005)",
+                    reference_type, reference_id)
+        return None
+    gross = round(gross_f, 2)
+    tenant_margin = round(gross * tcp / 100, 2)
+    platform_margin = round(gross * pcp / 100, 2) - tenant_margin
     platform_margin = round(platform_margin, 2)
     if platform_margin <= 0:
         return None  # no spread configured — nothing earned, nothing to record
@@ -49,8 +65,8 @@ async def record_platform_commission(
         "tenant_id": tenant_id,
         "operator": operator,
         "gross_amount": gross,
-        "tenant_commission_pct": float(tenant_commission_pct),
-        "platform_commission_pct": float(platform_commission_pct),
+        "tenant_commission_pct": tcp,
+        "platform_commission_pct": pcp,
         "tenant_margin": tenant_margin,
         "platform_margin": platform_margin,
         "status": "earned",

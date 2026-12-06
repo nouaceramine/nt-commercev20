@@ -81,6 +81,13 @@ async def _insert_entry(tdb, *, reference, reference_id, source_tag, description
     """Insert a balanced, approved auto journal entry + update balances.
     p209: optional date override (e.g. fiscal close dated YYYY-12-31) and
     extra doc fields (e.g. fiscal_year)."""
+    # p613-003: the balance check itself is NaN-blind (abs(nan-nan) > 0.01
+    # is False) — a non-finite line used to be COMMITTED and $inc the account
+    # mirrors to NaN. Reject it before anything is written.
+    for _l in lines:
+        if not math.isfinite(_l["debit"]) or not math.isfinite(_l["credit"]):
+            raise ValueError(
+                f"non-finite journal line amount: {_l['debit']!r}/{_l['credit']!r} ({source_tag})")
     total_debit = round(sum(line["debit"] for line in lines), 2)
     total_credit = round(sum(line["credit"] for line in lines), 2)
     if abs(total_debit - total_credit) > 0.01:
@@ -712,7 +719,10 @@ async def post_supplier_payment_entry(tdb, payload: dict):
 
 async def post_commission_entry(tdb, *, commission_id: str, amount: float, beneficiary: str, invoice_number: str = ""):
     """Commission accrued → Dr 658 (commissions expense) / Cr 421 (commissions payable)."""
-    if not commission_id or amount <= 0 or await already_posted(tdb, commission_id, "commission"):
+    # p613-002: NaN slips `amount <= 0` — a NaN commission used to post a NaN
+    # entry and poison both mirrors.
+    if not commission_id or not math.isfinite(amount) or amount <= 0 \
+            or await already_posted(tdb, commission_id, "commission"):
         return None
     accounts = await ensure_accounts(tdb)
     lines = [
@@ -731,7 +741,8 @@ async def post_commission_entry(tdb, *, commission_id: str, amount: float, benef
 
 async def reverse_commission_entry(tdb, *, commission_id: str, amount: float, beneficiary: str):
     """Commission cancelled (sale refunded/deleted) → Dr 421 / Cr 658."""
-    if not commission_id or amount <= 0 or await already_posted(tdb, commission_id, "commission_reversal"):
+    if not commission_id or not math.isfinite(amount) or amount <= 0 \
+            or await already_posted(tdb, commission_id, "commission_reversal"):
         return None
     accounts = await ensure_accounts(tdb)
     lines = [
@@ -750,7 +761,8 @@ async def reverse_commission_entry(tdb, *, commission_id: str, amount: float, be
 
 async def post_commission_payout(tdb, *, commission_id: str, amount: float, beneficiary: str, payment_method: str):
     """Commission paid → Dr 421 / Cr cash-box."""
-    if not commission_id or amount <= 0 or await already_posted(tdb, commission_id, "commission_payout"):
+    if not commission_id or not math.isfinite(amount) or amount <= 0 \
+            or await already_posted(tdb, commission_id, "commission_payout"):
         return None
     accounts = await ensure_accounts(tdb)
     box_code = box_account_code(payment_method or "cash")
