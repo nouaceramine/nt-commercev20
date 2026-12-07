@@ -12,6 +12,7 @@ from datetime import datetime, timezone, timedelta
 import logging
 import uuid
 from core.db_naming import resolve_db_name  # p348
+from robots._finite import NUMERIC_TYPES, ff  # p617-001
 
 logger = logging.getLogger(__name__)
 
@@ -237,8 +238,23 @@ class DataIntegrityRobot:
     async def _fix_sale_totals(self, tenant: dict, tdb) -> None:
         """Detect sales where total_amount ≠ sum(items) and correct them."""
         try:
+            # p617-001: docs with a non-numeric item qty/price are EXCLUDED
+            # from the fix pipeline — one text operand killed the whole
+            # aggregation ($multiply type error) so NO sound sale was ever
+            # fixed again (measured). They are flagged for manual review.
+            _bad_item = {"$or": [
+                {"quantity": {"$not": {"$type": NUMERIC_TYPES}}},
+                {"unit_price": {"$not": {"$type": NUMERIC_TYPES}}},
+            ]}
+            poison_docs = 0
+            try:
+                poison_docs = await tdb.sales.count_documents(
+                    {"items": {"$elemMatch": _bad_item}})
+            except Exception:
+                poison_docs = 0
             pipeline = [
-                {"$match": {"items": {"$exists": True, "$ne": []}}},
+                {"$match": {"items": {"$exists": True, "$ne": [],
+                                      "$not": {"$elemMatch": _bad_item}}}},
                 {"$addFields": {
                     "computed_total": {
                         "$sum": {
@@ -273,9 +289,20 @@ class DataIntegrityRobot:
             if not bad_sales:
                 return
 
+            skipped_poison = 0
             for sale in bad_sales:
                 old_total = sale.get("total_amount", 0)
-                new_total = round(float(sale.get("computed_total", 0)), 2)
+                # p617-001: never write a non-finite/over-ceiling "fix" into a
+                # money field — 1e200 x 1e200 computed inf and the robot wrote
+                # it raw into total_amount (measured). Skip + flag instead.
+                new_total = ff(sale.get("computed_total", 0))
+                if new_total is None:
+                    skipped_poison += 1
+                    logger.warning(
+                        f"[{tenant['id']}] sale {sale.get('id')}: computed total "
+                        f"non-finite/over-ceiling — manual review, no auto-fix")
+                    continue
+                new_total = round(new_total, 2)
                 await tdb.sales.update_one(
                     {"id": sale["id"]},
                     {"$set": {
@@ -289,10 +316,15 @@ class DataIntegrityRobot:
                     f"{old_total} → {new_total}"
                 )
 
+            fixed_count = len(bad_sales) - skipped_poison
+            msg = f"تم تصحيح {fixed_count} فاتورة بمجموع خاطئ تلقائياً."
+            if skipped_poison or poison_docs:
+                msg += (f" وتم تعليم {skipped_poison + poison_docs} فاتورة "
+                        f"ببنود غير رقمية/خارج الحد للمراجعة اليدوية دون مساس.")
             await self.notification.send_to_admins(
                 tenant["id"],
                 "إصلاح تلقائي: مجاميع مبيعات",
-                f"تم تصحيح {len(bad_sales)} فاتورة بمجموع خاطئ تلقائياً.",
+                msg,
                 severity="warning",
                 category="integrity",
             )

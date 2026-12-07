@@ -7,6 +7,8 @@ from datetime import datetime, timezone, timedelta
 import logging
 import uuid
 from core.db_naming import resolve_db_name  # p348
+from robots._finite import BAND, MONGO_NUMERIC_BAND, ff  # p617-008
+import math
 
 logger = logging.getLogger(__name__)
 
@@ -61,10 +63,10 @@ class DebtRobot:
         today_start = datetime.combine(today, datetime.min.time()).replace(tzinfo=timezone.utc)
         new_debts = await tdb.sales.find({
             "created_at": {"$gte": today_start.isoformat()},
-            "remaining": {"$gt": min_debt},
+            "remaining": {"$gt": min_debt, "$lte": BAND},  # p617-008
         }, {"_id": 0, "remaining": 1}).to_list(100)
         if new_debts:
-            total = sum(d.get("remaining", 0) for d in new_debts)
+            total = sum(ff(d.get("remaining", 0), 0) for d in new_debts)  # p617-008
             await self.notification.send_to_admins(
                 tenant["id"],
                 "ديون جديدة اليوم",
@@ -83,13 +85,13 @@ class DebtRobot:
         for days, label, severity in thresholds:
             cutoff = (now - timedelta(days=days)).isoformat()
             overdue = await tdb.sales.find({
-                "remaining": {"$gt": 0},
+                "remaining": {"$gt": 0, "$lte": BAND},  # p617-008
                 "created_at": {"$lte": cutoff},
             }, {"_id": 0, "id": 1, "customer_name": 1, "remaining": 1}).to_list(200)
             if not overdue:
                 continue
             self.stats["overdue_found"] += len(overdue)
-            total = sum(d.get("remaining", 0) for d in overdue)
+            total = sum(ff(d.get("remaining", 0), 0) for d in overdue)  # p617-008
             await self.notification.send_to_admins(
                 tenant["id"],
                 f"{label} - {len(overdue)} دين",
@@ -109,7 +111,7 @@ class DebtRobot:
             target_str = target_date.strftime("%Y-%m-%d")
             debts = await tdb.sales.find({
                 "created_at": {"$gte": f"{target_str}T00:00:00", "$lte": f"{target_str}T23:59:59"},
-                "remaining": {"$gt": min_debt},
+                "remaining": {"$gt": min_debt, "$lte": BAND},  # p617-008
             }, {"_id": 0, "id": 1, "customer_id": 1, "remaining": 1}).to_list(100)
             for debt in debts:
                 cid = debt.get("customer_id")
@@ -136,20 +138,25 @@ class DebtRobot:
     async def _analyze_collection(self, tenant, tdb) -> dict:
         now = datetime.now(timezone.utc)
         month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        # p617-008: two 1e308 remainders summed to inf and were stored raw
+        # in main_db.collection_reports (measured) — band on both sums.
         debt_pipeline = [
-            {"$match": {"remaining": {"$gt": 0}}},
+            {"$match": {"remaining": {"$gt": 0, "$lte": BAND}}},
             {"$group": {"_id": None, "total": {"$sum": "$remaining"}, "count": {"$sum": 1}}},
         ]
         debt_result = await tdb.sales.aggregate(debt_pipeline).to_list(1)
         total_debt = debt_result[0]["total"] if debt_result else 0
         debt_count = debt_result[0]["count"] if debt_result else 0
         payment_pipeline = [
-            {"$match": {"created_at": {"$gte": month_start.isoformat()}, "type": {"$in": ["debt_payment", "payment"]}}},
+            {"$match": {"created_at": {"$gte": month_start.isoformat()}, "type": {"$in": ["debt_payment", "payment"]},
+                        "amount": MONGO_NUMERIC_BAND}},
             {"$group": {"_id": None, "total": {"$sum": "$amount"}, "count": {"$sum": 1}}},
         ]
         pay_result = await tdb.cash_box_transactions.aggregate(payment_pipeline).to_list(1)
         collected = pay_result[0]["total"] if pay_result else 0
         rate = (collected / total_debt * 100) if total_debt > 0 else 100
+        if not math.isfinite(rate):  # p617-008: belt-and-braces
+            rate = 0
         await self.db.collection_reports.update_one(
             {"tenant_id": tenant["id"], "month": month_start.strftime("%Y-%m")},
             {"$set": {

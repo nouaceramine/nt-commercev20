@@ -6,6 +6,8 @@ import asyncio
 from datetime import datetime, timezone, timedelta
 import logging
 from core.db_naming import resolve_db_name  # p348
+from robots._finite import BAND, ff  # p617-007
+import math
 
 logger = logging.getLogger(__name__)
 
@@ -59,13 +61,19 @@ class PricingRobot:
         ).to_list(1000)
         low_margin = []
         for p in products:
-            margin = ((p["price"] - p["purchase_price"]) / p["price"]) * 100 if p["price"] > 0 else 0
+            # p617-007: no non-finite/over-ceiling figure reaches
+            # pricing_alerts (1e308 cost stored a -2e305 margin, measured).
+            price = ff(p.get("price"))
+            cost = ff(p.get("purchase_price"))
+            if not price or not cost or price <= 0 or cost <= 0:
+                continue
+            margin = ((price - cost) / price) * 100
             if margin < 10:
                 low_margin.append({
                     "product_id": p["id"],
                     "name": p.get("name_ar", p.get("name", "")),
-                    "price": p["price"],
-                    "cost": p["purchase_price"],
+                    "price": price,
+                    "cost": cost,
                     "margin_pct": round(margin, 1),
                 })
         if low_margin:
@@ -106,8 +114,8 @@ class PricingRobot:
                     "tenant_id": tenant["id"],
                     "product_id": item["id"],
                     "name": item.get("name_ar", item.get("name", "")),
-                    "price": item.get("price", 0),
-                    "stock": item.get("quantity", 0),
+                    "price": ff(item.get("price", 0), 0),  # p617-007
+                    "stock": ff(item.get("quantity", 0), 0),
                     "suggestion": "تخفيض 10-20% لتسريع البيع",
                     "created_at": datetime.now(timezone.utc).isoformat(),
                 })
@@ -134,14 +142,20 @@ class PricingRobot:
             product = await tdb.products.find_one({"id": item["_id"]}, {"_id": 0, "price": 1, "purchase_price": 1})
             if not product:
                 continue
-            current_price = product.get("price", 0)
-            cost = product.get("purchase_price", 0)
-            if cost <= 0 or current_price <= 0:
+            # p617-007: cost 1e308 stored suggested_price=1.3e308
+            # (measured) — finite+ceiling guard on the suggestion.
+            current_price = ff(product.get("price", 0))
+            cost = ff(product.get("purchase_price", 0))
+            total_qty = ff(item.get("total_qty"))
+            if (not current_price or not cost or total_qty is None
+                    or current_price <= 0 or cost <= 0):
                 continue
             margin = ((current_price - cost) / current_price) * 100
-            daily_rate = item["total_qty"] / 30
+            daily_rate = total_qty / 30
             if daily_rate > 3 and margin < 25:
                 suggested = cost * 1.3
+                if not math.isfinite(suggested) or suggested > BAND:
+                    continue
                 recs.append({
                     "product_id": item["_id"],
                     "name": item.get("name", ""),

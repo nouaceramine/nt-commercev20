@@ -8,6 +8,7 @@ from datetime import datetime, timezone, timedelta
 import logging
 import uuid
 from core.db_naming import resolve_db_name  # p348
+from robots._finite import ff  # p617-005
 
 logger = logging.getLogger(__name__)
 
@@ -135,8 +136,14 @@ class InventoryRobot:
             )
             if not prod:
                 continue
-            qty = prod.get("quantity", 0)
-            daily_rate = item["total_sold"] / 30
+            # p617-005: a single 1e308 sale line made int(daily_rate*60)
+            # overflow BSON int64 and killed the whole sweep with
+            # OverflowError (measured) — finite+ceiling guard per row.
+            total_sold = ff(item.get("total_sold"))
+            qty = ff(prod.get("quantity", 0), 0)
+            if total_sold is None or qty is None:
+                continue
+            daily_rate = total_sold / 30
             if daily_rate <= 0:
                 continue
             days_left = qty / daily_rate
@@ -150,7 +157,7 @@ class InventoryRobot:
                         "current_stock": qty,
                         "daily_sales_rate": round(daily_rate, 2),
                         "days_until_out": round(days_left, 1),
-                        "recommended_order": int(daily_rate * 60),
+                        "recommended_order": min(int(daily_rate * 60), 1_000_000),
                         "urgency": "high" if days_left < 3 else "medium",
                         "created_at": datetime.now(timezone.utc).isoformat(),
                     }
@@ -194,6 +201,10 @@ class InventoryRobot:
             ]
             daily_sales = await tdb.sales.aggregate(pipeline).to_list(30)
             if len(daily_sales) >= 7:
+                # p617-005: a poisoned history row (NaN qty) skips the product
+                # instead of poisoning the regression inputs.
+                if any(ff(d.get("quantity")) is None for d in daily_sales):
+                    continue
                 xs = [float(i) for i in range(len(daily_sales))]
                 ys = [float(d["quantity"]) for d in daily_sales]
                 slope, intercept = _linreg_slope_intercept(xs, ys)

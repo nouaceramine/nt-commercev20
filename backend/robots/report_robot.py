@@ -8,6 +8,9 @@ import logging
 import uuid
 from core.db_naming import resolve_db_name  # p348
 import io
+import math
+
+from robots._finite import BAND, MONGO_NUMERIC_BAND, ff  # p617-002
 
 logger = logging.getLogger(__name__)
 
@@ -85,16 +88,21 @@ class ReportRobot:
         #    purchases are a cash→stock conversion, NOT a period cost.
         sales_window = {"created_at": {"$gte": start_iso, "$lt": end_iso},
                         "status": {"$ne": "returned"}}
+        # p617-002: finite+ceiling band on every $sum — one legacy NaN doc
+        # poisoned the whole report (nan stored in main_db.auto_reports and
+        # /api/auto-reports 500ed for the tenant AND the super admin).
         sales_agg = await tdb.sales.aggregate([
-            {"$match": sales_window},
+            {"$match": {**sales_window, "total": MONGO_NUMERIC_BAND}},
             {"$group": {"_id": None, "total": {"$sum": "$total"}, "count": {"$sum": 1}}},
         ]).to_list(1)
         purchases_agg = await tdb.purchases.aggregate([
-            {"$match": {"created_at": {"$gte": start_iso, "$lt": end_iso}}},
+            {"$match": {"created_at": {"$gte": start_iso, "$lt": end_iso},
+                        "total": MONGO_NUMERIC_BAND}},
             {"$group": {"_id": None, "total": {"$sum": "$total"}, "count": {"$sum": 1}}},
         ]).to_list(1)
         expenses_agg = await tdb.expenses.aggregate([
-            {"$match": {"date": {"$gte": start_iso[:10], "$lt": end_iso[:10]}}},
+            {"$match": {"date": {"$gte": start_iso[:10], "$lt": end_iso[:10]},
+                        "amount": MONGO_NUMERIC_BAND}},
             {"$group": {"_id": None, "total": {"$sum": "$amount"}, "count": {"$sum": 1}}},
         ]).to_list(1)
         sales = sales_agg[0] if sales_agg else {"total": 0, "count": 0}
@@ -110,7 +118,12 @@ class ReportRobot:
                 pp = it.get("purchase_price")
                 if pp is None:
                     pp = pmap.get(it.get("product_id"), 0)
-                cogs += float(it.get("quantity", 0) or 0) * float(pp or 0)
+                # p617-002: one text quantity raised ValueError here and the
+                # tenant's report died silently forever (measured) — skip the
+                # poisoned line, keep the sweep and the exact sound figures.
+                q = ff(it.get("quantity", 0), 0)
+                p = ff(pp, 0)
+                cogs += q * p
         sales_total = round(sales.get("total", 0), 2)
         expenses_total = round(expenses.get("total", 0), 2)
         return {
@@ -128,6 +141,8 @@ class ReportRobot:
         pipeline = [
             {"$match": {"created_at": {"$gte": start_iso, "$lt": end_iso}, "status": {"$ne": "returned"}}},
             {"$unwind": {"path": "$items", "preserveNullAndEmptyArrays": False}},
+            {"$match": {"items.total": MONGO_NUMERIC_BAND,  # p617-002
+                        "items.quantity": MONGO_NUMERIC_BAND}},
             {"$group": {"_id": "$items.product_id", "name": {"$first": "$items.product_name"}, "qty": {"$sum": "$items.quantity"}, "revenue": {"$sum": "$items.total"}}},
             {"$sort": {"revenue": -1}},
             {"$limit": limit},
@@ -137,7 +152,7 @@ class ReportRobot:
 
     async def _top_customers(self, tdb, start_iso, end_iso, limit=5) -> dict:
         pipeline = [
-            {"$match": {"created_at": {"$gte": start_iso, "$lt": end_iso}, "status": {"$ne": "returned"}, "customer_id": {"$ne": None}}},
+            {"$match": {"created_at": {"$gte": start_iso, "$lt": end_iso}, "status": {"$ne": "returned"}, "customer_id": {"$ne": None}, "total": MONGO_NUMERIC_BAND}},  # p617-002
             {"$group": {"_id": "$customer_id", "name": {"$first": "$customer_name"}, "total": {"$sum": "$total"}, "count": {"$sum": 1}}},
             {"$sort": {"total": -1}},
             {"$limit": limit},
@@ -147,7 +162,7 @@ class ReportRobot:
 
     async def _employee_performance(self, tdb, start_iso, end_iso) -> dict:
         pipeline = [
-            {"$match": {"created_at": {"$gte": start_iso, "$lt": end_iso}, "status": {"$ne": "returned"}}},
+            {"$match": {"created_at": {"$gte": start_iso, "$lt": end_iso}, "status": {"$ne": "returned"}, "total": MONGO_NUMERIC_BAND}},  # p617-002
             {"$group": {"_id": "$created_by", "employee_name": {"$first": "$created_by"}, "total_sales": {"$sum": "$total"}, "sales_count": {"$sum": 1}}},
             {"$sort": {"total_sales": -1}},
         ]
@@ -274,11 +289,15 @@ class ReportRobot:
                 tdb = self.client[resolve_db_name(tid)]  # p348: كان يشتق الاسم القديم ويقرأ قاعدة فارغة
                 stats = await self._get_tenant_stats(tdb, start, end)
                 debt_agg = await tdb.sales.aggregate([
-                    {"$match": {"remaining": {"$gt": 0}}},
+                    {"$match": {"remaining": {"$gt": 0, "$lte": BAND}}},  # p617-002
                     {"$group": {"_id": None, "total": {"$sum": "$remaining"}, "count": {"$sum": 1}}},
                 ]).to_list(1)
                 debts = debt_agg[0] if debt_agg else {"total": 0, "count": 0}
                 cash_boxes = await tdb.cash_boxes.find({}, {"_id": 0}).to_list(10)
+                for _cb in cash_boxes:  # p617-002: no non-finite float is stored
+                    for _k, _v in list(_cb.items()):
+                        if isinstance(_v, float) and not math.isfinite(_v):
+                            _cb[_k] = None
                 month_key = start_dt.strftime("%Y-%m")
                 report = {
                     "id": f"monthly-{tenant['id']}-{month_key}",

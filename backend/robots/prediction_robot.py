@@ -10,6 +10,7 @@ from core.db_naming import (  # p348/p480
     is_tenant_db,
     tenant_db_is_active,
 )
+from robots._finite import ff  # p617-003
 
 logger = logging.getLogger(__name__)
 
@@ -117,12 +118,15 @@ class PredictionRobot:
                 {"created_at": {"$gte": cutoff}, "status": {"$ne": "returned"}},
                 {"_id": 0, "total": 1}).to_list(10000)
             total_predicted = 0
-            if sales and ML_AVAILABLE:
-                totals = [s.get("total", 0) for s in sales]
-                daily_avg = (sum(totals) / len(totals)) if totals else 0
-                total_predicted += daily_avg * days
-            elif sales:
-                daily_avg = sum(s.get("total", 0) for s in sales) / max(len(sales), 1)
+            # p617-003: finite+ceiling filter — one NaN/1e308 sale stored
+            # nan/1.4e308 into the tenant's prediction report (measured).
+            totals = []
+            for s in sales:
+                v = ff(s.get("total", 0))
+                if v is not None:
+                    totals.append(v)
+            if totals:
+                daily_avg = sum(totals) / len(totals)
                 total_predicted += daily_avg * days
             return {"predicted_revenue": round(total_predicted, 2), "days": days, "confidence": 0.7 if ML_AVAILABLE else 0.5}
         except Exception:

@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import uuid
 import io
 import logging
+import math
 import json
 
 from config.database import db, main_db, client
@@ -1200,6 +1201,16 @@ async def export_tenant_data(current_user: dict = Depends(require_tenant)):
 
 
 # ============ AUTO REPORTS API ============
+def _sanitize_finite(doc):  # p617-002: legacy poison (NaN/inf) must not 500 the reader
+    if isinstance(doc, float):
+        return doc if math.isfinite(doc) else None
+    if isinstance(doc, dict):
+        return {k: _sanitize_finite(v) for k, v in doc.items()}
+    if isinstance(doc, list):
+        return [_sanitize_finite(v) for v in doc]
+    return doc
+
+
 @router.get("/auto-reports")
 async def get_auto_reports(
     report_type: str = None, limit: int = Query(50, ge=1, le=200), user: dict = Depends(block_cashier)  # p527-002/p554
@@ -1215,7 +1226,7 @@ async def get_auto_reports(
         .limit(limit)
         .to_list(limit)
     )
-    return reports
+    return [_sanitize_finite(r) for r in reports]  # p617-002
 
 
 @router.get("/auto-reports/{report_id}")
@@ -1230,7 +1241,7 @@ async def get_auto_report_detail(
     if user.get("tenant_id") and user.get("user_type") != "super_admin" \
             and report.get("tenant_id") != user["tenant_id"]:
         raise HTTPException(status_code=404, detail="التقرير غير موجود")
-    return report
+    return _sanitize_finite(report)  # p617-002
 
 
 @router.get("/collection-reports")
@@ -1241,7 +1252,7 @@ async def get_collection_reports(admin: dict = Depends(get_super_admin)):
         .limit(12)
         .to_list(12)
     )
-    return reports
+    return [_sanitize_finite(r) for r in reports]  # p617-008
 
 
 @router.get("/system/info")

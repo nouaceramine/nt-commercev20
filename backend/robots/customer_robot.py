@@ -7,6 +7,7 @@ from datetime import datetime, timezone, timedelta
 import logging
 import uuid
 from core.db_naming import resolve_db_name  # p348
+from robots._finite import MONGO_NUMERIC_BAND, ff  # p617-006
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +57,12 @@ class CustomerRobot:
         """Segment customers by purchase frequency and value"""
         ninety_days = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat()
         pipeline = [
-            {"$match": {"created_at": {"$gte": ninety_days}, "customer_id": {"$ne": None}}},
+            # p617-006: the band excludes poison docs BEFORE grouping — one
+            # NaN sale turned the whole group's total_spent into NaN and the
+            # robot wrote it into the customer doc (measured).
+            {"$match": {"created_at": {"$gte": ninety_days},
+                        "customer_id": {"$ne": None},
+                        "total": MONGO_NUMERIC_BAND}},
             {"$group": {
                 "_id": "$customer_id",
                 "name": {"$first": "$customer_name"},
@@ -69,10 +75,16 @@ class CustomerRobot:
         customer_data = await tdb.sales.aggregate(pipeline).to_list(5000)
         if not customer_data:
             return
-        avg_spent = sum(c["total_spent"] for c in customer_data) / len(customer_data)
-        avg_freq = sum(c["order_count"] for c in customer_data) / len(customer_data)
+        # p617-006: belt-and-braces — even a slipped-through non-finite figure
+        # is excluded from the averages and never written back to the
+        # customer document.
+        clean = [c for c in customer_data if ff(c.get("total_spent")) is not None]
+        if not clean:
+            return
+        avg_spent = sum(c["total_spent"] for c in clean) / len(clean)
+        avg_freq = sum(c["order_count"] for c in clean) / len(clean)
         segments = []
-        for c in customer_data:
+        for c in clean:
             if c["total_spent"] > avg_spent * 2 and c["order_count"] > avg_freq * 1.5:
                 seg = "vip"
             elif c["total_spent"] > avg_spent:
@@ -89,7 +101,7 @@ class CustomerRobot:
                 "segment": seg,
                 "total_spent": round(c["total_spent"], 2),
                 "order_count": c["order_count"],
-                "avg_order": round(c["avg_order"], 2),
+                "avg_order": round(ff(c.get("avg_order"), 0), 2),
                 "last_purchase": c["last_purchase"],
             })
             await tdb.customers.update_one(
@@ -117,7 +129,7 @@ class CustomerRobot:
         """Find customers who haven't purchased in 60+ days"""
         sixty_days = (datetime.now(timezone.utc) - timedelta(days=60)).isoformat()
         pipeline = [
-            {"$match": {"customer_id": {"$ne": None}}},
+            {"$match": {"customer_id": {"$ne": None}, "total": MONGO_NUMERIC_BAND}},  # p617-006
             {"$group": {"_id": "$customer_id", "name": {"$first": "$customer_name"}, "last": {"$max": "$created_at"}, "total": {"$sum": "$total"}}},
             {"$match": {"last": {"$lt": sixty_days}}},
             {"$sort": {"total": -1}},
@@ -138,7 +150,7 @@ class CustomerRobot:
         """Find top VIP customers for special attention"""
         thirty_days = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
         pipeline = [
-            {"$match": {"created_at": {"$gte": thirty_days}, "customer_id": {"$ne": None}}},
+            {"$match": {"created_at": {"$gte": thirty_days}, "customer_id": {"$ne": None}, "total": MONGO_NUMERIC_BAND}},  # p617-006
             {"$group": {"_id": "$customer_id", "name": {"$first": "$customer_name"}, "total": {"$sum": "$total"}, "count": {"$sum": 1}}},
             {"$sort": {"total": -1}},
             {"$limit": 5},

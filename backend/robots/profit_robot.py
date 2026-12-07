@@ -10,6 +10,7 @@ from core.db_naming import (  # p348/p480
     is_tenant_db,
     tenant_db_is_active,
 )
+from robots._finite import ff  # p617-004
 
 logger = logging.getLogger(__name__)
 
@@ -126,9 +127,16 @@ class ProfitRobot:
                 {"created_at": {"$gte": today}, "status": {"$ne": "returned"}},
                 {"_id": 0}).to_list(5000)
             for sale in sales:
-                total_revenue += sale.get("total", 0)
+                # p617-004: poison lines are skipped, the sweep survives and
+                # nothing non-finite reaches the stored report (measured: nan
+                # revenue persisted into auto_reports).
+                v = ff(sale.get("total", 0))
+                if v is not None:
+                    total_revenue += v
                 for item in sale.get("items", []):
-                    total_cost += item.get("purchase_price", 0) * item.get("quantity", 0)
+                    pp = ff(item.get("purchase_price", 0), 0)
+                    q = ff(item.get("quantity", 0), 0)
+                    total_cost += pp * q
             return {"revenue": total_revenue, "cost": total_cost, "profit": total_revenue - total_cost}
         except Exception:
             return {"revenue": 0, "cost": 0, "profit": 0}
@@ -140,10 +148,11 @@ class ProfitRobot:
                 {"purchase_price": {"$gt": 0}}, {"_id": 0, "id": 1, "name_ar": 1, "name_en": 1, "purchase_price": 1, "retail_price": 1, "wholesale_price": 1}
             ).to_list(1000)
             for p in products:
-                sell_price = p.get("retail_price", 0) or p.get("wholesale_price", 0)
-                if sell_price <= 0:
+                sell_price = ff(p.get("retail_price", 0)) or ff(p.get("wholesale_price", 0))  # p617-004
+                cost = ff(p.get("purchase_price", 0))
+                if not sell_price or not cost or sell_price <= 0 or cost <= 0:
                     continue
-                margin = ((sell_price - p.get("purchase_price", 0)) / p.get("purchase_price", 1)) * 100
+                margin = ((sell_price - cost) / cost) * 100
                 if margin < 10:
                     results.append({"id": p["id"], "name": p.get("name_ar", p.get("name_en", "")), "margin": round(margin, 2)})
         except Exception:
@@ -157,8 +166,11 @@ class ProfitRobot:
                 {"purchase_price": {"$gt": 0}}, {"_id": 0, "id": 1, "name_ar": 1, "name_en": 1, "purchase_price": 1, "retail_price": 1, "wholesale_price": 1}
             ).to_list(1000)
             for p in products:
-                sell_price = p.get("retail_price", 0) or p.get("wholesale_price", 0)
-                profit = sell_price - p.get("purchase_price", 0)
+                sell_price = ff(p.get("retail_price", 0)) or ff(p.get("wholesale_price", 0))  # p617-004
+                cost = ff(p.get("purchase_price", 0))
+                if sell_price is None or cost is None or not sell_price:
+                    continue
+                profit = sell_price - cost
                 results.append({"id": p["id"], "name": p.get("name_ar", p.get("name_en", "")), "profit_per_unit": profit})
             results.sort(key=lambda x: x["profit_per_unit"], reverse=True)
         except Exception:
