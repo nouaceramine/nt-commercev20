@@ -83,6 +83,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         unboxed_exp_agg = await db.expenses.aggregate([
             {"$match": {
                 "date": {"$gte": today, "$lt": next_day},
+                "amount": dict(FINITE_BAND),  # p614-005: one NaN expense NaN'd the whole capital
                 "$or": [{"payment_method": {"$exists": False}}, {"payment_method": None}, {"payment_method": ""}],
                 "currency": {"$ne": "USD"},
             }},
@@ -96,7 +97,8 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             if main_db is not None:
                 _ent = admin.get("tenant_id") or admin.get("id", "")
                 _w = await main_db.wallets.find_one({"entity_id": _ent}, {"_id": 0, "balance": 1})
-                flexy_wallet_balance = round(float((_w or {}).get("balance", 0) or 0), 2)
+                # p614-005: float(x or 0) kept NaN truthy -> nan -> capital 0
+                flexy_wallet_balance = round(finite_or_zero((_w or {}).get("balance")), 2)
         except Exception:
             flexy_wallet_balance = 0.0
         sim_slots_list = await db.sim_slots.find({}, {"_id": 0}).to_list(20)
@@ -711,14 +713,19 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         }
 
         # 3) Balance recharge service
+        # p614-004: P581-001/P603-001 doctrine — one NaN recharge NaN'd
+        # the whole $sum (`or 0` keeps NaN truthy), zeroing total_revenue and
+        # hiding the day's SOUND revenue. Band the poison out of the match
+        # and clamp the read: poison counts 0, the sound rows flow.
         recharge_agg = await db.recharges.aggregate([
-            {"$match": {"created_at": in_day}},
+            {"$match": {"created_at": in_day, "amount": dict(FINITE_BAND),
+                        "profit": dict(FINITE_BAND)}},
             {"$group": {"_id": None, "count": {"$sum": 1}, "amount": {"$sum": "$amount"}, "profit": {"$sum": "$profit"}}}
         ]).to_list(1)
         recharge = {"count": 0, "amount": 0, "profit": 0}
         if recharge_agg:
             r0 = recharge_agg[0]
-            recharge = {"count": r0.get("count", 0), "amount": round(r0.get("amount") or 0, 2), "profit": round(r0.get("profit") or 0, 2)}
+            recharge = {"count": r0.get("count", 0), "amount": round(finite_or_zero(r0.get("amount")), 2), "profit": round(finite_or_zero(r0.get("profit")), 2)}
 
         # 4) Digital services / IPTV
         dig_docs = await db.digital_orders.find({"created_at": in_day}, {"_id": 0, "status": 1, "amount": 1, "product_type": 1}).to_list(3000)
@@ -792,7 +799,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         # 6) Expenses + capital snapshot
         # p148: expenses.date is a full ISO datetime — exact string match never hits; use the day range
         exp_agg = await db.expenses.aggregate([
-            {"$match": {"date": in_day}},
+            {"$match": {"date": in_day, "amount": dict(FINITE_BAND)}},  # p614-005
             {"$group": {"_id": None, "total": {"$sum": "$amount"}, "count": {"$sum": 1}}}
         ]).to_list(1)
         expenses = {"total": round(exp_agg[0]["total"], 2), "count": exp_agg[0]["count"]} if exp_agg else {"total": 0, "count": 0}
@@ -810,6 +817,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         unboxed_exp_agg2 = await db.expenses.aggregate([
             {"$match": {
                 "date": in_day,
+                "amount": dict(FINITE_BAND),  # p614-005
                 "$or": [{"payment_method": {"$exists": False}}, {"payment_method": None}, {"payment_method": ""}],
                 "currency": {"$ne": "USD"},
             }},
@@ -823,7 +831,8 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             if main_db is not None:
                 _ent2 = admin.get("tenant_id") or admin.get("id", "")
                 _w2 = await main_db.wallets.find_one({"entity_id": _ent2}, {"_id": 0, "balance": 1})
-                flexy_wallet2 = round(float((_w2 or {}).get("balance", 0) or 0), 2)
+                # p614-005: same NaN-wallet doctrine as /stats
+                flexy_wallet2 = round(finite_or_zero((_w2 or {}).get("balance")), 2)
         except Exception:
             flexy_wallet2 = 0.0
         sim_slots2 = await db.sim_slots.find({}, {"_id": 0}).to_list(20)

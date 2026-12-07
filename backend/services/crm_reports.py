@@ -14,6 +14,8 @@ from datetime import datetime, timezone, timedelta
 
 from pymongo.errors import DuplicateKeyError
 
+from utils.money import finite_or_zero  # p614-006
+
 logger = logging.getLogger(__name__)
 
 CHECK_INTERVAL = 600          # فحص كل 10 دقائق
@@ -54,7 +56,10 @@ async def build_matching_snapshot(tdb) -> dict:
     for u in units:
         best = max(((score_unit_for_client(u, c), c) for c in clients), key=lambda x: x[0], default=(0, None))
         if best[0] > 0:
-            unit_matches.append({"unit_code": u.get("code"), "unit_id": u["id"], "price": u.get("price"),
+            # p614-006: a raw NaN unit price was STORED in the snapshot,
+            # then strict-JSON 500'd generate AND the reports list
+            unit_matches.append({"unit_code": u.get("code"), "unit_id": u["id"],
+                                 "price": finite_or_zero(u.get("price")),
                                  "client_name": best[1]["name"], "client_id": best[1]["id"], "score": best[0]})
     client_matches = []
     for c in clients:

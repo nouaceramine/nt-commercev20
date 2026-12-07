@@ -2,7 +2,7 @@
 Advanced Tax Reports Routes
 VAT calculations, tax period reports, tax summaries
 """
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Path
 from pydantic import BaseModel
 from typing import Optional
 from datetime import datetime, timezone
@@ -41,6 +41,18 @@ class TaxReportResponse(BaseModel):
     taxable_income: float
     tax_amount: float
     summary: dict
+
+
+def _date_wall(value, label):
+    """p614-003: P603-006 doctrine — a garbage bound must never become a
+    silent all-zero official report (and a non-digit prefix used to crash
+    int(start[:4]) with a bare 500 in declarations). Real calendar dates
+    only; validation only, window semantics unchanged."""
+    try:
+        datetime.strptime(str(value)[:10], "%Y-%m-%d")
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400,
+                            detail=f"{label} غير صالح — المطلوب YYYY-MM-DD")
 
 
 def create_tax_routes(db, get_current_user, block_cashier) -> dict:  # p524: cashier block
@@ -131,6 +143,8 @@ def create_tax_routes(db, get_current_user, block_cashier) -> dict:  # p524: cas
         current_user: dict = Depends(get_current_user),
     ):
         """Generate comprehensive tax report for a period"""
+        _date_wall(start_date, "تاريخ البداية")  # p614-003
+        _date_wall(end_date, "تاريخ النهاية")  # p614-003
         # p545: a date-only end_date ("2026-10-31") compares lexicographically
         # against ISO created_at WITH a time suffix, silently excluding the
         # entire end day from every pipeline below (proven: sales on the 31st
@@ -270,6 +284,11 @@ def create_tax_routes(db, get_current_user, block_cashier) -> dict:  # p524: cas
         current_user: dict = Depends(block_cashier),  # p524
     ):
         """Create/file a tax declaration"""
+        # p614-003: wall the period BEFORE any compute/store — a garbage
+        # start_date crashed int("garb") with a bare 500, and an invalid
+        # calendar date stored a FABRICATED all-zero official filing
+        _date_wall(period.start_date, "تاريخ البداية")
+        _date_wall(period.end_date, "تاريخ النهاية")
         # Generate the report first
         report = await get_tax_report(
             start_date=period.start_date,
@@ -317,7 +336,8 @@ def create_tax_routes(db, get_current_user, block_cashier) -> dict:  # p524: cas
 
     @router.get("/summary/{year}")
     async def get_annual_tax_summary(
-        year: int,
+        # p614-003: absurd years (3, 99999) produced silent all-zero windows
+        year: int = Path(ge=1900, le=2100),
         current_user: dict = Depends(get_current_user),
     ):
         """Get annual tax summary with quarterly breakdown"""

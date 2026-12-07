@@ -24,12 +24,27 @@ def _local_dt(iso_value):
     return dt.astimezone(DZ_TZ)
 
 
+def _date_wall(value, label):
+    """p614-001: P603-006 doctrine — garbage bounds are rejected, never a
+    silent wrong window (validation only; the original string keeps the
+    exact window semantics)."""
+    if value is None:
+        return
+    try:
+        datetime.strptime(str(value)[:10], "%Y-%m-%d")
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400,
+                            detail=f"{label} غير صالح — المطلوب YYYY-MM-DD")
+
+
 def create_advanced_sales_routes(db, get_current_user, get_tenant_admin, require_tenant) -> dict:
     router = APIRouter(prefix="/sales", tags=["advanced-sales"])
 
     @router.get("/advanced-report")
     async def get_advanced_sales_report(start_date: Optional[str] = None, end_date: Optional[str] = None, employee_id: Optional[str] = None, customer_id: Optional[str] = None, product_id: Optional[str] = None, payment_method: Optional[str] = None, admin: dict = Depends(get_tenant_admin)):
         query = {"status": {"$ne": "returned"}}
+        _date_wall(start_date, "تاريخ البداية")  # p614-001
+        _date_wall(end_date, "تاريخ النهاية")  # p614-001
         if start_date:
             query["created_at"] = {"$gte": start_date}
         if end_date:
@@ -85,6 +100,8 @@ def create_advanced_sales_routes(db, get_current_user, get_tenant_admin, require
     @router.get("/employee-report/{employee_id}")
     async def get_employee_sales_report(employee_id: str, start_date: Optional[str] = None, end_date: Optional[str] = None, admin: dict = Depends(get_tenant_admin)):
         query = {"employee_id": employee_id, "status": {"$ne": "returned"}}
+        _date_wall(start_date, "تاريخ البداية")  # p614-001
+        _date_wall(end_date, "تاريخ النهاية")  # p614-001
         if start_date:
             query["created_at"] = {"$gte": start_date}
         if end_date:
@@ -131,6 +148,8 @@ def create_advanced_sales_routes(db, get_current_user, get_tenant_admin, require
     @router.get("/returns-report")
     async def get_returns_report(start_date: Optional[str] = None, end_date: Optional[str] = None, admin: dict = Depends(get_tenant_admin)):
         query = {"status": "returned"}
+        _date_wall(start_date, "تاريخ البداية")  # p614-001
+        _date_wall(end_date, "تاريخ النهاية")  # p614-001
         if start_date:
             query["returned_at"] = {"$gte": start_date}
         if end_date:

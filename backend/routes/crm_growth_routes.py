@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from pymongo.errors import DuplicateKeyError
 
 from utils.ids import new_id
+from utils.money import sanitize_finite_tree as _sft  # p614-006
 from utils.permissions import create_cashier_block
 from .crm_routes import normalize_phone
 
@@ -366,7 +367,9 @@ def create_crm_growth_routes(db, get_current_user, get_tenant_admin, require_ten
                            _cb: dict = Depends(block_cashier)):
         q = {"period": period} if period in ("weekly", "monthly") else {}
         cursor = db.crm_reports.find(q).sort("generated_at", -1).limit(60)
-        return {"items": [_clean(d) async for d in cursor]}
+        # p614-006: a legacy-poisoned snapshot (raw NaN price stored before
+        # the write wall) reads as 0 — never a strict-JSON 500 on the list
+        return _sft({"items": [_clean(d) async for d in cursor]})
 
     @router.post("/reports/generate")
     async def generate_report(payload: dict, user: dict = Depends(get_tenant_admin)):
@@ -375,7 +378,7 @@ def create_crm_growth_routes(db, get_current_user, get_tenant_admin, require_ten
         if period not in ("weekly", "monthly"):
             raise HTTPException(status_code=422, detail="bad_period")
         doc = await generate_and_store(db, period, trigger="manual")
-        return doc
+        return _sft(doc)  # p614-006
 
     # ── Performance → payroll commission link (M13c) ────────────────────────
     @router.post("/performance/apply-commissions")

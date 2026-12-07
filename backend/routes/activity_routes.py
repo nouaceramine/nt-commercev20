@@ -5,8 +5,22 @@ Sources: sales (created_by), cashbox transactions, audit_log, attendance.
 """
 from fastapi import APIRouter, Depends, HTTPException
 from typing import Optional
+from datetime import datetime
 
 from utils.money import finite_or_zero as _fz, sanitize_finite_tree as _sft  # p583-003/p603-007
+
+
+def _date_wall(value, label):
+    """p614-002: P603-006 doctrine — garbage bounds are rejected, never a
+    silent wrong window (validation only; the original string keeps the
+    exact window semantics)."""
+    if value is None:
+        return
+    try:
+        datetime.strptime(str(value)[:10], "%Y-%m-%d")
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400,
+                            detail=f"{label} غير صالح — المطلوب YYYY-MM-DD")
 
 
 def create_activity_routes(db, get_current_user) -> dict:
@@ -24,6 +38,8 @@ def create_activity_routes(db, get_current_user) -> dict:
         user: dict = Depends(require_permission("employees.view")),
     ):
         limit = max(1, min(limit, 300))
+        _date_wall(start_date, "تاريخ البداية")  # p614-002
+        _date_wall(end_date, "تاريخ النهاية")  # p614-002
         date_q = {}
         if start_date:
             date_q["$gte"] = start_date
@@ -154,6 +170,8 @@ def create_activity_routes(db, get_current_user) -> dict:
     ):
         """كل عمليات الزبون: مبيعات، تسديدات ديون، تصليحات، طلبات المتجر."""
         limit = max(1, min(limit, 500))
+        _date_wall(start_date, "تاريخ البداية")  # p614-002
+        _date_wall(end_date, "تاريخ النهاية")  # p614-002
         customer = await db.customers.find_one({"id": customer_id}, {"_id": 0, "id": 1, "name": 1, "phone": 1})
         if not customer:
             raise HTTPException(status_code=404, detail="الزبون غير موجود")
@@ -234,6 +252,8 @@ def create_activity_routes(db, get_current_user) -> dict:
     ):
         """كل عمليات المنتج: مبيعات، مشتريات، تغييرات سعر، تدقيق، تالف، دُفعات."""
         limit = max(1, min(limit, 500))
+        _date_wall(start_date, "تاريخ البداية")  # p614-002
+        _date_wall(end_date, "تاريخ النهاية")  # p614-002
         product = await db.products.find_one({"id": product_id}, {"_id": 0, "id": 1, "name": 1, "name_ar": 1, "name_en": 1})
         if not product:
             raise HTTPException(status_code=404, detail="المنتج غير موجود")
@@ -349,6 +369,8 @@ def create_activity_routes(db, get_current_user) -> dict:
     ):
         """كل عمليات المورد: مشتريات، دفعات (من سجل payments للفواتير)، دفعات مسبقة."""
         limit = max(1, min(limit, 500))
+        _date_wall(start_date, "تاريخ البداية")  # p614-002
+        _date_wall(end_date, "تاريخ النهاية")  # p614-002
         supplier = await db.suppliers.find_one({"id": supplier_id}, {"_id": 0, "id": 1, "name": 1})
         if not supplier:
             raise HTTPException(status_code=404, detail="المورد غير موجود")
@@ -404,6 +426,8 @@ def create_activity_routes(db, get_current_user) -> dict:
         user: dict = Depends(require_permission("employees.view")),
     ):
         """Per-employee sales performance: totals, invoice count, avg basket."""
+        _date_wall(start_date, "تاريخ البداية")  # p614-002
+        _date_wall(end_date, "تاريخ النهاية")  # p614-002
         match = {}
         date_q = {}
         if start_date:
@@ -412,6 +436,10 @@ def create_activity_routes(db, get_current_user) -> dict:
             date_q["$lte"] = end_date + ("T23:59:59" if len(end_date) == 10 else "")
         if date_q:
             match["created_at"] = date_q
+        # p614-007: returned sales are not performance (p554/p573-001
+        # doctrine — every other report excludes them; the board counted a
+        # returned 300 as 2767/4 instead of 2467/3)
+        match["status"] = {"$ne": "returned"}
 
         # p603-007: P593-004 doctrine — $convert every numeric operand
         # (text -> 0, missing/null -> 0); NaN converts cleanly and the exit
