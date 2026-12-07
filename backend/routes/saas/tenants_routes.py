@@ -113,6 +113,13 @@ async def get_tenants(admin: dict = Depends(get_super_admin)):
         tenant["plan_name"] = plan.get("name_ar", "") if plan else ""
         agent_id = tenant.get("agent_id")
         tenant["agent_name"] = agents_map.get(agent_id, "") if agent_id else ""
+        # p622-003: a TEST- named row IS a test tenant even when the flag was
+        # never written — the list used to answer is_test=False while the
+        # monitoring endpoint answered True for the same row (measured).
+        # Same doctrine as helpers.real_tenants_q / monitoring_routes.
+        tenant["is_test"] = bool(
+            tenant.get("is_test") or tenant.get("is_permanent_test")
+        ) or str(tenant.get("name") or "").upper().startswith("TEST-")
 
         tenant_db = get_tenant_db(tenant['id'])
         products_count = await tenant_db.products.count_documents({})

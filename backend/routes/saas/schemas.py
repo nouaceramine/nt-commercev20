@@ -154,6 +154,19 @@ class TenantCreate(BaseModel):
     business_type: str = "retail"
     role: str = "admin"
 
+    @field_validator("name")
+    @classmethod
+    def _validate_create_name(cls, v: str) -> str:
+        # p622-001: normalize whitespace on every API creation path —
+        # a space-padded name ("  test-x") dodges the ^TEST- counter doctrine
+        # and pollutes receipts/headers. The reserved-prefix REJECTION lives
+        # on the public register path only (admin fixtures legitimately use
+        # TEST-* names — core-suite conftest creates them via the admin API).
+        v = (v or "").strip()
+        if not v:
+            raise ValueError("اسم النشاط مطلوب")
+        return v
+
     @field_validator("email")
     @classmethod
     def _validate_create_email(cls, v: str) -> str:

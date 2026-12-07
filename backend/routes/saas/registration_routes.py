@@ -86,6 +86,41 @@ def _max_tenants() -> int:
         return 0
 
 
+# ── p622-002: the cap check was check-then-act — 4 concurrent registrations ──
+# ── at cap-1 ALL passed the count and inserted (measured 503 > 500). ────────
+# ── Atomic cross-worker claim (p618-004 idiom): one registration at a time ──
+# ── re-counts inside the claim; the cap can never be exceeded. ──────────────
+_REG_LOCK_ID = "__register_cap_lock__"
+_REG_LOCK_TTL_S = 60
+
+
+async def _claim_register_slot():
+    """Atomic cross-worker claim on the cap decision. One winner; the loser's
+    filter misses and its upsert hits DuplicateKeyError. None = busy/fail-closed."""
+    token = uuid.uuid4().hex
+    now = datetime.now(timezone.utc)
+    try:
+        await db.platform_locks.find_one_and_update(
+            {"_id": _REG_LOCK_ID,
+             "$or": [{"expires_at": {"$lt": now.isoformat()}},
+                     {"expires_at": {"$exists": False}}]},
+            {"$set": {"expires_at": (now + timedelta(seconds=_REG_LOCK_TTL_S)).isoformat(),
+                      "holder": token}},
+            upsert=True)
+        return token
+    except DuplicateKeyError:
+        return None
+    except Exception:  # noqa: BLE001
+        return None  # mongo hiccup — fail closed (409), never silently uncapped
+
+
+async def _release_register_slot(token) -> None:
+    try:
+        await db.platform_locks.delete_one({"_id": _REG_LOCK_ID, "holder": token})
+    except Exception:  # noqa: BLE001
+        pass  # TTL sweeps a lost release
+
+
 @router.post("/saas/register")
 async def register_tenant(tenant: TenantCreate):
     # Enforce the platform-wide tenant cap when MAX_TENANTS > 0
@@ -97,6 +132,16 @@ async def register_tenant(tenant: TenantCreate):
                 status_code=400,
                 detail=f"تم بلوغ الحدّ الأقصى للمستأجرين على المنصّة ({cap}). الرجاء التواصل مع الإدارة.",
             )
+
+    # p622-001: the audit-fixture prefix is reserved on the PUBLIC path.
+    # A registrant naming the business "TEST-*" is EXCLUDED from the cap count
+    # (p621 real_tenants_q doctrine), so the cap never advanced for them and
+    # unlimited registrations slipped under a full cap (measured: 200+200 at
+    # 499/500 real). Admin/agent creation paths keep the prefix for fixtures.
+    if (tenant.name or "").upper().startswith("TEST-"):
+        raise HTTPException(
+            status_code=400,
+            detail="اسم محجوز — بادئة TEST- غير متاحة للتسجيل العام.")
 
     existing = await db.saas_tenants.find_one({"email": email_ci(tenant.email)})
     if existing:
@@ -190,7 +235,25 @@ async def register_tenant(tenant: TenantCreate):
     # Reserve first: concurrent public registrations cannot both create a tenant.
     await reserve_identity(tenant.email, "owner", tenant_id, tenant_id=tenant_id, name=tenant.name)
     try:
-        await db.saas_tenants.insert_one(tenant_doc)
+        # p622-002: authoritative cap decision under the atomic claim —
+        # re-count INSIDE the lock, insert, release. The early check above
+        # stays as a cheap fast-path rejection only.
+        if cap > 0:
+            _slot = await _claim_register_slot()
+            if _slot is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail="تسجيل آخر قيد التنفيذ حالياً — أعد المحاولة بعد لحظات.")
+            try:
+                if await db.saas_tenants.count_documents(real_tenants_q()) >= cap:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"تم بلوغ الحدّ الأقصى للمستأجرين على المنصّة ({cap}). الرجاء التواصل مع الإدارة.")
+                await db.saas_tenants.insert_one(tenant_doc)
+            finally:
+                await _release_register_slot(_slot)
+        else:
+            await db.saas_tenants.insert_one(tenant_doc)
         register_db_name(tenant_id, _db_name)  # p347
         # Golden template provisioning (p31): full collections/indexes/seeds;
         # legacy seeding kept as fallback if the template is missing/broken.
