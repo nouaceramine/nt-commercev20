@@ -45,28 +45,41 @@ async def test_ai_insights_endpoint():
 @pytest.mark.asyncio
 async def test_email_settings_round_trip():
     """Super-admin can GET/PUT email settings — keys are masked in GET response."""
+    # p619: snapshot the REAL doc up front and restore it at the end — the old
+    # "cleanup" wiped keys unconditionally and would destroy a production key
+    # (and its fake-write round trips polluted prod settings history).
+    from config.database import main_db as _mdb
+    from services.email_service import invalidate_email_settings_cache as _inv
+    baseline = await _mdb.platform_settings.find_one({"_id": "email_settings"})
     token = await _login(SUPER_EMAIL, SUPER_PASS)
     h = {"Authorization": f"Bearer {token}"}
-    async with httpx.AsyncClient(timeout=10) as c:
-        # GET baseline
-        r = await c.get(f"{BASE_URL}/saas/email-settings", headers=h)
-        assert r.status_code == 200
-        # PUT a fake key
-        r = await c.put(
-            f"{BASE_URL}/saas/email-settings",
-            headers=h,
-            json={"resend_api_key": "re_test_ABCDEFGHIJ1234", "sender_email": "test@example.com"},
-        )
-        assert r.status_code == 200
-        # GET again — masked
-        r = await c.get(f"{BASE_URL}/saas/email-settings", headers=h)
-        data = r.json()
-        assert data["has_resend_key"] is True
-        assert data["resend_api_key_masked"].endswith("1234")
-        assert "re_test_ABCDEFGHIJ1234" not in data["resend_api_key_masked"]
-        assert data["sender_email"] == "test@example.com"
-        # Cleanup — wipe the key
-        await c.put(f"{BASE_URL}/saas/email-settings", headers=h, json={"resend_api_key": "", "sendgrid_api_key": "", "sender_email": ""})
+    try:
+        async with httpx.AsyncClient(timeout=10) as c:
+            # GET baseline
+            r = await c.get(f"{BASE_URL}/saas/email-settings", headers=h)
+            assert r.status_code == 200
+            # PUT a fake key
+            r = await c.put(
+                f"{BASE_URL}/saas/email-settings",
+                headers=h,
+                json={"resend_api_key": "re_test_ABCDEFGHIJ1234", "sender_email": "test@example.com"},
+            )
+            assert r.status_code == 200
+            # GET again — masked
+            r = await c.get(f"{BASE_URL}/saas/email-settings", headers=h)
+            data = r.json()
+            assert data["has_resend_key"] is True
+            assert data["resend_api_key_masked"].endswith("1234")
+            assert "re_test_ABCDEFGHIJ1234" not in data["resend_api_key_masked"]
+            assert data["sender_email"] == "test@example.com"
+    finally:
+        if baseline is None:
+            await _mdb.platform_settings.delete_one({"_id": "email_settings"})
+        else:
+            await _mdb.platform_settings.replace_one(
+                {"_id": "email_settings"}, baseline, upsert=True
+            )
+        _inv()
 
 
 @pytest.mark.asyncio

@@ -7,7 +7,7 @@ main_db.platform_settings with _id='email_settings'.
 Secrets are returned MASKED in GET responses (only last 4 chars).
 """
 from fastapi import APIRouter, Depends, HTTPException, Header
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone  # p619: timedelta for snapshot retention
 
 from config.database import main_db
 from services.email_service import (
@@ -58,6 +58,24 @@ async def update_email_settings(body: dict, admin: dict = Depends(get_super_admi
     provider_preference: 'auto' | 'resend' | 'sendgrid' | 'brevo' | 'mock'
     """
     existing = await main_db.platform_settings.find_one({"_id": "email_settings"}) or {}
+    # p619: snapshot-on-write — audit-wave live tests (TEST-P61x-LIVE-SA) and
+    # manual edits overwrote provider keys with no way back (P619 incident:
+    # a dead brevo key left the platform unable to send ANY email). Keep a
+    # rolling 90-day history in platform_settings_history.
+    if existing:
+        try:
+            await main_db.platform_settings_history.insert_one({
+                "doc_id": "email_settings",
+                "snapshot_at": datetime.now(timezone.utc).isoformat(),
+                "snapshot_by": admin.get("id"),
+                "doc": existing,
+            })
+            _cutoff = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat()
+            await main_db.platform_settings_history.delete_many(
+                {"doc_id": "email_settings", "snapshot_at": {"$lt": _cutoff}}
+            )
+        except Exception:  # noqa: BLE001 — history must never block the write
+            pass
     updates = {"updated_at": datetime.now(timezone.utc).isoformat(), "updated_by": admin.get("id")}
 
     for key in ("resend_api_key", "sendgrid_api_key", "brevo_api_key", "sender_email", "provider_preference"):
