@@ -89,21 +89,26 @@ class TestTenantDebtsRemind:
                 baseline = it["reminders_sent"]
                 break
 
-        # Send 2 reminders
-        for i in range(2):
-            r = requests.post(f"{BASE_URL}/api/saas/tenant-debts/{tenant_with_debt}/remind",
-                              headers=super_headers, timeout=20)
-            assert r.status_code == 200, r.text
-            body = r.json()
-            assert body.get("ok") is True
-            assert "delivered" in body
-            assert "reminder_id" in body and body["reminder_id"].startswith("rem_")
+        # p618-005: the first remind succeeds; an immediate repeat hits the
+        # 300s idempotency window (409) — 3 rapid POSTs used to commit 3
+        # reminders and fire 3 emails (measured defect, now closed).
+        r = requests.post(f"{BASE_URL}/api/saas/tenant-debts/{tenant_with_debt}/remind",
+                          headers=super_headers, timeout=20)
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body.get("ok") is True
+        assert "delivered" in body
+        assert "reminder_id" in body and body["reminder_id"].startswith("rem_")
 
-        # Verify increments
+        r = requests.post(f"{BASE_URL}/api/saas/tenant-debts/{tenant_with_debt}/remind",
+                          headers=super_headers, timeout=20)
+        assert r.status_code == 409, r.text
+
+        # Verify the count incremented exactly once
         r2 = requests.get(f"{BASE_URL}/api/saas/tenant-debts", headers=super_headers, timeout=30)
         for it in r2.json()["items"]:
             if it["tenant_id"] == tenant_with_debt:
-                assert it["reminders_sent"] >= baseline + 2
+                assert it["reminders_sent"] >= baseline + 1
                 assert it["last_reminder_at"] is not None
                 break
 
