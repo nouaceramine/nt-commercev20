@@ -48,6 +48,11 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
             doc.get("total"), doc.get("paid_amount"), doc.get("remaining"),
             *[x.get("amount") for x in pays if isinstance(x, dict)])
 
+    class PurchasePaymentCreate(BaseModel):
+        # p620: دفعة دلتا على فاتورة — المدير يسجّل ما يسلّمه للمورد الآن من الصندوق الذي يختاره
+        amount: float = Field(gt=0, le=1e12, allow_inf_nan=False)
+        payment_method: str = "cash"
+
     class PurchaseUpdate(BaseModel):
         # p572-002: no finite wall — NaN bypassed every range check
         # (nan < 0 and nan > total are both False), stored paid_amount=nan,
@@ -801,6 +806,102 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
                 ):
                     raise
                 await asyncio.sleep(0.02 * (2 ** attempt))
+
+    # ── Record Payment (p620) ──
+    @router.post("/{purchase_id}/payments", status_code=201)
+    async def add_purchase_payment(purchase_id: str, payment: PurchasePaymentCreate, admin: dict = Depends(require_permission("purchases.edit"))):
+        import asyncio
+        from config.database import client
+        from pymongo.errors import DuplicateKeyError, PyMongoError
+        for attempt in range(5):
+            try:
+                async with await client.start_session() as tx_session:
+                    async with tx_session.start_transaction():
+                        return await _add_purchase_payment_impl(purchase_id, payment, admin, tx_session)
+            except (DuplicateKeyError, PyMongoError) as exc:
+                if attempt == 4 or (
+                    not isinstance(exc, DuplicateKeyError)
+                    and not exc.has_error_label("TransientTransactionError")
+                ):
+                    raise
+                await asyncio.sleep(0.02 * (2 ** attempt))
+
+    async def _add_purchase_payment_impl(purchase_id: str, payment, admin, session):
+        # p620: delta-based payment against ONE invoice — the manager hands the
+        # supplier cash at the office and records it here, from the box he
+        # actually pays from. Same walls as the update path (non-finite doc,
+        # ghost box) but the method is per-payment, not the invoice's.
+        purchase = await db.purchases.find_one({"id": purchase_id}, session=session)
+        if not purchase:
+            raise HTTPException(status_code=404, detail="Purchase not found")
+        if not _doc_money_finite(purchase):
+            raise HTTPException(status_code=409, detail=NON_FINITE_DOC_DETAIL)
+        method = (payment.payment_method or "cash").strip()
+        if method not in ("cash", "bank", "wallet", "safe", "personal"):
+            raise HTTPException(status_code=400, detail="طريقة دفع غير صالحة")
+        amount = float(payment.amount)
+        old_paid = float(purchase.get("paid_amount", 0) or 0)
+        old_total = float(purchase.get("total", 0) or 0)
+        old_remaining = float(purchase.get("remaining", 0) or 0)
+        if old_remaining <= 0.001:
+            raise HTTPException(status_code=409, detail="الفاتورة مسدّدة بالكامل")
+        if amount > old_remaining + 0.001:
+            raise HTTPException(status_code=400, detail=f"المبلغ أكبر من المتبقي ({old_remaining:.2f})")
+        financial_active = purchase.get("financial_status") == "active" or (
+            "financial_status" not in purchase and purchase.get("stock_status", "confirmed") == "confirmed"
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        new_paid = old_paid + amount
+        new_remaining = max(0.0, old_total - new_paid)
+        new_status = "paid" if new_remaining <= 0.001 else "partial"
+        payment_id = str(uuid.uuid4())
+        if financial_active:
+            await adjust_supplier_mirror(
+                db, purchase["supplier_id"], balance=-amount, session=session
+            )
+            if not await db.cash_boxes.find_one({"id": method}, {"_id": 0, "id": 1}, session=session):
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"الصندوق '{method}' غير موجود لدى هذا المستأجر — راجع الدعم لتهيئة الصناديق")
+            await db.cash_boxes.update_one(
+                {"id": method}, {"$inc": {"balance": -amount}, "$set": {"updated_at": now}},
+                session=session,
+            )
+            await db.transactions.insert_one({
+                "id": payment_id, "cash_box_id": method,
+                "type": "expense", "amount": amount,
+                "description": f"دفعة مورد - فاتورة شراء {purchase.get('invoice_number', '')}",
+                "reference_type": "purchase", "reference_id": purchase_id,
+                "created_at": now, "created_by": admin["name"],
+            }, session=session)
+            from services.outbox import outbox_write
+            from config.database import main_db as _main_db
+            await outbox_write(
+                _main_db, "purchase.payment_recorded",
+                {
+                    "payment_id": payment_id, "purchase_id": purchase_id,
+                    "invoice_number": purchase.get("invoice_number", ""),
+                    "amount": amount, "payment_method": method,
+                },
+                tenant_id=admin.get("tenant_id") or "platform",
+                source="purchases_routes", session=session,
+            )
+        await db.purchases.update_one(
+            {"id": purchase_id},
+            {
+                "$set": {
+                    "paid_amount": new_paid, "remaining": new_remaining,
+                    "status": new_status, "updated_at": now, "updated_by": admin["name"],
+                },
+                "$push": {"payments": {
+                    "id": payment_id, "amount": amount, "method": method,
+                    "at": now, "by": admin["name"],
+                }},
+            },
+            session=session,
+        )
+        updated_purchase = await db.purchases.find_one({"id": purchase_id}, {"_id": 0}, session=session)
+        return {"ok": True, "payment_id": payment_id, "purchase": updated_purchase}
 
     # ── Delete Purchase ──
     async def _delete_purchase_impl(purchase_id: str, admin: dict, session):

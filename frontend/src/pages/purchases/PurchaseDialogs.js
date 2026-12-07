@@ -45,6 +45,14 @@ export default function PurchaseDialogs({
   // New Supplier Dialog
   showNewSupplierDialog, newSupplierData, setNewSupplierData,
   addingSupplier, handleAddSupplier,
+  // p620a: Quick Product Dialog
+  showQuickProductDialog, setShowQuickProductDialog,
+  quickProductData, setQuickProductData,
+  addingQuickProduct, handleQuickAddProduct,
+  // p620b: Pay Purchase Dialog
+  showPayPurchaseDialog, setShowPayPurchaseDialog, payTargetPurchase,
+  payPurchaseAmount, setPayPurchaseAmount, payPurchaseMethod, setPayPurchaseMethod,
+  payingPurchase, handlePayPurchase,
   // Edit Prices Dialog
   showEditPricesDialog, setShowEditPricesDialog, editingProduct,
   editPricesData, setEditPricesData, handlePurchasePriceChange,
@@ -81,7 +89,8 @@ export default function PurchaseDialogs({
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 mt-4">
             {/* Products Selection */}
             <div className="space-y-4">
-              <div className="relative">
+              <div className="flex items-center gap-2">
+              <div className="relative flex-1">
                 <Search className={`absolute top-1/2 -translate-y-1/2 h-5 w-5 text-muted-foreground ${isRTL ? 'right-3' : 'left-3'}`} />
                 <Input
                   ref={searchInputRef}
@@ -101,6 +110,15 @@ export default function PurchaseDialogs({
                   className={`h-11 ${isRTL ? 'pr-10' : 'pl-10'}`}
                   autoComplete="off"
                 />
+              </div>
+              {/* p620a: منتج جديد غير موجود بالقائمة — إضافة سريعة دون مغادرة الفاتورة */}
+              <Button type="button" variant="outline" size="icon"
+                className="h-11 w-11 shrink-0 text-emerald-600 border-emerald-300 hover:bg-emerald-50"
+                onClick={() => setShowQuickProductDialog(true)}
+                title={language === 'ar' ? 'منتج جديد غير موجود بالقائمة' : 'Nouveau produit hors liste'}
+                data-testid="quick-add-product-btn">
+                <Plus className="h-5 w-5" />
+              </Button>
               </div>
               {/* p556: عرض المكونات فقط افتراضياً — زر لإظهار المنتجات النهائية عند الحاجة */}
               {typeof setShowFinalProducts === 'function' && (
@@ -408,6 +426,128 @@ export default function PurchaseDialogs({
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      {/* ===== p620a: Quick Product Dialog — منتج غير موجود بالقائمة ===== */}
+      <Dialog open={showQuickProductDialog} onOpenChange={setShowQuickProductDialog}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Package className="h-5 w-5 text-emerald-600" />
+              {language === 'ar' ? 'منتج جديد غير موجود بالقائمة' : 'Nouveau produit hors liste'}
+            </DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4 mt-2">
+            <div>
+              <Label>{language === 'ar' ? 'اسم المنتج' : 'Nom du produit'} *</Label>
+              <Input
+                value={quickProductData.name}
+                onChange={(e) => setQuickProductData({ ...quickProductData, name: e.target.value })}
+                placeholder={language === 'ar' ? 'مثال: علبة طماطم 800غ' : 'Ex: Boîte tomate 800g'}
+                data-testid="quick-product-name"
+                autoFocus
+              />
+            </div>
+            <div>
+              <Label>{language === 'ar' ? 'سعر الشراء (دج)' : "Prix d'achat (DA)"}</Label>
+              <Input
+                type="number" min="0" step="any"
+                value={quickProductData.purchase_price}
+                onChange={(e) => setQuickProductData({ ...quickProductData, purchase_price: e.target.value })}
+                placeholder="0"
+                data-testid="quick-product-price"
+              />
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {language === 'ar'
+                ? 'يُسجَّل كمكوّن شراء (سعر بيع 0) ويُدرج مباشرة في الفاتورة الحالية — يمكنك إكمال تفاصيله لاحقًا من صفحة المنتجات.'
+                : 'Créé comme ingrédient (prix de vente 0) et inséré dans la facture — détails plus tard depuis la page Produits.'}
+            </p>
+            <Button onClick={handleQuickAddProduct} disabled={addingQuickProduct} className="w-full"
+              data-testid="quick-product-submit">
+              {addingQuickProduct
+                ? <RefreshCw className="h-4 w-4 animate-spin me-2" />
+                : <Plus className="h-4 w-4 me-2" />}
+              {language === 'ar' ? 'إضافة وإدراج في الفاتورة' : 'Ajouter et insérer'}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* ===== p620b: Pay Purchase Dialog — تسجيل دفعة على فاتورة ===== */}
+      <Dialog open={showPayPurchaseDialog} onOpenChange={setShowPayPurchaseDialog}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Banknote className="h-5 w-5 text-emerald-600" />
+              {language === 'ar' ? 'تسجيل دفعة للمورد' : 'Paiement fournisseur'}
+            </DialogTitle>
+          </DialogHeader>
+          {payTargetPurchase && (
+            <div className="space-y-4 mt-2">
+              <div className="bg-muted/50 rounded-lg p-3 space-y-1 text-sm">
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">{language === 'ar' ? 'الفاتورة' : 'Facture'}</span>
+                  <span className="font-medium">{payTargetPurchase.invoice_number}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">{language === 'ar' ? 'المورد' : 'Fournisseur'}</span>
+                  <span className="font-medium">{payTargetPurchase.supplier_name}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">{language === 'ar' ? 'الإجمالي' : 'Total'}</span>
+                  <span>{payTargetPurchase.total.toFixed(2)} {t.currency}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">{language === 'ar' ? 'المدفوع سابقًا' : 'Déjà payé'}</span>
+                  <span className="text-emerald-600">{payTargetPurchase.paid_amount.toFixed(2)} {t.currency}</span>
+                </div>
+                <div className="flex justify-between border-t pt-1 font-semibold">
+                  <span>{language === 'ar' ? 'المتبقي' : 'Restant'}</span>
+                  <span className="text-red-600">{payTargetPurchase.remaining.toFixed(2)} {t.currency}</span>
+                </div>
+              </div>
+              <div>
+                <Label>{language === 'ar' ? 'مبلغ الدفعة (كامل أو جزئي)' : 'Montant (total ou partiel)'}</Label>
+                <Input
+                  type="number" min="0" step="any" max={payTargetPurchase.remaining}
+                  value={payPurchaseAmount}
+                  onChange={(e) => setPayPurchaseAmount(e.target.value)}
+                  data-testid="pay-purchase-amount"
+                  autoFocus
+                />
+              </div>
+              <div>
+                <Label className="text-xs">{t.paymentMethod}</Label>
+                <div className="grid grid-cols-5 gap-1.5 mt-1" data-testid="pay-purchase-methods">
+                  <Button type="button" variant={payPurchaseMethod === 'cash' ? 'default' : 'outline'} size="sm" onClick={() => setPayPurchaseMethod('cash')} className="h-8 text-xs px-1"><Banknote className="h-3.5 w-3.5 me-1" />{t.cash}</Button>
+                  <Button type="button" variant={payPurchaseMethod === 'bank' ? 'default' : 'outline'} size="sm" onClick={() => setPayPurchaseMethod('bank')} className="h-8 text-xs px-1"><CreditCard className="h-3.5 w-3.5 me-1" />{t.bank}</Button>
+                  <Button type="button" variant={payPurchaseMethod === 'wallet' ? 'default' : 'outline'} size="sm" onClick={() => setPayPurchaseMethod('wallet')} className="h-8 text-xs px-1"><Wallet className="h-3.5 w-3.5 me-1" />{t.wallet}</Button>
+                  <Button type="button" variant={payPurchaseMethod === 'safe' ? 'default' : 'outline'} size="sm" onClick={() => setPayPurchaseMethod('safe')} className="h-8 text-xs px-1"><Vault className="h-3.5 w-3.5 me-1" />{t.safe}</Button>
+                  <Button type="button" variant={payPurchaseMethod === 'personal' ? 'default' : 'outline'} size="sm" onClick={() => setPayPurchaseMethod('personal')} className="h-8 text-xs px-1"><PiggyBank className="h-3.5 w-3.5 me-1" />{t.personalMoney}</Button>
+                </div>
+              </div>
+              {Array.isArray(payTargetPurchase.payments) && payTargetPurchase.payments.length > 0 && (
+                <div className="text-xs space-y-1">
+                  <Label className="text-xs">{language === 'ar' ? 'الدفعات السابقة' : 'Paiements précédents'}</Label>
+                  {payTargetPurchase.payments.map((pay, idx) => (
+                    <div key={pay.id || idx} className="flex justify-between bg-muted/40 rounded px-2 py-1">
+                      <span>{formatDate(pay.at)}{pay.by ? ` — ${pay.by}` : ''}</span>
+                      <span className="font-medium">{Math.abs(pay.amount).toFixed(2)} {t.currency}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <Button onClick={handlePayPurchase} disabled={payingPurchase} className="w-full bg-emerald-600 hover:bg-emerald-700"
+                data-testid="pay-purchase-submit">
+                {payingPurchase
+                  ? <RefreshCw className="h-4 w-4 animate-spin me-2" />
+                  : <Check className="h-4 w-4 me-2" />}
+                {language === 'ar' ? 'تأكيد الدفعة' : 'Confirmer le paiement'}
+              </Button>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
     </>
   );
 }

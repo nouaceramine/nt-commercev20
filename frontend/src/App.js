@@ -658,7 +658,7 @@ function AppRoutes() {
       <Route path="/legacy-migration" element={<ProtectedRoute><LegacyMigrationPage /></ProtectedRoute>} />  {/* p349 */}
       <Route path="/security-dashboard" element={<ProtectedRoute><SecurityDashboardPage /></ProtectedRoute>} />
       <Route path="/manager" element={<ProtectedRoute><ManagerDashboardPage /></ProtectedRoute>} />  {/* M11 */}
-      <Route path="/crm" element={<ProtectedRoute><CrmPage /></ProtectedRoute>} />  {/* M13 */}
+      <Route path="/crm" element={<ProtectedRoute featureKey="real_estate_crm"><CrmPage /></ProtectedRoute>} />  {/* M13 + p620: opt-in gate */}
       <Route path="/motherboard" element={<ProtectedRoute superAdminOnly><MotherboardPage /></ProtectedRoute>} />
       <Route path="/daily-report" element={<ProtectedRoute><DailyReportPage /></ProtectedRoute>} />
       <Route path="/wallet-management" element={<ProtectedRoute featureKey="wallet"><WalletPage /></ProtectedRoute>} />

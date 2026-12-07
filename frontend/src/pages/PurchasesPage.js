@@ -70,6 +70,16 @@ export default function PurchasesPage() {
   
   // New supplier dialog
   const [showNewSupplierDialog, setShowNewSupplierDialog] = useState(false);
+  // p620a: إضافة منتج جديد سريعًا من داخل عملية الشراء
+  const [showQuickProductDialog, setShowQuickProductDialog] = useState(false);
+  const [quickProductData, setQuickProductData] = useState({ name: '', purchase_price: '' });
+  const [addingQuickProduct, setAddingQuickProduct] = useState(false);
+  // p620b: تسجيل دفعة على فاتورة (المدير يسدد للمورد من المكتب)
+  const [showPayPurchaseDialog, setShowPayPurchaseDialog] = useState(false);
+  const [payTargetPurchase, setPayTargetPurchase] = useState(null);
+  const [payPurchaseAmount, setPayPurchaseAmount] = useState(0);
+  const [payPurchaseMethod, setPayPurchaseMethod] = useState('cash');
+  const [payingPurchase, setPayingPurchase] = useState(false);
   const [newSupplierData, setNewSupplierData] = useState({
     name: '',
     phone: '',
@@ -556,6 +566,63 @@ export default function PurchasesPage() {
     }
   };
 
+  // p620a: quick-create a missing product from inside the purchase flow,
+  // then drop it straight into the cart — ingredient by default (retail 0)
+  const handleQuickAddProduct = async () => {
+    if (!quickProductData.name.trim()) {
+      toast.error(language === 'ar' ? 'يرجى إدخال اسم المنتج' : 'Veuillez entrer le nom du produit');
+      return;
+    }
+    setAddingQuickProduct(true);
+    try {
+      const response = await apiClient.post(`/products`, {
+        name_en: quickProductData.name.trim(),
+        name_ar: quickProductData.name.trim(),
+        purchase_price: parseFloat(quickProductData.purchase_price) || 0,
+        retail_price: 0,
+        quantity: 0,
+      });
+      toast.success(language === 'ar' ? 'تمت إضافة المنتج وإدراجه في الفاتورة' : 'Produit ajouté et inséré');
+      setProducts(prev => [...prev, response.data]);
+      addToCart(response.data);
+      setQuickProductData({ name: '', purchase_price: '' });
+      setShowQuickProductDialog(false);
+    } catch (error) {
+      console.error('Error quick-adding product:', error);
+      toast.error(errText(error) || t.somethingWentWrong);
+    } finally {
+      setAddingQuickProduct(false);
+    }
+  };
+
+  // p620b: record a (full or partial) payment on ONE invoice — office workflow
+  const openPayPurchaseDialog = (purchase) => {
+    setPayTargetPurchase(purchase);
+    setPayPurchaseAmount(purchase.remaining);
+    setPayPurchaseMethod('cash');
+    setShowPayPurchaseDialog(true);
+  };
+
+  const handlePayPurchase = async () => {
+    if (!payTargetPurchase || !(payPurchaseAmount > 0)) return;
+    setPayingPurchase(true);
+    try {
+      await apiClient.post(`/purchases/${payTargetPurchase.id}/payments`, {
+        amount: parseFloat(payPurchaseAmount),
+        payment_method: payPurchaseMethod,
+      });
+      toast.success(language === 'ar' ? 'تم تسجيل الدفعة بنجاح' : 'Paiement enregistré avec succès');
+      setShowPayPurchaseDialog(false);
+      setPayTargetPurchase(null);
+      fetchData();
+    } catch (error) {
+      console.error('Error paying purchase:', error);
+      toast.error(errText(error) || t.somethingWentWrong);
+    } finally {
+      setPayingPurchase(false);
+    }
+  };
+
   // Edit purchase functions
   const openEditPurchaseDialog = (purchase) => {
     setEditingPurchase(purchase);
@@ -779,6 +846,7 @@ export default function PurchasesPage() {
               confirmStockPurchase={confirmStockPurchase}
               reopenPurchase={reopenPurchase}
               openLandedCosts={setLandedPurchase}
+              openPayPurchaseDialog={openPayPurchaseDialog}
               t={t}
               language={language}
             />
@@ -817,6 +885,14 @@ export default function PurchasesPage() {
           showNewSupplierDialog={showNewSupplierDialog} newSupplierData={newSupplierData}
           setNewSupplierData={setNewSupplierData} addingSupplier={addingSupplier}
           handleAddSupplier={handleAddSupplier}
+          showQuickProductDialog={showQuickProductDialog} setShowQuickProductDialog={setShowQuickProductDialog}
+          quickProductData={quickProductData} setQuickProductData={setQuickProductData}
+          addingQuickProduct={addingQuickProduct} handleQuickAddProduct={handleQuickAddProduct}
+          showPayPurchaseDialog={showPayPurchaseDialog} setShowPayPurchaseDialog={setShowPayPurchaseDialog}
+          payTargetPurchase={payTargetPurchase} payPurchaseAmount={payPurchaseAmount}
+          setPayPurchaseAmount={setPayPurchaseAmount} payPurchaseMethod={payPurchaseMethod}
+          setPayPurchaseMethod={setPayPurchaseMethod} payingPurchase={payingPurchase}
+          handlePayPurchase={handlePayPurchase}
           showEditPricesDialog={showEditPricesDialog} setShowEditPricesDialog={setShowEditPricesDialog}
           editingProduct={editingProduct} editPricesData={editPricesData}
           setEditPricesData={setEditPricesData} handlePurchasePriceChange={handlePurchasePriceChange}

@@ -60,6 +60,7 @@ GATE_LABELS = {
     "restaurant": "المطعم",
     "production": "الإنتاج",
     "rental": "الكراء",
+    "real_estate_crm": "إدارة العملاء العقارية",  # p620
     "maintenance": "الصيانة والإصلاح",
     "screen_recording": "تسجيل شاشة الكاشير",
     "sms": "الرسائل القصيرة",

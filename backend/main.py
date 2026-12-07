@@ -270,7 +270,7 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
                 plan = await main_db.saas_plans.find_one({"id": tenant.get("plan_id")}, {"_id": 0})
                 if plan:
                     features_map = {**plan.get("features", {}), **tenant.get("features_override", {})}
-                    OPT_IN_FEATURES = ("ecommerce_hub", "rental", "restaurant", "production")  # p185-188 opt-ins
+                    OPT_IN_FEATURES = ("ecommerce_hub", "rental", "restaurant", "production", "real_estate_crm")  # p185-188 opt-ins + p620 CRM immobilier
                     for opt_key in OPT_IN_FEATURES:
                         if opt_key not in features_map:
                             features_map[opt_key] = False

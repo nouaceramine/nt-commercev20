@@ -455,7 +455,16 @@ export const Layout = ({ children }) => {
       items: [
         { path: '/', icon: LayoutDashboard, label: t.dashboard },
         { path: '/manager', icon: Smartphone, label: language === 'ar' ? 'لوحة المدير' : 'Manager' },  // M11
-        { path: '/crm', icon: Building2, label: language === 'ar' ? 'CRM العقاري' : 'CRM immobilier' },  // M13
+      ]
+    },
+    // p620: إدارة العملاء العقارية — قسم مستقل بميزة opt-in يفعّلها السوبر أدمن (M13)
+    {
+      id: 'real-estate-crm',
+      featureKey: 'real_estate_crm',
+      title: language === 'ar' ? 'إدارة العملاء العقارية' : 'CRM immobilier',
+      icon: Building2,
+      items: [
+        { path: '/crm', icon: Building2, label: language === 'ar' ? 'إدارة العملاء العقارية' : 'CRM immobilier' },
       ]
     },
     {

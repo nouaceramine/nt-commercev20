@@ -85,6 +85,8 @@ const ALL_FEATURES = [
   { key: 'restaurant',      labelAr: '🍕 وضع المطعم (طاولات + مطبخ + توصيل)', optIn: true },
   { key: 'production',      labelAr: '🏭 الإنتاج (وصفات + تكلفة الطعام)', optIn: true },
   { key: 'rental',          labelAr: '🔑 الكراء', optIn: true },
+  // p620: العملاء العقارية — ميزة مستقلة يفعّلها السوبر أدمن لمن يريد
+  { key: 'real_estate_crm', labelAr: '🏢 إدارة العملاء العقارية', optIn: true },
 ];
 
 // Pragmatic email validator — mirrors the backend regex in routes/saas/schemas.py.

@@ -59,6 +59,8 @@ SUPPORTED_FEATURES = {
     # p341: full module-registry gates — every module is toggleable per tenant
     "accounting", "digital_services", "employees", "expenses", "partners",
     "promotions", "purchases", "screen_recording", "sms", "whatsapp",
+    # p620: إدارة العملاء العقارية — opt-in يفعّله السوبر أدمن لمن يريد
+    "real_estate_crm",
 }
 
 
@@ -614,7 +616,7 @@ async def get_tenant_features(tenant_id: str, admin: dict = Depends(get_super_ad
 
     # Normalise plan features to flat booleans — plans may store nested {enabled, subFeatures}
     # `ecommerce_hub` is opt-in (default disabled): super admin must explicitly toggle it on per tenant.
-    OPT_IN_FEATURES = {"ecommerce_hub", "rental", "restaurant", "production"}  # p341: aligned with main.py
+    OPT_IN_FEATURES = {"ecommerce_hub", "rental", "restaurant", "production", "real_estate_crm"}  # p341: aligned with main.py + p620
     plan_defaults: dict = {}
     for key in SUPPORTED_FEATURES:
         val = plan_features_raw.get(key)
