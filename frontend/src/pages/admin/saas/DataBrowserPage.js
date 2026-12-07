@@ -271,6 +271,7 @@ export default function DataBrowserPage() {
                           <TableHeader><TableRow>
                             <TableHead>الكود</TableHead><TableHead>الباركود</TableHead><TableHead>الاسم</TableHead>
                             <TableHead>سعر الشراء</TableHead><TableHead>سعر البيع</TableHead>
+                            <TableHead>الفائدة</TableHead>{/* p621 */}
                             <TableHead>سعر الجملة</TableHead><TableHead>المخزون</TableHead>
                           </TableRow></TableHeader>
                           <TableBody data-testid="db-products-table">
@@ -281,6 +282,9 @@ export default function DataBrowserPage() {
                                 <TableCell>{p.name_ar || p.name_en}</TableCell>
                                 <TableCell>{fmt(p.purchase_price)} دج</TableCell>
                                 <TableCell className="text-emerald-600">{fmt(p.retail_price)} دج</TableCell>
+                                <TableCell className={`font-semibold ${(p.profit ?? 0) >= 0 ? 'text-emerald-600' : 'text-red-600'}`} data-testid={`db-profit-${p.id}`}>
+                                  {p.profit == null ? '—' : `${fmt(p.profit)} دج`}{/* p621: قيمة الفائدة */}
+                                </TableCell>
                                 <TableCell>{fmt(p.wholesale_price ?? p.super_wholesale_price)} دج</TableCell>
                                 <TableCell>{p.quantity ?? 0}</TableCell>
                               </TableRow>
@@ -291,13 +295,32 @@ export default function DataBrowserPage() {
                       {tb === 'sales' && (
                         <Table>
                           <TableHeader><TableRow>
-                            <TableHead>الفاتورة</TableHead><TableHead>العميل</TableHead><TableHead>الإجمالي</TableHead>
+                            <TableHead>الفاتورة</TableHead><TableHead>المنتجات</TableHead>{/* p621 */}
+                            <TableHead>العميل</TableHead><TableHead>الإجمالي</TableHead>
                             <TableHead>المدفوع</TableHead><TableHead>الطريقة</TableHead><TableHead>التاريخ</TableHead>
                           </TableRow></TableHeader>
                           <TableBody data-testid="db-sales-table">
                             {data.items.map(s => (
                               <TableRow key={s.id}>
                                 <TableCell className="font-mono text-xs">{s.invoice_number || s.code}</TableCell>
+                                <TableCell className="max-w-[340px]" data-testid={`db-sale-items-${s.id}`}>
+                                  {/* p621: اسم وكود وباركود كل منتج في الفاتورة */}
+                                  {(s.items || []).length === 0 ? '—' : (
+                                    <div className="space-y-0.5">
+                                      {s.items.slice(0, 4).map((li, i) => (
+                                        <div key={i} className="text-xs leading-5">
+                                          <span className="font-medium">{li.name}</span>
+                                          {li.article_code && <span className="font-mono text-muted-foreground"> [{li.article_code}]</span>}
+                                          {li.barcode && <span className="font-mono text-muted-foreground"> ⑃{li.barcode}</span>}
+                                          {li.quantity != null && <span className="text-muted-foreground"> ×{li.quantity}</span>}
+                                        </div>
+                                      ))}
+                                      {s.items.length > 4 && (
+                                        <div className="text-xs text-muted-foreground">+{s.items.length - 4} منتجات أخرى</div>
+                                      )}
+                                    </div>
+                                  )}
+                                </TableCell>
                                 <TableCell>{s.customer_name || '—'}</TableCell>
                                 <TableCell>{fmt(s.total)} دج</TableCell>
                                 <TableCell>{fmt(s.paid_amount)} دج</TableCell>

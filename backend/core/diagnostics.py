@@ -42,7 +42,9 @@ def build_router(get_admin, main_db=None):
         except Exception:
             db_ok = False
         components = registry.get_all()
-        errored = [c.key for c in components if registry.get_last_error(c.key)]
+        # p621: skip recovered modules — a stale error must not degrade the platform status
+        errored = [c.key for c in components
+                   if registry.get_last_error(c.key) and not registry.is_recovered(c.key)]
         degraded = [c.key for c in components if registry.is_circuit_open(c.key)]
         robot_status = None
         if _robot_manager_ref:
@@ -81,7 +83,7 @@ def build_router(get_admin, main_db=None):
 
             if circuit["open"]:
                 status = "degraded"
-            elif last_error:
+            elif last_error and not registry.is_recovered(c.key):  # p621: تعافٍ تلقائي
                 status = "error"
             else:
                 status = "ok"

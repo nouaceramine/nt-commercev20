@@ -177,9 +177,15 @@ export default function SubscribersPage() {
   useEffect(() => {
     apiClient.get('/saas/business-profiles').then(r => setBusinessProfiles(r.data.profiles || [])).catch(() => {}); fetchData(); }, []);
 
+  // p621: المستأجر الوهمي للتطوير — لا يُحسب ضمن المشتركين الحقيقيين
+  const isTestTenant = (t) => !!(t.is_test || t.is_permanent_test) || /^TEST-/i.test(t.name || '');
+
   const activityCounts = useMemo(() => {  // p330: عدّاد المشتركين لكل نشاط
     const m = {};
-    tenants.forEach(t => { const k = t.business_type || 'retail'; m[k] = (m[k] || 0) + 1; });
+    tenants.forEach(t => {
+      if (isTestTenant(t)) return;  // p621: الوهميون خارج العدّ
+      const k = t.business_type || 'retail'; m[k] = (m[k] || 0) + 1;
+    });
     return m;
   }, [tenants]);
 
@@ -582,6 +588,7 @@ export default function SubscribersPage() {
                       <Badge variant="outline">{tenant.plan_name}</Badge>
                       {tenant.is_trial && <Badge variant="secondary" className="mr-1">تجريبي</Badge>}
                       {tenant.is_permanent_test && <Badge variant="secondary" className="mr-1" data-testid="perm-test-badge">تجريبي دائم</Badge>}
+                      {isTestTenant(tenant) && <Badge variant="outline" className="mr-1 border-purple-400 text-purple-600" data-testid={`test-tenant-badge-${tenant.id}`}>🧪 تطوير</Badge>}{/* p621 */}
                     </TableCell>
                     <TableCell className="text-center">
                       <div className="flex items-center justify-center gap-3 text-sm">

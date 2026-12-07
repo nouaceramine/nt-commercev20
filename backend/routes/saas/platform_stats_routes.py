@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends
 
 from config.database import db, client
 from utils.cache import cache, cached_json
-from .helpers import get_super_admin
+from .helpers import get_super_admin, real_tenants_q  # p621
 
 router = APIRouter(tags=["SaaS Platform Stats"])
 
@@ -42,8 +42,9 @@ async def platform_stats(admin: dict = Depends(get_super_admin)):
     `capacity_percent` is null and `unlimited` flag is true.
     """
     # Tenant count + active count
-    total_tenants = await db.saas_tenants.count_documents({})
-    active_tenants = await db.saas_tenants.count_documents({"is_active": True})
+    # p621: fake/test tenants are development fixtures, not real subscribers
+    total_tenants = await db.saas_tenants.count_documents(real_tenants_q())
+    active_tenants = await db.saas_tenants.count_documents(real_tenants_q({"is_active": True}))
     cap = _max_tenants()
     capacity_percent = round((total_tenants / cap) * 100, 1) if cap > 0 else None
     severity = "ok"

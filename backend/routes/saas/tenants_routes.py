@@ -39,7 +39,7 @@ from config.database import db, main_db, client, init_tenant_database, get_tenan
 from core.db_naming import resolve_db_name, build_db_name, register_db_name  # p347
 from services.tenant_template import copy_template_to_tenant
 from .schemas import TenantCreate, TenantUpdate, TenantResponse, SubscriptionPayment
-from .helpers import get_super_admin, create_access_token, next_tenant_short_id
+from .helpers import get_super_admin, create_access_token, next_tenant_short_id, real_tenants_q  # p621
 from services.wallet_service import credit_wallet, get_or_create_wallet
 
 router = APIRouter(tags=["SaaS Tenants"])
@@ -319,7 +319,7 @@ async def create_tenant(tenant: TenantCreate, admin: dict = Depends(get_super_ad
     except ValueError:
         cap = 0
     if cap > 0:
-        current = await db.saas_tenants.count_documents({})
+        current = await db.saas_tenants.count_documents(real_tenants_q())  # p621: الوهميون لا يستهلكون السعة
         if current >= cap:
             raise HTTPException(
                 status_code=400,

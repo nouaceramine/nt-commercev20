@@ -215,6 +215,7 @@ class TenantResponse(BaseModel):
     stats: TenantStats = Field(default_factory=TenantStats)
     business_type: str = "retail"
     is_permanent_test: bool = False  # p265: badge permanent demo accounts
+    is_test: bool = False  # p621: مستأجر وهمي للتطوير — خارج عدّادات المشتركين الحقيقيين
     database_initialized: bool = False
     created_at: Optional[str] = None
     recharge_mode: str = "owner_bridge"

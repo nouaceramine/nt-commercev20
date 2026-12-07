@@ -14,6 +14,7 @@ from datetime import datetime, timezone, timedelta
 
 from config.database import main_db
 from utils.money import FINITE_BAND, finite_or_zero  # p597-003
+from routes.saas.helpers import real_tenants_q  # p621: الوهميون خارج إحصائيات المنصة
 
 logger = logging.getLogger(__name__)
 
@@ -27,21 +28,23 @@ async def _gather_platform_metrics() -> dict:
     iso_7d = (now - timedelta(days=7)).isoformat()
     _iso_30d = (now - timedelta(days=30)).isoformat()
 
-    total_tenants = await main_db.saas_tenants.count_documents({})
-    active_tenants = await main_db.saas_tenants.count_documents({"is_active": True})
-    new_tenants_7d = await main_db.saas_tenants.count_documents({"created_at": {"$gte": iso_7d}})
+    # p621: real subscribers only
+    total_tenants = await main_db.saas_tenants.count_documents(real_tenants_q())
+    active_tenants = await main_db.saas_tenants.count_documents(real_tenants_q({"is_active": True}))
+    new_tenants_7d = await main_db.saas_tenants.count_documents(real_tenants_q({"created_at": {"$gte": iso_7d}}))
 
-    # Plan distribution
+    # Plan distribution (real tenants only — p621)
     plan_dist = await main_db.saas_tenants.aggregate([
+        {"$match": real_tenants_q()},
         {"$group": {"_id": "$plan_id", "count": {"$sum": 1}}}
     ]).to_list(50)
 
     # Subscription expiry watch (next 14 days)
     iso_now = now.isoformat()
     iso_14d = (now + timedelta(days=14)).isoformat()
-    expiring_soon = await main_db.saas_tenants.count_documents({
+    expiring_soon = await main_db.saas_tenants.count_documents(real_tenants_q({
         "subscription_ends_at": {"$gte": iso_now, "$lte": iso_14d},
-    })
+    }))
 
     # Debt overview (mocked-safe — works even when table is empty)
     try:
@@ -60,7 +63,7 @@ async def _gather_platform_metrics() -> dict:
         outstanding_debt_count = 0
 
     # E-Commerce reach (how many tenants enabled the hub)
-    ecom_enabled = await main_db.saas_tenants.count_documents({"features_override.ecommerce_hub": True})
+    ecom_enabled = await main_db.saas_tenants.count_documents(real_tenants_q({"features_override.ecommerce_hub": True}))  # p621
 
     return {
         "as_of": now.isoformat(),

@@ -9,7 +9,7 @@ from datetime import datetime, timezone, timedelta
 from config.database import db, main_db, get_tenant_db
 from utils.cache import cached_json
 from .schemas import SubscriptionPaymentResponse
-from .helpers import get_super_admin
+from .helpers import get_super_admin, real_tenants_q  # p621
 
 router = APIRouter(tags=["SaaS Monitoring"])
 
@@ -45,10 +45,12 @@ async def get_monitoring_data(admin: dict = Depends(get_super_admin)):
         )
         last_activity = last_sale.get("created_at") if last_sale else tenant.get("created_at", "")
 
+        _is_test = bool(tenant.get("is_test") or tenant.get("is_permanent_test")) or str(tenant.get("name", "")).upper().startswith("TEST-")  # p621
         monitoring_data.append({
             "tenant_id": tenant["id"],
             "tenant_name": tenant.get("name", ""),
             "name": tenant.get("name", ""),
+            "is_test": _is_test,  # p621: وسم المستأجر الوهمي
             "email": tenant.get("email", ""),
             "company_name": tenant.get("company_name", ""),
             "is_active": tenant.get("is_active", True),
@@ -85,12 +87,14 @@ async def get_monitoring_data(admin: dict = Depends(get_super_admin)):
             except Exception:
                 pass
 
-    total_products = sum(t["products_count"] for t in monitoring_data)
-    total_customers = sum(t["customers_count"] for t in monitoring_data)
-    total_sales = sum(t["sales_count"] for t in monitoring_data)
-    total_revenue_all = sum(t["total_revenue"] for t in monitoring_data)
-    total_tenants_count = len(monitoring_data)
-    active_tenants_count = sum(1 for t in monitoring_data if t["is_active"])
+    # p621: الملخص للمستأجرين الحقيقيين فقط — الوهميون يظهرون في القائمة موسومين
+    _real = [t for t in monitoring_data if not t.get("is_test")]
+    total_products = sum(t["products_count"] for t in _real)
+    total_customers = sum(t["customers_count"] for t in _real)
+    total_sales = sum(t["sales_count"] for t in _real)
+    total_revenue_all = sum(t["total_revenue"] for t in _real)
+    total_tenants_count = len(_real)
+    active_tenants_count = sum(1 for t in _real if t["is_active"])
 
     summary = {
         "total_tenants": total_tenants_count,
@@ -149,15 +153,16 @@ async def get_finance_reports(admin: dict = Depends(get_super_admin)):
 async def get_saas_stats(admin: dict = Depends(get_super_admin)):
     now = datetime.now(timezone.utc)
 
-    total_tenants = await db.saas_tenants.count_documents({})
-    active_tenants = await db.saas_tenants.count_documents({"is_active": True})
-    trial_tenants = await db.saas_tenants.count_documents({"is_trial": True})
+    # p621: العدّ للمستأجرين الحقيقيين فقط — الوهميون للتطوير
+    total_tenants = await db.saas_tenants.count_documents(real_tenants_q())
+    active_tenants = await db.saas_tenants.count_documents(real_tenants_q({"is_active": True}))
+    trial_tenants = await db.saas_tenants.count_documents(real_tenants_q({"is_trial": True}))
 
     seven_days_later = now + timedelta(days=7)
-    expiring_soon = await db.saas_tenants.count_documents({
+    expiring_soon = await db.saas_tenants.count_documents(real_tenants_q({
         "is_active": True,
         "subscription_ends_at": {"$lte": seven_days_later.isoformat()}
-    })
+    }))
 
     start_of_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
@@ -182,7 +187,7 @@ async def get_saas_stats(admin: dict = Depends(get_super_admin)):
     plans = await db.saas_plans.find({}, {"_id": 0, "id": 1, "name_ar": 1}).to_list(100)
     plans_distribution = {}
     for plan in plans:
-        count = await db.saas_tenants.count_documents({"plan_id": plan["id"]})
+        count = await db.saas_tenants.count_documents(real_tenants_q({"plan_id": plan["id"]}))  # p621
         plans_distribution[plan.get("name_ar", plan["id"])] = count
 
     return {
@@ -200,15 +205,16 @@ async def get_saas_stats(admin: dict = Depends(get_super_admin)):
 async def get_stats_extended(admin: dict = Depends(get_super_admin)):
     now = datetime.now(timezone.utc)
 
-    total_tenants = await db.saas_tenants.count_documents({})
-    active_tenants = await db.saas_tenants.count_documents({"is_active": True})
+    # p621: real subscribers only
+    total_tenants = await db.saas_tenants.count_documents(real_tenants_q())
+    active_tenants = await db.saas_tenants.count_documents(real_tenants_q({"is_active": True}))
     total_agents = await db.saas_agents.count_documents({})
 
     seven_days_later = now + timedelta(days=7)
-    expiring_soon = await db.saas_tenants.count_documents({
+    expiring_soon = await db.saas_tenants.count_documents(real_tenants_q({
         "is_active": True,
         "subscription_ends_at": {"$lte": seven_days_later.isoformat()}
-    })
+    }))
 
     start_of_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 

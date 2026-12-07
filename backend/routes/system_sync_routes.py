@@ -16,6 +16,7 @@ import json
 from config.database import db, main_db, client
 from core.db_naming import resolve_db_name  # p347
 from utils.auth import get_current_user, get_tenant_admin, get_super_admin
+from routes.saas.helpers import real_tenants_q  # p621
 from utils.auth import get_current_user as require_tenant
 from utils.permissions import create_cashier_block
 
@@ -553,8 +554,8 @@ class SettingsPush(BaseModel):
 @router.get("/system-updates/stats")
 async def get_system_stats(admin: dict = Depends(get_super_admin)):
     """Get system statistics for super admin"""
-    total_tenants = await db.saas_tenants.count_documents({})
-    active_tenants = await db.saas_tenants.count_documents({"status": "active"})
+    total_tenants = await db.saas_tenants.count_documents(real_tenants_q())  # p621
+    active_tenants = await db.saas_tenants.count_documents(real_tenants_q({"status": "active"}))
     total_announcements = await db.system_announcements.count_documents({})
 
     return {

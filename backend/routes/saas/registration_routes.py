@@ -11,7 +11,7 @@ from services.tenant_template import copy_template_to_tenant
 from utils.auth import email_ci
 from utils.ids import new_id
 from .schemas import TenantCreate, AgentLoginRequest
-from .helpers import create_access_token, next_tenant_short_id
+from .helpers import create_access_token, next_tenant_short_id, real_tenants_q  # p621
 from core.db_naming import build_db_name, register_db_name  # p347
 
 # ── Sprint 1: Rate limiting on public endpoints (login, register) ─────────
@@ -91,7 +91,7 @@ async def register_tenant(tenant: TenantCreate):
     # Enforce the platform-wide tenant cap when MAX_TENANTS > 0
     cap = _max_tenants()
     if cap > 0:
-        current = await db.saas_tenants.count_documents({})
+        current = await db.saas_tenants.count_documents(real_tenants_q())  # p621
         if current >= cap:
             raise HTTPException(
                 status_code=400,

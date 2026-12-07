@@ -89,6 +89,25 @@ def get_last_error(key: str) -> Optional[dict]:
     return history[-1] if history else None
 
 
+def is_recovered(key: str) -> bool:
+    """p621: a module that served a request successfully AFTER its last
+    recorded error is recovered — the error stays in history for reference
+    but must not pin the status to "error" forever (a transient Mongo blip
+    once marked 4 modules broken for hours while every request succeeded).
+    record_request is only called for requests that COMPLETE (the exception
+    path bubbles to the handler), so metrics.last_at newer than the error
+    time means real traffic succeeded afterwards."""
+    err = get_last_error(key)
+    if not err:
+        return False
+    err_time = err.get("time") or err.get("at")
+    if not err_time:
+        return False
+    m = _METRICS.get(key) or {}
+    last_ok = m.get("last_at")
+    return bool(last_ok and last_ok > err_time)
+
+
 def get_error_history(key: str) -> list:
     return list(reversed(_ERROR_HISTORY.get(key, [])))
 

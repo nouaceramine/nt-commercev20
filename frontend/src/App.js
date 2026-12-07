@@ -103,6 +103,7 @@ const ExpensesPage = lazy(() => import("./pages/ExpensesPage"));  // p273
 const PartnersPage = lazy(() => import("./pages/PartnersPage"));  // p273
 const RentalsPage = lazy(() => import("./pages/RentalsPage"));  // p273
 const ProductionPage = lazy(() => import("./pages/ProductionPage"));  // p273  // p188
+const ExtrasManagerPage = lazy(() => import("./pages/ExtrasManagerPage"));  // p621: الإضافات والمحذوفات
 const KitchenDisplayPage = lazy(() => import("./pages/KitchenDisplayPage"));  // p306
 const TablesMapPage = lazy(() => import("./pages/TablesMapPage"));  // p310
 const QrMenuPage = lazy(() => import("./pages/QrMenuPage"));  // p311
@@ -1301,6 +1302,14 @@ function AppRoutes() {
         element={
           <ProtectedRoute featureKey="production">
             <ProductionPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/extras-manager"
+        element={
+          <ProtectedRoute featureKey="restaurant">
+            <ExtrasManagerPage />  {/* p621 */}
           </ProtectedRoute>
         }
       />

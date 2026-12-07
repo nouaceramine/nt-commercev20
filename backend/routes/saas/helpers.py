@@ -74,6 +74,26 @@ async def get_current_agent(credentials: HTTPAuthorizationCredentials = Depends(
         raise HTTPException(status_code=401, detail="Invalid token")
 
 
+# p621: المستأجرون الوهميون (بيئة تطوير/تدقيق) لا يُحسبون ضمن المستأجرين
+# الحقيقيين في أي عدّاد منصة. التمييز: is_test=True أو is_permanent_test=True
+# أو اسم يبدأ بـ TEST- (اصطلاح موجات التدقيق).
+TEST_TENANT_CLAUSE = {
+    "$or": [
+        {"is_test": True},
+        {"is_permanent_test": True},
+        {"name": {"$regex": "^TEST-", "$options": "i"}},
+    ]
+}
+_REAL_ONLY = {"$nor": [TEST_TENANT_CLAUSE]}
+
+
+def real_tenants_q(extra: dict | None = None) -> dict:
+    """p621: tenant-count query excluding fake/test tenants (merge-safe)."""
+    if not extra:
+        return dict(_REAL_ONLY)
+    return {"$and": [dict(_REAL_ONLY), dict(extra)]}
+
+
 async def next_tenant_short_id() -> str:
     """Sequential human-memorable tenant ID: NT-0001, NT-0002, ...
     Atomic via a platform counters collection (upsert + $inc)."""

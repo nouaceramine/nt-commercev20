@@ -429,6 +429,10 @@ class RedisEventBus:
         unacknowledged alert per event_id."""
         if self._db is None:
             return
+        # p621: أحداث الاختبار (test.*) تنزل للـ DLQ أثناء موجات التدقيق —
+        # لا يجوز أن تُنشئ تنبيهًا يطلب مراجعة المالك
+        if (event_type or "").startswith("test."):
+            return
         try:
             alerts = self._db["platform_alerts"]
             existing = await alerts.find_one(

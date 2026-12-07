@@ -65,6 +65,7 @@ export default function KitchenDisplayPage() {
   }, []);
   const kn = (it) => prodMap[it.product_id] || it.product_name || '';  // p602
   const km = (m) => (m.product_id && prodMap[m.product_id]) || m.option || '';  // p602
+  const kr = (r) => (r.product_id && prodMap[r.product_id]) || r.name_ar || r.name || '';  // p621: «بدون»
   const [orders, setOrders] = useState([]);
   const [loading, setLoading] = useState(true);
   const [, setTick] = useState(0);
@@ -523,6 +524,12 @@ export default function KitchenDisplayPage() {
                                     {(it.modifiers || []).map((m) => `+ ${km(m)}`).join(" · ")}
                                   </span>
                                 )}
+                                {/* p621: «بدون» — المحذوفات بأحمر صريح كي لا يضعها الطاهي */}
+                                {(it.removed_ingredients || []).length > 0 && (
+                                  <span className="block text-xs font-black text-red-700" data-testid={`kds-removed-${o.id}-${i}`}>
+                                    🚫 بدون: {(it.removed_ingredients || []).map((r) => kr(r)).join(" · ")}
+                                  </span>
+                                )}
                                 {it.note && (
                                   <span className="block text-xs font-bold text-red-600" data-testid={`kds-note-${o.id}-${i}`}>ملاحظة: {it.note}</span>
                                 )}
@@ -568,6 +575,7 @@ export default function KitchenDisplayPage() {
               <li key={i} style={{ borderBottom: '1px solid #ccc', padding: '4px 0' }}>
                 <b>×{it.quantity}</b> {kn(it)}
                 {(it.modifiers || []).map((m, j) => (<div key={j} style={{ fontSize: 15 }}>+ {km(m)}{m.price_delta ? ` (+${m.price_delta})` : ''}</div>))}
+                {(it.removed_ingredients || []).length > 0 && (<div style={{ fontSize: 16, fontWeight: 900 }}>🚫 بدون: {(it.removed_ingredients || []).map((r) => kr(r)).join(" · ")}</div>)}{/* p621 */}
                 {it.note && <div style={{ fontSize: 15, fontWeight: 700 }}>ملاحظة: {it.note}</div>}
               </li>
             ))}

@@ -776,6 +776,7 @@ export const Layout = ({ children }) => {
         { path: '/inventory-count', icon: ClipboardList, label: language === 'ar' ? 'جرد المخزون' : 'Inventaire', subFeature: 'inventory_count' },
         { path: '/price-history', icon: History, label: language === 'ar' ? 'سجل الأسعار' : 'Historique prix' },
         { path: '/production', icon: ChefHat, label: language === 'ar' ? 'الوصفات والإنتاج' : 'Recettes & production', featureKey: 'production' },  // p603
+        { path: '/extras-manager', icon: UtensilsCrossed, label: language === 'ar' ? 'الإضافات والمحذوفات' : 'Suppléments & retraits' },  // p621
       ]
     },
     {

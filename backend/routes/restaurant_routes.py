@@ -51,6 +51,13 @@ class KitchenItem(BaseModel):
     )
     unit_price: Optional[float] = None  # p311: server-side price snapshot (QR orders)
     modifiers: Optional[List[dict]] = None  # p311: structured modifier choices
+    removed_ingredients: Optional[List[dict]] = None  # p621: «بدون» — مكوّنات يحذفها الزبون
+
+
+class ExtrasManagerUpdate(BaseModel):
+    # p621: تحديث إضافات/محذوفات منتج من صفحة «الإضافات والمحذوفات»
+    modifier_groups: Optional[List[dict]] = None
+    removable_ingredients: Optional[List[dict]] = None
 
 
 class KitchenOrderCreate(BaseModel):
@@ -186,6 +193,7 @@ class DeliveryItem(BaseModel):
     unit_price: float = 0
     note: Optional[str] = None
     modifiers: Optional[List[dict]] = None
+    removed_ingredients: Optional[List[dict]] = None  # p621: «بدون»
 
 
 class DeliveryOrderCreate(BaseModel):
@@ -4270,6 +4278,102 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             headers={"Content-Disposition": 'attachment; filename="' + fname + '"'},
         )
 
+    # ---------- p621: إدارة الإضافات والمحذوفات — صفحة تحدد لكل منتج ما يمكن ----------
+    # ---------- إضافته (إكسترا) وما يمكن حذفه بطلب الزبون («بدون جبن») ----------
+    @router.get("/extras-manager")
+    async def extras_manager_list(user: dict = Depends(get_current_user)):
+        """المنتجات القابلة للبيع مع إضافاتها ومكوّناتها القابلة للحذف ومكوّنات وصفتها."""
+        prods = await db.products.find(
+            {"retail_price": {"$gt": 0}},
+            {"_id": 0, "id": 1, "name": 1, "name_ar": 1, "name_en": 1, "image_url": 1,
+             "retail_price": 1, "family_name": 1, "family_name_ar": 1,
+             "modifier_groups": 1, "removable_ingredients": 1},
+        ).sort("name", 1).limit(600).to_list(600)
+        rmap = {}
+        async for r in db.recipes.find(
+            {"product_id": {"$in": [p["id"] for p in prods]}},
+            {"_id": 0, "product_id": 1, "components": 1},
+        ):
+            rmap[r["product_id"]] = r.get("components") or []
+        for p in prods:
+            p["recipe_components"] = [
+                {"product_id": c.get("product_id"),
+                 "product_name": c.get("product_name"),
+                 "quantity": c.get("quantity")}
+                for c in rmap.get(p["id"], [])
+            ]
+        return {"items": prods}
+
+    @router.put("/extras-manager/{product_id}")
+    async def extras_manager_update(
+        product_id: str, data: ExtrasManagerUpdate,
+        user: dict = Depends(get_current_user),
+    ):
+        prod = await db.products.find_one({"id": product_id}, {"_id": 0, "id": 1})
+        if not prod:
+            raise HTTPException(status_code=404, detail="المنتج غير موجود")
+        update = {}
+        if data.modifier_groups is not None:
+            groups = []
+            for g in data.modifier_groups[:20]:
+                gname = str(g.get("name") or "").strip()[:60]
+                if not gname:
+                    continue
+                opts = []
+                for o in (g.get("options") or [])[:30]:
+                    oname = str(o.get("name") or "").strip()[:80]
+                    if not oname:
+                        continue
+                    try:
+                        _delta = float(o.get("price_delta") or 0)
+                    except (TypeError, ValueError):
+                        _delta = 0.0
+                    if not math.isfinite(_delta) or abs(_delta) > 1e9:
+                        raise HTTPException(status_code=400, detail="قيمة إضافة غير صالحة")
+                    opt = {"name": oname, "price_delta": _delta}
+                    _oid = o.get("product_id")
+                    if _oid:
+                        _ip = await db.products.find_one({"id": _oid}, {"_id": 0, "id": 1})
+                        if not _ip:
+                            raise HTTPException(status_code=400, detail=f"منتج الإضافة غير موجود: {oname}")
+                        opt["product_id"] = _oid
+                        try:
+                            _q = float(o.get("qty") or 0)
+                        except (TypeError, ValueError):
+                            _q = 0.0
+                        if _q > 0 and math.isfinite(_q):
+                            opt["qty"] = _q
+                    opts.append(opt)
+                groups.append({
+                    "name": gname,
+                    "required": bool(g.get("required")),
+                    "max_select": max(0, min(int(g.get("max_select") or 0), 30)),
+                    "options": opts,
+                })
+            update["modifier_groups"] = groups
+        if data.removable_ingredients is not None:
+            rem = []
+            for r in data.removable_ingredients[:30]:
+                rid = r.get("product_id") if isinstance(r, dict) else None
+                if not rid:
+                    continue
+                ip = await db.products.find_one(
+                    {"id": rid}, {"_id": 0, "name": 1, "name_ar": 1, "name_en": 1})
+                if not ip:
+                    raise HTTPException(status_code=400, detail="أحد المكوّنات غير موجود")
+                rem.append({
+                    "product_id": rid,
+                    "name": ip.get("name_ar") or ip.get("name") or ip.get("name_en") or "",
+                    "name_ar": ip.get("name_ar") or "",
+                    "name_en": ip.get("name_en") or ip.get("name") or "",
+                })
+            update["removable_ingredients"] = rem
+        if not update:
+            raise HTTPException(status_code=400, detail="لا شيء للتحديث")
+        update["updated_at"] = _now().isoformat()
+        await db.products.update_one({"id": product_id}, {"$set": update})
+        return {"ok": True, "product_id": product_id, **update}
+
     # ---------- p464: الزبائن الخامدون CSV (لم يطلبوا منذ N يومًا — BOM لـ Excel) ----------
     @router.get("/dormant-customers.csv")
     async def dormant_customers_csv(
@@ -7265,6 +7369,8 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                             ),
                             "note": items_doc[i].get("note") or "",
                             "modifiers": items_doc[i].get("modifiers"),
+                            # p621: «بدون» تنتقل للبيع كي لا يُخصم المكوّن المحذوف من المخزون
+                            "removed_ingredients": items_doc[i].get("removed_ingredients"),
                         }
                         for i in sel
                     ]

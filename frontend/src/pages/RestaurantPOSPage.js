@@ -34,6 +34,7 @@ export default function RestaurantPOSPage() {
   const [fam, setFam] = useState('');
   const [modFor, setModFor] = useState(null);   // p561: مجموعة البطاقة المفتوحة {base, variants, image_url}
   const [modSel, setModSel] = useState({});
+  const [remSel, setRemSel] = useState([]);  // p621: «بدون» — مكوّنات يحذفها الزبون من الصنف المختار
   const [selVar, setSelVar] = useState(null);    // p561: المتغير/الحجم المختار داخل الحوار
   const [custPrice, setCustPrice] = useState(''); // p561: سعر مخصص (اختياري)
   const [sending, setSending] = useState(false);
@@ -324,14 +325,14 @@ export default function RestaurantPOSPage() {
     return orders.find(o => o.id === fresh?.active_order_id);
   }, [orders, tables]);
 
-  const addDish = (p, mods = [], customPrice = null) => {  // p561: customPrice = تجاوز سعر الوحدة
+  const addDish = (p, mods = [], customPrice = null, removed = []) => {  // p561: customPrice = تجاوز سعر الوحدة; p621: removed = «بدون»
     const delta = mods.reduce((a, m) => a + (Number(m.price_delta) || 0), 0);
     const base = customPrice != null && customPrice !== '' && !isNaN(Number(customPrice)) ? Number(customPrice) : (Number(p.retail_price) || 0);
-    const key = p.id + '|' + mods.map(m => m.option).join('+') + '|' + base;
+    const key = p.id + '|' + mods.map(m => m.option).join('+') + '|' + base + '|' + (removed || []).map(x => x.product_id).sort().join('+');  // p621
     setCart(prev => {
       const ex = prev.find(o => o.key === key);
       if (ex) return prev.map(o => o.key === key ? { ...o, qty: o.qty + 1 } : o);
-      return [...prev, { key, product_id: p.id, name: dn(p), price: base + delta, qty: 1, mods }];
+      return [...prev, { key, product_id: p.id, name: dn(p), price: base + delta, qty: 1, mods, removed }];
     });
   };
   const setQty = (key, q) => setCart(prev => q <= 0 ? prev.filter(o => o.key !== key) : prev.map(o => o.key === key ? { ...o, qty: q } : o));
@@ -361,6 +362,7 @@ export default function RestaurantPOSPage() {
     setModFor({ base, variants: list, image_url: list.find(x => x.image_url)?.image_url || '' });
     setSelVar(p);
     setModSel(pre);
+    setRemSel((o.removed || []).map(x => x.product_id));  // p621
     setCustPrice(basePrice !== (Number(p.retail_price) || 0) ? String(basePrice) : '');
   };
   const total = cart.reduce((s, o) => s + o.price * o.qty, 0);
@@ -371,7 +373,10 @@ export default function RestaurantPOSPage() {
     items: cart.map(o => ({
       product_id: o.product_id, unit_price: o.price, product_name: o.name, quantity: o.qty,
       modifiers: o.mods.length ? o.mods : null,
-      note: o.mods.length ? o.mods.map(m => m.option).join(' + ') : null,
+      removed_ingredients: (o.removed || []).length ? o.removed : null,  // p621: «بدون»
+      note: [o.mods.length ? o.mods.map(m => m.option).join(' + ') : null,
+             (o.removed || []).length ? (isAr ? 'بدون: ' : 'Sans: ') + o.removed.map(x => x.name).join(', ') : null]
+            .filter(Boolean).join(' | ') || null,  // p621
     })),
     source: 'pos',
     customer_phone: custPhone.trim() || null,  // p356
@@ -444,6 +449,7 @@ export default function RestaurantPOSPage() {
             <div className="flex-1 min-w-0">
               <p className="font-semibold text-sm truncate">{prodById.get(o.product_id) ? dn(prodById.get(o.product_id)) : o.name}</p>
               {o.mods.length > 0 && <p className="text-sm text-muted-foreground truncate">{o.mods.map(m => (m.product_id && prodById.get(m.product_id)) ? dn(prodById.get(m.product_id)) : m.option).join(' + ')}</p>}
+              {(o.removed || []).length > 0 && <p className="text-xs text-red-600 font-semibold truncate" data-testid={`resto-removed-${o.product_id}`}>{isAr ? 'بدون: ' : 'Sans: '}{o.removed.map(x => (x.product_id && prodById.get(x.product_id)) ? dn(prodById.get(x.product_id)) : x.name).join('، ')}</p>}{/* p621 */}
             </div>
             <Button size="sm" variant="ghost" className="h-8 w-8 p-0 shrink-0" onClick={() => openEditLine(o)} data-testid={`resto-edit-${o.product_id}`}
               title={isAr ? 'تعديل الإضافات والحجم' : 'Modifier les options'}>
@@ -770,8 +776,8 @@ export default function RestaurantPOSPage() {
             {topQuick.map(g => (
               <button key={'tq-' + g.base} data-testid={`resto-top-${g.variants[0].id}`}
                 onClick={() => {
-                  const needDlg = g.variants.length > 1 || (g.variants[0].modifier_groups || []).length > 0;
-                  if (needDlg) { setModFor(g); setSelVar(g.variants[0]); setModSel({}); setCustPrice(''); }
+                  const needDlg = g.variants.length > 1 || (g.variants[0].modifier_groups || []).length > 0 || (g.variants[0].removable_ingredients || []).length > 0;  // p621
+                  if (needDlg) { setModFor(g); setSelVar(g.variants[0]); setModSel({}); setCustPrice(''); setRemSel([]); }  // p621
                   else addDish(g.variants[0]);
                 }}
                 className="shrink-0 relative w-24 flex flex-col items-center gap-1 text-center active:scale-95 transition-transform">
@@ -817,8 +823,8 @@ export default function RestaurantPOSPage() {
           {dishGroups.map((g) => (
             <button key={g.base} data-testid={`resto-item-${g.variants[0].id}`}
               onClick={() => {
-                const needDlg = g.variants.length > 1 || (g.variants[0].modifier_groups || []).length > 0;
-                if (needDlg) { setModFor(g); setSelVar(g.variants[0]); setModSel({}); setCustPrice(''); }
+                const needDlg = g.variants.length > 1 || (g.variants[0].modifier_groups || []).length > 0 || (g.variants[0].removable_ingredients || []).length > 0;  // p621
+                if (needDlg) { setModFor(g); setSelVar(g.variants[0]); setModSel({}); setCustPrice(''); setRemSel([]); }  // p621
                 else addDish(g.variants[0]);
               }}
               className="relative rounded-xl border bg-card overflow-hidden text-right active:scale-95 transition-transform min-h-[100px] flex flex-col">
@@ -927,6 +933,26 @@ export default function RestaurantPOSPage() {
                 </div>
               ))}
 
+              {/* p621: «بدون» — حذف مكوّنات بطلب الزبون (بدون جبن…) */}
+              {(selVar.removable_ingredients || []).length > 0 && (
+                <div>
+                  <p className="font-semibold text-sm mb-1 text-red-600">{isAr ? 'بدون (حذف مكوّنات)' : 'Sans (retirer)'}</p>
+                  <div className="flex flex-wrap gap-2" data-testid="resto-without-group">
+                    {(selVar.removable_ingredients || []).map(ri => {
+                      const sel = remSel.includes(ri.product_id);
+                      const lbl = (ri.product_id && prodById.get(ri.product_id)) ? dn(prodById.get(ri.product_id)) : ((isAr ? (ri.name_ar || ri.name) : (ri.name_en || ri.name)) || ri.name);
+                      return (
+                        <Button key={ri.product_id} variant={sel ? 'destructive' : 'outline'}
+                          data-testid={`resto-without-${ri.product_id}`}
+                          onClick={() => setRemSel(prev => prev.includes(ri.product_id) ? prev.filter(x => x !== ri.product_id) : [...prev, ri.product_id])}>
+                          {isAr ? 'بدون ' : 'Sans '}{lbl}
+                        </Button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               <div>
                 <p className="font-semibold text-sm mb-1">{isAr ? 'سعر مخصص (اختياري — يتجاوز سعر القائمة)' : 'Prix personnalise (optionnel)'}</p>
                 <Input
@@ -949,11 +975,15 @@ export default function RestaurantPOSPage() {
                     const op = (g.options || []).find(o2 => o2.name === opName);
                     if (op) mods.push({ group: g.name, option: op.name, price_delta: Number(op.price_delta) || 0, product_id: op.product_id || null, qty: op.qty || 1 });
                   }
+                  // p621: «بدون» — المكوّنات المحذوفة تُحفظ مع السطر وتُرسل للمطبخ والمخزون
+                  const removed = (selVar?.removable_ingredients || [])
+                    .filter(ri => remSel.includes(ri.product_id))
+                    .map(ri => ({ product_id: ri.product_id, name: ri.name || ri.name_ar || ri.name_en }));
                   if (editKey) {
                     // p589: تحديث السطر الموجود بدل إضافة سطر جديد
                     const delta2 = mods.reduce((a, m) => a + (Number(m.price_delta) || 0), 0);
                     const baseP = custPrice.trim() && !isNaN(Number(custPrice)) ? Number(custPrice) : (Number(selVar.retail_price) || 0);
-                    const newKey = selVar.id + '|' + mods.map(m => m.option).join('+') + '|' + baseP;
+                    const newKey = selVar.id + '|' + mods.map(m => m.option).join('+') + '|' + baseP + '|' + removed.map(x => x.product_id).sort().join('+');  // p621
                     setCart(prev => {
                       const old = prev.find(x => x.key === editKey);
                       if (!old) return prev;
@@ -962,14 +992,14 @@ export default function RestaurantPOSPage() {
                       const updated = {
                         key: newKey, product_id: selVar.id,
                         name: dn(selVar),
-                        price: baseP + delta2, qty: old.qty + (dup ? dup.qty : 0), mods,
+                        price: baseP + delta2, qty: old.qty + (dup ? dup.qty : 0), mods, removed,  // p621
                       };
                       return [...others.filter(x => x.key !== newKey), updated];
                     });
                   } else {
-                    addDish(selVar, mods, custPrice.trim() || null);
+                    addDish(selVar, mods, custPrice.trim() || null, removed);  // p621
                   }
-                  setModFor(null); setSelVar(null); setModSel({}); setCustPrice(''); setEditKey(null);
+                  setModFor(null); setSelVar(null); setModSel({}); setCustPrice(''); setEditKey(null); setRemSel([]);  // p621
                 }}>
                 {editKey ? (isAr ? 'تحديث السطر' : 'Mettre a jour') : (isAr ? 'إضافة للطلب' : 'Ajouter')}
               </Button>

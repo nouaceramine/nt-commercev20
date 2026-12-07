@@ -118,6 +118,14 @@ async def browser_products(tenant_id: str, skip: int = Query(0, ge=0),
          "purchase_price": 1, "retail_price": 1, "wholesale_price": 1,
          "super_wholesale_price": 1, "quantity": 1, "family_id": 1, "is_active": 1},
     ).sort("name_ar", 1).skip(skip).limit(limit).to_list(limit)
+    # p621: قيمة الفائدة لكل منتج = سعر البيع − سعر الشراء
+    for _p in items:
+        try:
+            _rp = float(_p.get("retail_price") or 0)
+            _pp = float(_p.get("purchase_price") or 0)
+            _p["profit"] = round(_rp - _pp, 2)
+        except (TypeError, ValueError):
+            _p["profit"] = None
     return {"tenant": tenant, "total": total, "skip": skip, "limit": limit,
             "items": sanitize_finite_tree(items)}
 
@@ -138,8 +146,40 @@ async def browser_sales(tenant_id: str, skip: int = Query(0, ge=0),
     items = await tdb.sales.find(
         query,
         {"_id": 0, "id": 1, "invoice_number": 1, "code": 1, "customer_name": 1,
-         "total": 1, "paid_amount": 1, "payment_method": 1, "status": 1, "created_at": 1},
+         "total": 1, "paid_amount": 1, "payment_method": 1, "status": 1, "created_at": 1,
+         "items": 1},  # p621: أسطر الفاتورة لعرض المنتجات
     ).sort("created_at", -1).skip(skip).limit(limit).to_list(limit)
+
+    # p621: إثراء أسطر كل فاتورة باسم المنتج وكوده وباركوده (جلب دفعي واحد)
+    _pids = []
+    for _s in items:
+        for _li in (_s.get("items") or []):
+            if isinstance(_li, dict) and _li.get("product_id"):
+                _pids.append(_li["product_id"])
+    _pmap = {}
+    if _pids:
+        async for _pd in tdb.products.find(
+            {"id": {"$in": list(set(_pids))}},
+            {"_id": 0, "id": 1, "name": 1, "name_ar": 1, "name_en": 1,
+             "article_code": 1, "barcode": 1},
+        ):
+            _pmap[_pd["id"]] = _pd
+    for _s in items:
+        _lines = []
+        for _li in (_s.get("items") or []):
+            if not isinstance(_li, dict):
+                continue
+            _pd = _pmap.get(_li.get("product_id")) or {}
+            _lines.append({
+                "product_id": _li.get("product_id"),
+                "name": _li.get("product_name") or _pd.get("name_ar") or _pd.get("name") or _pd.get("name_en") or "—",
+                "article_code": _li.get("article_code") or _pd.get("article_code") or "",
+                "barcode": _li.get("barcode") or _pd.get("barcode") or "",
+                "quantity": _li.get("quantity"),
+                "unit_price": _li.get("unit_price"),
+                "total": _li.get("total"),
+            })
+        _s["items"] = _lines
     return {"tenant": tenant, "total": total, "skip": skip, "limit": limit,
             "items": sanitize_finite_tree(items)}
 

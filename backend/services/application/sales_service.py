@@ -317,19 +317,30 @@ async def _create_sale_impl(db, s, user: dict, _tx) -> dict:
                 ccost = c.get("unit_cost", 0) or 0
             per_unit = (c.get("quantity") or 0) / out_qty
             unit_cost += per_unit * (ccost or 0)
-            components.append({"product_id": c["product_id"], "per_unit": per_unit})
+            # p621: نحتفظ بتكلفة المكوّن لطرحها عند «بدون» (بدون جبن = بلا خصم جبن وبلا تكلفته)
+            components.append({"product_id": c["product_id"], "per_unit": per_unit, "cost": ccost or 0})
         _recipe_map[item.product_id] = {
             "recipe_id": recipe.get("id"),
             "unit_cost": round(unit_cost, 2),
             "components": components,
         }
     _consumption_by_idx = {}
+    _removed_cost_by_idx = {}  # p621: تكلفة المكوّنات المحذوفة «بدون» لكل سطر
     for _idx, item in enumerate(s.items):
         _rc = _recipe_map.get(item.product_id) if item.product_id else None
         if not _rc or not item.quantity:
             continue
+        # p621: «بدون جبن» — المكوّن المحذوف لا يُستهلك من المخزون ولا يُحسب في التكلفة
+        _removed_ids = set()
+        for _r in (getattr(item, "removed_ingredients", None) or []):
+            if isinstance(_r, dict) and _r.get("product_id"):
+                _removed_ids.add(_r["product_id"])
         consumption = []
         for comp in _rc["components"]:
+            if comp["product_id"] in _removed_ids:
+                _removed_cost_by_idx[_idx] = round(
+                    _removed_cost_by_idx.get(_idx, 0) + comp["per_unit"] * (comp.get("cost") or 0), 4)
+                continue
             cons_qty = round(comp["per_unit"] * item.quantity, 4)
             if not cons_qty:
                 continue
@@ -381,7 +392,9 @@ async def _create_sale_impl(db, s, user: dict, _tx) -> dict:
         _rc = _recipe_map.get(item.product_id) if item.product_id else None
         if _rc:
             # p303: dish lines are costed by their recipe (authoritative)
-            item_dict["purchase_price"] = _rc["unit_cost"]
+            # p621: ناقص تكلفة المكوّنات المحذوفة «بدون» من هذا السطر
+            item_dict["purchase_price"] = round(
+                _rc["unit_cost"] - _removed_cost_by_idx.get(_idx, 0), 4)
             item_dict["recipe_id"] = _rc["recipe_id"]
         # p308: consumption record applies to modifier-only lines too (no recipe)
         _cons = _consumption_by_idx.get(_idx)
