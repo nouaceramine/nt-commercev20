@@ -6851,7 +6851,18 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             # p565: `is not None` — an explicit 0 no longer falls through to
             # another field (the P564 falsy-swallow lesson); the walls below
             # reject it with 400.
-            dval = float(raw) if raw is not None else 0.0
+            # p615-003: a poisoned stored coupon value (legacy text/NaN) must
+            # fail closed with 400 — never a bare 500 on a real kitchen order.
+            try:
+                dval = float(raw) if raw is not None else 0.0
+            except (TypeError, ValueError):
+                raise HTTPException(
+                    status_code=400,
+                    detail="قيمة خصم الكوبون تالفة — راجع إعدادات العرض")
+            if not math.isfinite(dval):
+                raise HTTPException(
+                    status_code=400,
+                    detail="قيمة خصم الكوبون تالفة — راجع إعدادات العرض")
             code = code_clean
         else:
             if data.type not in ("percent", "amount") or data.value is None:

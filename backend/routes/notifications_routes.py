@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from typing import Optional, List
 from datetime import datetime, timezone, timedelta
 from utils.inventory_queries import low_stock_filter, fefo_projection
+from utils.money import finite_or_zero as _fz  # p615-005
 import math
 import uuid
 import io
@@ -390,11 +391,14 @@ def create_notifications_routes(db, require_tenant, get_tenant_admin, get_curren
                 "الاسم (إنجليزي)": p.get("name_en", ""),
                 "الوصف (عربي)": p.get("description_ar", ""),
                 "الوصف (إنجليزي)": p.get("description_en", ""),
-                "سعر الشراء": p.get("purchase_price", 0),
-                "سعر الجملة": p.get("wholesale_price", 0),
-                "سعر التجزئة": p.get("retail_price", 0),
-                "الكمية": p.get("quantity", 0),
-                "حد المخزون المنخفض": p.get("low_stock_threshold", 10),
+                # p615-005: legacy NaN/Inf export as an explicit 0.0 —
+                # openpyxl silently ERASED non-finite cells (empty <v></v>),
+                # corrupting the export->import round-trip.
+                "سعر الشراء": _fz(p.get("purchase_price", 0)),
+                "سعر الجملة": _fz(p.get("wholesale_price", 0)),
+                "سعر التجزئة": _fz(p.get("retail_price", 0)),
+                "الكمية": _fz(p.get("quantity", 0)),
+                "حد المخزون المنخفض": _fz(p.get("low_stock_threshold", 10)),
                 "الموديلات المتوافقة": ", ".join(p.get("compatible_models", [])),
                 "رابط الصورة": p.get("image_url", "")
             })

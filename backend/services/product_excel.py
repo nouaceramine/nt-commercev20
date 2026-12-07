@@ -1,5 +1,6 @@
 """Shared transactional product spreadsheet import."""
 import asyncio
+import math
 import re
 import uuid
 from datetime import datetime, timezone
@@ -155,10 +156,23 @@ async def apply_product_excel_row(db, row: dict, row_number: int, now: str, admi
                             session=tx_session,
                         )
                         old_quantity = float(existing.get("quantity", 0) or 0)
+                        # p615-006: a poisoned stored quantity fails the row
+                        # closed — never silently "heal" it by overwrite (the
+                        # no-warehouse path did exactly that, diverging from
+                        # the P595-003 explicit-update wall).
+                        if not math.isfinite(old_quantity):
+                            raise ValueError(
+                                "كمية المنتج المخزنة تالفة — عالجها من صفحة المنتج قبل الاستيراد")
                         new_quantity = float(update_data["quantity"])
                         changed_by = admin.get("name", admin.get("email", ""))
                         for price_field in ("purchase_price", "wholesale_price", "retail_price"):
                             old_price = float(existing.get(price_field, 0) or 0)
+                            # p615-004: never commit a price_history row built
+                            # on a poisoned stored price (old_price/change_
+                            # percent would be NaN) — fail the row closed.
+                            if not math.isfinite(old_price):
+                                raise ValueError(
+                                    "سعر المنتج المخزن تالف — عالجه من صفحة المنتج قبل الاستيراد")
                             new_price = float(update_data[price_field])
                             if new_price == old_price:
                                 continue
