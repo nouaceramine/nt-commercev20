@@ -13,6 +13,7 @@ distorting the box mirror:
   (the box mirror drops to physical reality; the agent owes the difference)
 - overage  (counted > booked): Dr 530 / Cr 765 إيرادات متنوعة
 """
+import math
 from datetime import datetime, timezone
 from typing import List, Optional
 
@@ -30,6 +31,14 @@ VAN_ACCOUNTS = [
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _finite_num(v) -> bool:
+    """P621: stored-poison detector — text/NaN/inf fail closed, never crash."""
+    try:
+        return math.isfinite(float(v))
+    except (TypeError, ValueError):
+        return False
 
 
 def day_variance(expected: float, counted: float) -> float:
@@ -168,13 +177,17 @@ def create_van_sales_routes(db, get_current_user, get_tenant_admin, require_tena
         items = []
         for r in rows:
             p = products.get(r["product_id"], {})
+            # P621-010: poisoned stored values render as 0, never a 500
+            _qty = float(r["quantity"]) if _finite_num(r.get("quantity")) else 0.0
+            _pp = float(p["purchase_price"]) if _finite_num(p.get("purchase_price")) else 0.0
+            _rp = float(p["retail_price"]) if _finite_num(p.get("retail_price")) else 0.0
             items.append({
                 "product_id": r["product_id"],
                 "product_name": p.get("name") or p.get("name_ar") or p.get("name_en") or "",
-                "barcode": p.get("barcode", ""), "quantity": r["quantity"],
-                "purchase_price": p.get("purchase_price") or 0,
-                "retail_price": p.get("retail_price") or 0,
-                "stock_value": round(r["quantity"] * (p.get("purchase_price") or 0), 2),
+                "barcode": p.get("barcode", ""), "quantity": _qty,
+                "purchase_price": _pp,
+                "retail_price": _rp,
+                "stock_value": round(_qty * _pp, 2),
             })
         return {"van_id": van_id, "items": items,
                 "total_value": round(sum(i["stock_value"] for i in items), 2)}
@@ -206,6 +219,14 @@ def create_van_sales_routes(db, get_current_user, get_tenant_admin, require_tena
             product = await db.products.find_one({"id": it.product_id})
             if not product:
                 raise HTTPException(status_code=404, detail=f"المنتج {it.product_id} غير موجود")
+            # P621-009: the value line multiplies by the STORED purchase_price —
+            # poison must fail closed (409) in the validation phase, BEFORE a
+            # single unit moves (was: 500 after the stock moved with no
+            # van_loads document — the p503 partial-commit vector, measured).
+            if not _finite_num(product.get("purchase_price") or 0):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"سعر شراء مخزن غير صالح للمنتج {product.get('name') or it.product_id} — راجع الدعم")
             if direction == "load":
                 src_row = await db.warehouse_stock.find_one(
                     {"product_id": it.product_id, "warehouse_id": src["id"]})
@@ -358,13 +379,28 @@ def create_van_sales_routes(db, get_current_user, get_tenant_admin, require_tena
             {"warehouse_id": van_id, "created_at": {"$regex": f"^{date}"},
              "status": {"$nin": ["cancelled", "deleted", "returned"]}},
             {"total": 1, "payment_method": 1}).to_list(2000)
+        # P621-007: stored poison in the close window fails CLOSED (409) before
+        # any summary/journal — a text total 500'd in the sums below, NaN
+        # closed the day with variance=nan committed then 500'd the response
+        # (commit-then-500), and inf aimed at the journal. The claim-rollback
+        # reopens the day. The guard must precede EVERY sum.
+        _bad_sales = [s.get("id") for s in sales if not _finite_num(s.get("total"))]
+        if _bad_sales:
+            raise HTTPException(
+                status_code=409,
+                detail=f"مبيعات بإجمالي غير صالح في نافذة اليوم ({len(_bad_sales)}) — راجع الدعم")
         sales_total = round(sum(s.get("total", 0) for s in sales), 2)
         expected_cash = round(sum(s.get("total", 0) for s in sales
                                   if s.get("payment_method", "cash") == "cash"), 2)
         loads = await db.van_loads.find(
             {"van_id": van_id, "created_at": {"$regex": f"^{date}"}}, {"_id": 0}).to_list(300)
-        loads_value = sum(l["total_value"] for l in loads if l["type"] == "load")
-        unloads_value = sum(l["total_value"] for l in loads if l["type"] == "unload")
+        _bad_loads = [ld.get("id") for ld in loads if not _finite_num(ld.get("total_value"))]
+        if _bad_loads:
+            raise HTTPException(
+                status_code=409,
+                detail=f"حمولات بقيمة غير صالحة في نافذة اليوم ({len(_bad_loads)}) — راجع الدعم")
+        loads_value = sum(ld["total_value"] for ld in loads if ld["type"] == "load")
+        unloads_value = sum(ld["total_value"] for ld in loads if ld["type"] == "unload")
         summary = close_summary(loads_value, unloads_value, sales_total,
                                 expected_cash, body.cash_counted)
         variance = summary["variance"]

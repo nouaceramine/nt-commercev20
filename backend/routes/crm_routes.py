@@ -47,14 +47,29 @@ def _finite_float(value, default=0.0) -> float:
     return number if math.isfinite(number) else default
 
 
-def _finite_or_422(value, field_name: str) -> float:
+CRM_MONEY_CEILING = 1e12  # P621-002: catalog money ceiling (P604-001) reaches CRM
+
+
+def _finite_or_422(value, field_name: str, ceiling: float = CRM_MONEY_CEILING) -> float:
     try:
         number = float(value)
     except (TypeError, ValueError):
         number = float("nan")
     if not math.isfinite(number):
         raise HTTPException(status_code=422, detail=f"{field_name}_must_be_finite")
+    if abs(number) > ceiling:  # P621-002: finite-but-absurd (1e308) was stored
+        raise HTTPException(status_code=422, detail=f"{field_name}_above_ceiling")
     return number
+
+
+def _iso_date_or_422(value, field_name: str = "date") -> str:
+    """P621-004: honest rejection of unparseable dates — garbage used to be
+    stored silently, then string-compared against ISO horizons (invisible)."""
+    try:
+        datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail=f"{field_name}_must_be_iso8601")
+    return value
 
 
 def score_unit_for_client(unit: dict, client: dict) -> int:
@@ -256,6 +271,7 @@ def create_crm_routes(db, get_current_user, get_tenant_admin, require_tenant):
             raise HTTPException(status_code=404, detail="client_not_found")
         if payload.kind not in FOLLOWUP_KINDS:
             raise HTTPException(status_code=422, detail="bad_kind")
+        _iso_date_or_422(payload.date)
         doc = {"id": new_id(), "client_id": cid, "date": payload.date, "kind": payload.kind,
                "note": payload.note, "done": False, "created_by": user.get("id"), "created_at": _now()}
         await db.crm_followups.insert_one(doc)
@@ -273,6 +289,8 @@ def create_crm_routes(db, get_current_user, get_tenant_admin, require_tenant):
     async def upcoming_followups(days: int = 7, user: dict = Depends(require_tenant),
                                  _cb: dict = Depends(block_cashier)):
         """Reminders due within `days` (or overdue), not yet done."""
+        if days < 0 or days > 3650:  # P621-001: unbounded days -> datetime overflow -> 500
+            raise HTTPException(status_code=400, detail="days_out_of_range")
         horizon = datetime.fromtimestamp(
             datetime.now(timezone.utc).timestamp() + days * 86400, timezone.utc
         ).isoformat()
@@ -293,6 +311,7 @@ def create_crm_routes(db, get_current_user, get_tenant_admin, require_tenant):
     async def add_viewing(cid: str, payload: ViewingIn, user: dict = Depends(get_tenant_admin)):
         if not await db.crm_clients.find_one({"id": cid}):
             raise HTTPException(status_code=404, detail="client_not_found")
+        _iso_date_or_422(payload.date)
         unit = await db.crm_units.find_one({"id": payload.unit_id})
         if not unit:
             raise HTTPException(status_code=404, detail="unit_not_found")
@@ -349,6 +368,8 @@ def create_crm_routes(db, get_current_user, get_tenant_admin, require_tenant):
             raise HTTPException(status_code=422, detail="bad_unit_type")
         if payload.price is None or not math.isfinite(float(payload.price)) or payload.price <= 0:
             raise HTTPException(status_code=422, detail="price_required")
+        if payload.price > CRM_MONEY_CEILING:  # P621-002
+            raise HTTPException(status_code=422, detail="price_above_ceiling")
         if payload.area_m2 is not None:
             _finite_or_422(payload.area_m2, "area_m2")
         if payload.project_id and not await db.crm_projects.find_one({"id": payload.project_id}):
@@ -357,6 +378,12 @@ def create_crm_routes(db, get_current_user, get_tenant_admin, require_tenant):
             # p532: base64 photos are unbounded — cap the list so a single unit
             # document can never approach the 16MB BSON limit (500 on insert)
             raise HTTPException(status_code=422, detail="too_many_photos")
+        # P621-003: the count cap alone let 20 multi-MB photos blow past the
+        # 16MB BSON limit (500 on insert, measured) — cap bytes too.
+        if any(not isinstance(p, str) or len(p) > 1_000_000 for p in payload.photos or []):
+            raise HTTPException(status_code=422, detail="photo_too_large")
+        if sum(len(p) for p in payload.photos or []) > 10_000_000:
+            raise HTTPException(status_code=422, detail="photos_total_too_large")
         doc = payload.model_dump()
         doc.update({"id": new_id(), "code": await _next(db, "UNT"), "status": "available",
                     "created_at": _now(), "created_by": user.get("id")})

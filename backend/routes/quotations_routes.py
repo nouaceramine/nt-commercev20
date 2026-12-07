@@ -279,6 +279,22 @@ def create_quotations_routes(db, get_current_user, get_tenant_admin, require_ten
             raise HTTPException(status_code=400,
                                 detail="عرض سعر موروث بقيم غير صالحة — عدّل المسودة أولاً")
 
+        # P621-008: an expired-but-unswept quote must not convert — the sweep
+        # runs only on list/stats, so a stale draft/sent/accepted quote whose
+        # valid_until passed was still claimable (measured: converted 201).
+        _vu = _pre.get("valid_until")
+        try:
+            _expired = (_vu is not None
+                        and datetime.fromisoformat(str(_vu).replace("Z", "+00:00")) < _now())
+        except (TypeError, ValueError):
+            _expired = True  # poisoned validity — fail closed, stays editable
+        if _expired and _pre.get("status") in ("draft", "sent", "accepted"):
+            await db.quotations.update_one(
+                {"id": quotation_id, "status": _pre.get("status")},
+                {"$set": {"status": "expired", "updated_at": _now().isoformat()}})
+            raise HTTPException(status_code=400,
+                                detail="انتهت صلاحية عرض السعر — أعد فتحه كمسودة أولاً")
+
         # p502: atomic claim -> converted BEFORE invoking the sale engine — the
         # old check-then-act let concurrent converts all pass, creating one
         # sale (and one stock claim) per request. Rolls back on sale failure.

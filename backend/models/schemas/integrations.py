@@ -1,15 +1,16 @@
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from typing import List, Optional, Literal
 # ============ API KEY MODELS ============
 
 class ApiKeyCreate(BaseModel):
-    name: str
+    # P621-005: unbounded payloads (a 1MB name was stored verbatim) — ceilings
+    name: str = Field(max_length=200)
     type: Literal["internal", "external"]  # internal = للربط مع تطبيقات أخرى, external = خدمات خارجية
-    service: Optional[str] = ""  # woocommerce, stripe, etc
-    key_value: Optional[str] = ""
-    secret_value: Optional[str] = ""
-    endpoint_url: Optional[str] = ""
-    permissions: List[str] = ["read"]
+    service: Optional[str] = Field("", max_length=100)  # woocommerce, stripe, etc
+    key_value: Optional[str] = Field("", max_length=512)
+    secret_value: Optional[str] = Field("", max_length=512)
+    endpoint_url: Optional[str] = Field("", max_length=512)
+    permissions: List[str] = Field(default=["read"], max_length=20)
 
 class ApiKeyResponse(BaseModel):
     model_config = ConfigDict(extra="ignore")

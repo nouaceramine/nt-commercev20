@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import uuid
 import io
 import logging
+import math
 
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,15 @@ def create_ocr_invoice_routes(db, require_tenant, get_tenant_admin, CURRENCY, Ap
         sale = await db.sales.find_one({"id": sale_id}, {"_id": 0})
         if not sale:
             raise HTTPException(status_code=404, detail="Sale not found")
+
+        def _f(v, default=0.0):
+            # P621-006: stored poison (text/NaN/inf) renders as 0.00 — a read
+            # surface must never 500 on a legacy doc (P593-003/P617-002).
+            try:
+                n = float(v)
+            except (TypeError, ValueError):
+                return default
+            return n if math.isfinite(n) else default
 
         # p494b: the route promises a PDF — build a real one (reportlab A4 +
         # Noto Naskh Arabic, same pattern as the restaurant/production reports)
@@ -135,14 +145,17 @@ def create_ocr_invoice_routes(db, require_tenant, get_tenant_admin, CURRENCY, Ap
         _row("الحالة:", str(sale.get("status", "")))
         _dash()
         _center("الأصناف", 11)
-        for idx, item in enumerate(sale.get("items", []), 1):
+        _raw_items = sale.get("items") if isinstance(sale.get("items"), list) else []
+        for idx, item in enumerate(_raw_items, 1):
+            if not isinstance(item, dict):
+                continue
             _need()
             c.setFont("Arabic", 10)
             line = "{}. {} — {} × {:.2f} = {:.2f} {}".format(
-                idx, item.get("product_name", ""), item.get("quantity", 0),
-                item.get("unit_price", 0), item.get("total", 0), CURRENCY)
-            if item.get("discount"):
-                line += " (خصم {:.2f})".format(item["discount"])
+                idx, str(item.get("product_name", "")), _f(item.get("quantity")),
+                _f(item.get("unit_price")), _f(item.get("total")), CURRENCY)
+            if _f(item.get("discount")):
+                line += " (خصم {:.2f})".format(_f(item["discount"]))
             c.drawRightString(W - MARGIN, y[0], _ar(line))
             y[0] -= 14
             if item.get("barcode"):
@@ -150,13 +163,13 @@ def create_ocr_invoice_routes(db, require_tenant, get_tenant_admin, CURRENCY, Ap
                 c.drawRightString(W - MARGIN - 14, y[0], _ar("باركود: " + str(item["barcode"])))
                 y[0] -= 10
         _dash()
-        _row("المجموع الفرعي:", "{:.2f} {}".format(sale.get("subtotal", 0), CURRENCY))
-        _row("الخصم:", "{:.2f} {}".format(sale.get("discount", 0), CURRENCY))
-        if sale.get("delivery_fee"):
-            _row("التوصيل:", "{:.2f} {}".format(sale.get("delivery_fee", 0), CURRENCY))
-        _row("الإجمالي:", "{:.2f} {}".format(sale.get("total", 0), CURRENCY), 12)
-        _row("المدفوع:", "{:.2f} {}".format(sale.get("paid_amount", 0), CURRENCY))
-        _row("المتبقي:", "{:.2f} {}".format(sale.get("remaining", 0), CURRENCY))
+        _row("المجموع الفرعي:", "{:.2f} {}".format(_f(sale.get("subtotal")), CURRENCY))
+        _row("الخصم:", "{:.2f} {}".format(_f(sale.get("discount")), CURRENCY))
+        if _f(sale.get("delivery_fee")):
+            _row("التوصيل:", "{:.2f} {}".format(_f(sale.get("delivery_fee")), CURRENCY))
+        _row("الإجمالي:", "{:.2f} {}".format(_f(sale.get("total")), CURRENCY), 12)
+        _row("المدفوع:", "{:.2f} {}".format(_f(sale.get("paid_amount")), CURRENCY))
+        _row("المتبقي:", "{:.2f} {}".format(_f(sale.get("remaining")), CURRENCY))
         _dash()
         _center("شكراً لتعاملكم معنا", 10)
         c.save()
