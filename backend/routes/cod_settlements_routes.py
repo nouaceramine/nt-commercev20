@@ -101,6 +101,16 @@ def create_cod_settlements_routes(db, get_current_user, get_tenant_admin, requir
             raise HTTPException(
                 status_code=409,
                 detail="طلبات بقيم موروثة غير صالحة — راجع الدعم لإصلاح البيانات")
+        # p616-004: sign wall — an order whose shipping_fee exceeds its total
+        # contributes a NEGATIVE share; the batch used to store a negative
+        # expected_amount whose receive posted PHANTOM revenue (765) and
+        # INFLATED the ecom holding box (measured: expected=-400, box +400).
+        _neg = [o["id"] for o in candidates
+                if finite_or_zero(o.get("total")) - finite_or_zero(o.get("shipping_fee")) < 0]
+        if _neg:
+            raise HTTPException(
+                status_code=409,
+                detail="طلبات رسوم شحنها تتجاوز قيمتها — عالجها فردياً قبل التسوية")
         # p502: atomic order claim — lock only orders still unassigned, with the
         # settlement_id-exists filter inside the update itself. The old code
         # found-then-locked without the filter, so two concurrent creates could
@@ -183,7 +193,9 @@ def create_cod_settlements_routes(db, get_current_user, get_tenant_admin, requir
         # used to $inc NaN into the box and post a NaN journal (write-then-
         # 500). Fail closed and roll the claim back BEFORE any money moves.
         _exp = b.get("expected_amount")
-        if _exp is None or _poisoned(_exp):
+        if _exp is None or _poisoned(_exp) or _exp < 0:
+            # p616-004: a legacy negative expected is the same money-rail
+            # poison as NaN — receiving it posted phantom revenue (765).
             await db.cod_settlements.update_one(
                 {"id": batch_id, "status": "receiving"},
                 {"$set": {"status": "open", "updated_at": _now()}})
@@ -248,16 +260,32 @@ def create_cod_settlements_routes(db, get_current_user, get_tenant_admin, requir
     # ── Cancel an open batch (releases the orders) ──
     @router.post("/{batch_id}/cancel")
     async def cancel_batch(batch_id: str, user: dict = Depends(get_tenant_admin)):
-        b = await db.cod_settlements.find_one({"id": batch_id})
+        # p616-003: atomic claim open->cancelling BEFORE releasing anything.
+        # The old check-then-act read status=open, then a concurrent receive
+        # claimed the batch and moved the money (journal + boxes + orders
+        # paid) while the stale cancel still released the orders and marked
+        # the batch cancelled — measured 25/48: both returned 200, orders
+        # paid but unlinked, journal posted on a cancelled batch.
+        b = await db.cod_settlements.find_one_and_update(
+            {"id": batch_id, "status": "open"},
+            {"$set": {"status": "cancelling", "updated_at": _now()}})
         if not b:
-            raise HTTPException(status_code=404, detail="الدفعة غير موجودة")
-        if b.get("status") != "open":
+            exists = await db.cod_settlements.find_one({"id": batch_id}, {"_id": 0, "status": 1})
+            if not exists:
+                raise HTTPException(status_code=404, detail="الدفعة غير موجودة")
             raise HTTPException(status_code=400, detail="لا يمكن إلغاء إلا دفعة مفتوحة")
-        await db.ecom_orders.update_many(
-            {"id": {"$in": b.get("order_ids", [])}},
-            {"$unset": {"settlement_id": ""}, "$set": {"updated_at": _now()}})
-        await db.cod_settlements.update_one({"id": batch_id},
-                                            {"$set": {"status": "cancelled", "updated_at": _now()}})
+        try:
+            await db.ecom_orders.update_many(
+                {"id": {"$in": b.get("order_ids", [])}},
+                {"$unset": {"settlement_id": ""}, "$set": {"updated_at": _now()}})
+            await db.cod_settlements.update_one(
+                {"id": batch_id, "status": "cancelling"},
+                {"$set": {"status": "cancelled", "updated_at": _now()}})
+        except Exception:
+            await db.cod_settlements.update_one(
+                {"id": batch_id, "status": "cancelling"},
+                {"$set": {"status": "open", "updated_at": _now()}})
+            raise
         return {"id": batch_id, "status": "cancelled"}
 
     return router

@@ -1,10 +1,11 @@
 """Bridge API — external recharge bridge polling, results, config and secrets."""
 from fastapi import APIRouter, HTTPException, Depends, Header
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional, Literal
 from datetime import datetime, timezone
 import logging
 import math
+import uuid
 import httpx
 
 from .helpers import _assert_safe_bridge_url
@@ -33,8 +34,19 @@ def build_bridge_router(db, main_db, require_tenant, get_tenant_admin, get_tenan
         expected = (secret_doc.get("value", "") if secret_doc else "")
         if expected:  # p226: transparent decryption (plaintext passes through)
             from services.crypto_fields import decrypt_field
-            expected = decrypt_field(expected)
-        if not expected or x_bridge_secret != expected:
+            try:
+                expected = decrypt_field(expected)
+            except Exception:
+                # p616-005: a corrupted stored ciphertext used to 500 EVERY
+                # bridge endpoint (outage + noisy traceback). Fail closed and
+                # clean: an unreadable secret matches nothing.
+                logger.error("Bridge: stored secret for tenant %s is unreadable", x_tenant_id)
+                expected = ""
+        # p616-005: constant-time compare — a plain != leaks the prefix length
+        # of the secret byte-by-byte over the network.
+        import hmac as _hmac
+        if not expected or not x_bridge_secret \
+                or not _hmac.compare_digest(str(x_bridge_secret), str(expected)):
             raise HTTPException(status_code=403, detail="Bridge secret invalide")
         return tenant_db
     # ============ BRIDGE API ============
@@ -181,7 +193,9 @@ def build_bridge_router(db, main_db, require_tenant, get_tenant_admin, get_tenan
 
     class BridgeTaskResult(BaseModel):
         status: Literal["success", "failed"]
-        result_message: str = ""
+        # p616-006: payload ceiling (p600-009 doctrine) — a multi-MB message
+        # used to be stored raw into the task document.
+        result_message: str = Field(default="", max_length=2000)
 
     @router.patch("/recharge/bridge/tasks/{task_id}/result")
     async def bridge_report_result(
@@ -232,14 +246,37 @@ def build_bridge_router(db, main_db, require_tenant, get_tenant_admin, get_tenan
             entity_id = (recharge.get("entity_id", "") or task_doc.get("entity_id", "")
                          or (x_tenant_id or ""))
             wallet_txn_id = recharge.get("wallet_txn_id", "") or task_doc.get("wallet_txn_id", recharge_id)
-            cost = recharge.get("cost", 0)
-            cost_ok = isinstance(cost, (int, float)) and not isinstance(cost, bool) \
-                and math.isfinite(cost) and cost > 0
+            # p616-001: refund what was ACTUALLY debited (recovery-robot
+            # doctrine p589-010), never the raw stored cost — a legacy
+            # poisoned cost=1e308 used to CREDIT the tenant wallet +1e308
+            # (money created from nothing, measured end-to-end). Resolution
+            # order: the original debit txn -> the stored cost only if sane
+            # (finite, 0 < cost <= 1e12) -> no refund, hand off to the
+            # recovery net below.
+            refund_amount = None
+            if wallet_txn_id:
+                try:
+                    _txn = await main_db.wallet_transactions.find_one(
+                        {"reference_id": wallet_txn_id, "transaction_type": "debit"},
+                        {"_id": 0, "amount": 1})
+                except Exception:
+                    _txn = None
+                    logger.exception("Bridge: debit txn lookup failed for %s", wallet_txn_id)
+                if _txn:
+                    _a = _txn.get("amount")
+                    if isinstance(_a, (int, float)) and not isinstance(_a, bool) \
+                            and math.isfinite(_a) and 0 < _a <= 1e12:
+                        refund_amount = _a
+            if refund_amount is None:
+                _cost = recharge.get("cost", 0)
+                if isinstance(_cost, (int, float)) and not isinstance(_cost, bool) \
+                        and math.isfinite(_cost) and 0 < _cost <= 1e12:
+                    refund_amount = _cost
             refunded = False
-            if cost_ok and entity_id:
+            if refund_amount and entity_id:
                 try:
                     await credit_wallet(
-                        main_db, entity_id, cost, "recharge_refund", wallet_txn_id,
+                        main_db, entity_id, refund_amount, "recharge_refund", wallet_txn_id,
                         f"استرجاع شحن فاشل {recharge.get('code', recharge_id)}", "bridge",
                     )
                     refunded = True
@@ -253,7 +290,7 @@ def build_bridge_router(db, main_db, require_tenant, get_tenant_admin, get_tenan
                     )
                 except Exception:
                     logger.exception("Bridge: failed to reverse commission for recharge %s", recharge_id)
-            if not refunded and (cost_ok or wallet_txn_id):
+            if not refunded and (wallet_txn_id or recharge.get("cost") is not None):
                 # p589-008: hand the compensation to the recovery robot's
                 # guaranteed-retry net (refund_pending two-pass doctrine) and
                 # backfill the fields it needs — never lose money silently.
@@ -309,8 +346,22 @@ def build_bridge_router(db, main_db, require_tenant, get_tenant_admin, get_tenan
         Auth via bridge secret — no admin JWT required.
         """
         now = datetime.now(timezone.utc).isoformat()
-        if not math.isfinite(body.balance):  # p555-001: NaN/Inf wall
+        # p555-001 NaN/Inf wall + p616-002 ceiling (1e308 finite used to be
+        # stored raw). The sign stays free — a negative balance is a REAL
+        # operator debt (admin-side doctrine p596-008).
+        if not math.isfinite(body.balance) or abs(body.balance) > 1e12:
             raise HTTPException(status_code=400, detail="الرصيد غير صالح")
+        # p616-002: p589-011 parity — the bridge used to UPSERT a ghost slot
+        # for any slot_id (no operator/phone, invisible to seeding) with no
+        # balance-log line. Fail closed on a missing slot like the admin route.
+        slot = await tenant_db.sim_slots.find_one({"slot_id": slot_id}, {"_id": 0})
+        if not slot:
+            raise HTTPException(status_code=404, detail="الشريحة غير موجودة")
+        old_balance = slot.get("balance", 0)
+        if isinstance(old_balance, bool) or not isinstance(old_balance, (int, float)) \
+                or not math.isfinite(old_balance):
+            # p589-003 parity: never derive a change row from a poisoned balance
+            raise HTTPException(status_code=409, detail="رصيد الشريحة الحالي تالف — راجع الدعم")
         await tenant_db.sim_slots.update_one(
             {"slot_id": slot_id},
             {"$set": {
@@ -318,8 +369,18 @@ def build_bridge_router(db, main_db, require_tenant, get_tenant_admin, get_tenan
                 "balance_text": body.balance_text,
                 "last_updated": now,
             }},
-            upsert=True,
         )
+        # p616-002: parity with the admin route — every balance move is logged
+        await tenant_db.sim_balance_logs.insert_one({
+            "id": str(uuid.uuid4()),
+            "slot_id": slot_id,
+            "old_balance": old_balance,
+            "new_balance": body.balance,
+            "change": round(body.balance - old_balance, 2),
+            "notes": body.balance_text or "تحديث رصيد عبر الجسر",
+            "created_at": now,
+            "created_by": "bridge",
+        })
         return {"ok": True, "slot_id": slot_id, "balance": body.balance}
 
     # Tenant-accessible bridge ping — any authenticated user can check bridge status
