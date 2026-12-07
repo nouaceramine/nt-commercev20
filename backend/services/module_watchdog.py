@@ -22,7 +22,9 @@ import asyncio
 import logging
 import os
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+
+from pymongo.errors import DuplicateKeyError
 
 from config.database import main_db, get_tenant_db
 from core import registry, modules_map
@@ -189,19 +191,66 @@ async def check_component(comp) -> dict:
     return {"key": comp.key, "ok": ok, "detail": detail}
 
 
-async def run_all_probes() -> list:
-    sem = asyncio.Semaphore(8)
+# p618-004: one watchdog cycle at a time — a manual run overlapping the
+# scheduled loop (or another manual run) raced the persisted state
+# read-then-write: ONE forced probe failure notified the owner 4× (measured)
+# and the fail counters were incremented by every concurrent cycle. The
+# asyncio lock covers one process; the Mongo TTL claim covers the 4 uvicorn
+# workers (p495d lock-steal doctrine: a crashed holder's claim expires).
+_cycle_lock = asyncio.Lock()
+_CYCLE_LOCK_ID = "__cycle_lock__"
+_CYCLE_TTL_S = 300
 
-    async def _guarded(comp):
-        async with sem:
-            try:
-                return await check_component(comp)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("watchdog: probe crashed for %s", comp.key, exc_info=True)
-                return {"key": comp.key, "ok": False, "detail": f"probe crash: {exc}"}
 
-    comps = [c for c in modules_map.all_components() if c.probe]
-    return await asyncio.gather(*[_guarded(c) for c in comps])
+async def _claim_cycle() -> str | None:
+    """Atomic cross-worker claim. One winner; the loser's filter misses and
+    its upsert hits DuplicateKeyError. Returns the holder token, or None."""
+    token = uuid.uuid4().hex
+    now = datetime.now(timezone.utc)
+    try:
+        await main_db[_STATUS_COLL].find_one_and_update(
+            {"_id": _CYCLE_LOCK_ID,
+             "$or": [{"expires_at": {"$lt": now.isoformat()}},
+                     {"expires_at": {"$exists": False}}]},
+            {"$set": {"expires_at": (now + timedelta(seconds=_CYCLE_TTL_S)).isoformat(),
+                      "holder": token}},
+            upsert=True)
+        return token
+    except DuplicateKeyError:
+        return None
+    except Exception:  # noqa: BLE001
+        return None  # mongo unreachable — probes would fail anyway; fail closed
+
+
+async def _release_cycle(token: str) -> None:
+    try:
+        await main_db[_STATUS_COLL].delete_one({"_id": _CYCLE_LOCK_ID, "holder": token})
+    except Exception:  # noqa: BLE001
+        pass  # the TTL claim expires on its own
+
+
+async def run_all_probes() -> list | None:
+    if _cycle_lock.locked():
+        return None  # a cycle is already in flight (this worker)
+    async with _cycle_lock:
+        token = await _claim_cycle()
+        if token is None:
+            return None  # another worker holds the cycle
+        try:
+            sem = asyncio.Semaphore(8)
+
+            async def _guarded(comp):
+                async with sem:
+                    try:
+                        return await check_component(comp)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("watchdog: probe crashed for %s", comp.key, exc_info=True)
+                        return {"key": comp.key, "ok": False, "detail": f"probe crash: {exc}"}
+
+            comps = [c for c in modules_map.all_components() if c.probe]
+            return await asyncio.gather(*[_guarded(c) for c in comps])
+        finally:
+            await _release_cycle(token)
 
 
 def start_module_watchdog() -> None:
@@ -212,6 +261,9 @@ def start_module_watchdog() -> None:
         while True:
             try:
                 results = await run_all_probes()
+                if results is None:
+                    await asyncio.sleep(_INTERVAL)
+                    continue  # p618-004: a manual cycle is in flight — skip
                 bad = [r for r in results if not r["ok"]]
                 if bad:
                     logger.warning("watchdog cycle: %d/%d failing: %s",

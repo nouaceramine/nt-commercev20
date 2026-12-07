@@ -31,15 +31,29 @@ async def get_cf_settings(admin: dict = Depends(get_super_admin)):
 @router.put("/saas/cloudflare-settings")
 async def put_cf_settings(body: dict, admin: dict = Depends(get_super_admin)):
     updates = {"updated_at": datetime.now(timezone.utc).isoformat(), "updated_by": admin.get("id")}
+    # p618-001: str() coercion used to store a LIST token as "['tok-a']"
+    # ENCRYPTED over the real token (silent secret corruption, measured) and
+    # a 600KB token with no ceiling — isinstance walls + lengths first.
     if "api_token" in body:
-        tok = str(body.get("api_token") or "").strip()
+        raw_tok = body.get("api_token")
+        if raw_tok is not None and not isinstance(raw_tok, str):
+            raise HTTPException(status_code=400, detail="صيغة الرمز غير صالحة")
+        tok = (raw_tok or "").strip()
+        if len(tok) > 1024:
+            raise HTTPException(status_code=400, detail="الرمز أطول من الحد المسموح")
         if tok:
             from services.crypto_fields import encrypt_field as _ef
             updates["api_token"] = _ef(tok)
         else:
             updates["api_token"] = ""
     if "zone_id" in body:
-        updates["zone_id"] = str(body.get("zone_id") or "").strip()
+        raw_zone = body.get("zone_id")
+        if raw_zone is not None and not isinstance(raw_zone, str):
+            raise HTTPException(status_code=400, detail="صيغة Zone ID غير صالحة")
+        zone = (raw_zone or "").strip()
+        if len(zone) > 64:
+            raise HTTPException(status_code=400, detail="Zone ID أطول من الحد المسموح")
+        updates["zone_id"] = zone
     existing = await main_db.platform_settings.find_one({"_id": "cloudflare_settings"}) or {}
     merged = {**existing, **updates, "_id": "cloudflare_settings"}
     await main_db.platform_settings.update_one(

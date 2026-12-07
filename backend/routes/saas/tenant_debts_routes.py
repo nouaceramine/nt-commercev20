@@ -9,7 +9,7 @@ Endpoints (super-admin only):
 """
 import io
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -158,7 +158,12 @@ async def remind_tenant(
     )
     if not wallet:
         raise HTTPException(status_code=404, detail="المحفظة غير موجودة")
-    tenant = await main_db.saas_tenants.find_one({"id": tenant_id}, {"_id": 0}) or {}
+    # p618-005: an orphan wallet (tenant already deleted) used to get a
+    # reminder COMMITTED + an email fired at "" (measured 200 + doc) —
+    # fail honestly on ghost tenants.
+    tenant = await main_db.saas_tenants.find_one({"id": tenant_id}, {"_id": 0})
+    if not tenant:
+        raise HTTPException(status_code=404, detail="المستأجر غير موجود")
     # P584-004: float(x or 0) keeps NaN (truthy) and crashes on legacy string
     # values — and `debt <= 0` is always False with NaN (the P579-002
     # comparison-collapse class), so a poisoned wallet got a reminder
@@ -167,6 +172,24 @@ async def remind_tenant(
     debt = finite_or_zero(wallet.get("credit_debt"))
     if debt <= 0:
         raise HTTPException(status_code=400, detail="لا يوجد دين على هذا التاجر")
+
+    # p618-005: idempotency window — 3 rapid POSTs used to commit 3
+    # reminders and fire 3 emails (measured). One reminder per tenant per
+    # 300s; a repeat inside the window is a 409 naming the existing row.
+    last_rem = await main_db.tenant_debt_reminders.find_one(
+        {"tenant_id": tenant_id}, sort=[("created_at", -1)])
+    if last_rem and last_rem.get("created_at"):
+        try:
+            last_dt = datetime.fromisoformat(
+                str(last_rem["created_at"]).replace("Z", "+00:00"))
+            if (datetime.now(timezone.utc) - last_dt) < timedelta(seconds=300):
+                raise HTTPException(
+                    status_code=409,
+                    detail="أُرسل تذكير لهذا التاجر قبل أقل من 5 دقائق")
+        except HTTPException:
+            raise
+        except Exception:
+            pass
 
     custom_message = (payload or {}).get("message") or ""
     channel = (payload or {}).get("channel", "email")

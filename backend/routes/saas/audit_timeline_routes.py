@@ -15,7 +15,7 @@ Endpoint (super-admin only):
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from config.database import main_db
 from utils.sale_sanitize import finite_or_zero  # p584
@@ -74,6 +74,12 @@ async def audit_timeline(
     )
     since_dt = _parse_iso(since)
     until_dt = _parse_iso(until)
+    # p618-006: an unparseable date filter used to be silently DROPPED — the
+    # response looked filtered but wasn't (measured). Fail honestly.
+    if since and since_dt is None:
+        raise HTTPException(status_code=400, detail="صيغة since غير صالحة (ISO 8601)")
+    if until and until_dt is None:
+        raise HTTPException(status_code=400, detail="صيغة until غير صالحة (ISO 8601)")
 
     events: List[Dict[str, Any]] = []
 

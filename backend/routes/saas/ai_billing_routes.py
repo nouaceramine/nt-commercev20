@@ -229,13 +229,19 @@ async def run_billing(data: RunIn, admin: dict = Depends(get_super_admin)):
         # debit_wallet — mark failed with an explicit error, no claim race.
         # p590-004: p553 guarded cost only — a finite-cost row with NaN
         # tokens billed (money moved) and wrote a POISONED invoice doc
-        if not (math.isfinite(r["cost_usd"]) and math.isfinite(billed_usd)
+        # p618-003: finiteness alone is not a money wall — an absurd-but-
+        # FINITE legacy usage row (1e9 USD) passed every guard and debited
+        # 175,500,000,000 DZD of real wallet money (measured). Band the
+        # aggregated cost and the computed amount; over-band fails closed.
+        _over_band = (math.isfinite(r["cost_usd"]) and abs(r["cost_usd"]) > 1e6) \
+            or (math.isfinite(amount_dzd) and abs(amount_dzd) > 1e12)
+        if _over_band or not (math.isfinite(r["cost_usd"]) and math.isfinite(billed_usd)
                 and math.isfinite(amount_dzd)
                 and math.isfinite(r["tokens_in"]) and math.isfinite(r["tokens_out"])):
             await main_db.ai_invoices.update_one(
                 {"tenant_id": tid, "month": data.month},
                 {"$set": {"status": "failed",
-                          "error": "بيانات استهلاك فاسدة (قيمة غير منتهية) — راجع model_prices",
+                          "error": "بيانات استهلاك فاسدة أو فوق السقف (غير منتهية/مفرطة) — راجع model_prices",
                           "claimed_at": now},
                  "$setOnInsert": {"id": str(uuid.uuid4()), "tenant_id": tid,
                                   "month": data.month, "code": "", "created_at": now}},
@@ -435,17 +441,33 @@ async def put_ai_settings(data: dict, admin: dict = Depends(get_super_admin)):
     now = datetime.now(timezone.utc).isoformat()
     upd = {"updated_at": now, "updated_by": admin.get("email", "")}
     unset = {}
-    if data.get("clear_key"):
+    # p618-002: the raw dict had no type walls — api_key=list or base_url=int
+    # crashed the route 500 (measured ×2), a 300KB key/model was stored with
+    # no ceiling, and a truthy STRING clear_key ("yes") wiped the stored key.
+    clear = data.get("clear_key", False)
+    if not isinstance(clear, bool):
+        raise HTTPException(status_code=400, detail="صيغة clear_key غير صالحة")
+    if clear:
         unset["api_key"] = ""
     else:
-        key = (data.get("api_key") or "").strip()
+        raw_key = data.get("api_key")
+        if raw_key is not None and not isinstance(raw_key, str):
+            raise HTTPException(status_code=400, detail="صيغة المفتاح غير صالحة")
+        key = (raw_key or "").strip()
+        if len(key) > 512:
+            raise HTTPException(status_code=400, detail="المفتاح أطول من الحد المسموح")
         if key and "..." not in key:
             from services.crypto_fields import encrypt_field
 
             upd["api_key"] = encrypt_field(key)
-    for f in ("base_url", "model"):
+    for f, cap in (("base_url", 256), ("model", 128)):
         if f in data:
-            v = (data.get(f) or "").strip()
+            raw_v = data.get(f)
+            if raw_v is not None and not isinstance(raw_v, str):
+                raise HTTPException(status_code=400, detail=f"صيغة {f} غير صالحة")
+            v = (raw_v or "").strip()
+            if len(v) > cap:
+                raise HTTPException(status_code=400, detail=f"{f} أطول من الحد المسموح")
             if v:
                 upd[f] = v
             else:

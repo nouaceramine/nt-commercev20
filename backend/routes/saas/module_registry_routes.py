@@ -147,8 +147,12 @@ async def robots_status(admin=Depends(get_super_admin)):
 @router.post("/saas/modules/robots/run")
 async def robots_run_now(admin=Depends(get_super_admin)):
     """p343: run one watchdog cycle immediately (on-demand check)."""
+    from fastapi import HTTPException
     from services.module_watchdog import run_all_probes
     results = await run_all_probes()
+    # p618-004: a cycle is already running — never overlap two cycles
+    if results is None:
+        raise HTTPException(status_code=409, detail="دورة فحص جارية بالفعل")
     bad = [r for r in results if not r["ok"]]
     return {"checked": len(results), "failing": len(bad),
             "failures": [{"key": r["key"], "detail": r["detail"]} for r in bad]}
