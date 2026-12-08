@@ -79,8 +79,12 @@ class _ChatAdapter:
                 max_completion_tokens=8192,
             )
             _u = getattr(response, "usage", None)  # p224
+            # p628: meter the model ACTUALLY called (p296 DB override), not the
+            # import-time env AI_MODEL — otherwise usage_records lie and
+            # ai_billing prices the wrong tariff (e.g. gpt-5 rates on a
+            # gpt-4o-mini call = 8-16x overcharge, proven on staging).
             await record_ai_usage(
-                _mdb, model=AI_MODEL,
+                _mdb, model=_ai_cur()["model"],
                 tokens_in=getattr(_u, "prompt_tokens", 0) or 0,
                 tokens_out=getattr(_u, "completion_tokens", 0) or 0,
                 feature="llm_service",

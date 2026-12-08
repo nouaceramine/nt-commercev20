@@ -10,6 +10,10 @@ from datetime import datetime, timezone, timedelta
 import os
 import logging
 
+from pymongo.errors import PyMongoError  # p628
+
+from utils.inventory_queries import low_stock_filter, finite_or_zero  # p628
+
 logger = logging.getLogger("nt-commerce.ai")
 
 
@@ -82,39 +86,74 @@ def create_ai_assistant_routes(db, get_current_user, get_tenant_admin, require_t
 
         async def sum_sales(since):
             agg = await db.sales.aggregate([
-                {"$match": {"created_at": {"$gte": since}, "status": {"$ne": "returned"}}},
+                # p628: range-trap at the QUERY level (P623-005 doctrine) —
+                # NaN never matches a numeric range, and one NaN/inf total
+                # otherwise poisons the whole $sum (day total destroyed).
+                {"$match": {"created_at": {"$gte": since}, "status": {"$ne": "returned"},
+                            "total": {"$gte": -1e15, "$lte": 1e15}}},
                 {"$group": {"_id": None, "t": {"$sum": "$total"}, "n": {"$sum": 1}}},
             ]).to_list(1)
-            return (agg[0]["t"], agg[0]["n"]) if agg else (0, 0)
+            # p628: defense in depth — a non-finite aggregate never reaches
+            # the answer text ("nan دج" — display-poison doctrine).
+            return (finite_or_zero(agg[0]["t"]), agg[0]["n"]) if agg else (0, 0)
 
         t_today, n_today = await sum_sales(today)
         t_week, n_week = await sum_sales(week)
         t_month, n_month = await sum_sales(month)
+        # p628: the old query read $stock/$min_stock — fields that DO NOT EXIST
+        # (real schema: quantity/low_stock_threshold). BSON null <= 5 is TRUE,
+        # so EVERY product matched and healthy stock was flagged with
+        # "متبقٍ 0". Single source of truth: low_stock_filter().
         low_stock = await db.products.find(
-            {"$expr": {"$lte": ["$stock", {"$ifNull": ["$min_stock", 5]}]}},
-            {"_id": 0, "name": 1, "name_ar": 1, "stock": 1},
+            {"$and": [low_stock_filter(), {"is_active": {"$ne": False}}]},
+            {"_id": 0, "name": 1, "name_ar": 1, "quantity": 1},
         ).limit(10).to_list(10)
-        debts = await db.debts.aggregate([
-            {"$match": {"remaining_amount": {"$gt": 0}}},
-            {"$group": {"_id": None, "t": {"$sum": "$remaining_amount"}, "n": {"$sum": 1}}},
-        ]).to_list(1)
-        top_products = await db.sales.aggregate([
-            {"$unwind": "$items"},
-            {"$group": {"_id": "$items.product_name", "qty": {"$sum": "$items.quantity"}, "total": {"$sum": {"$multiply": ["$items.quantity", {"$ifNull": ["$items.price", 0]}]}}}},
-            {"$sort": {"total": -1}},
-            {"$limit": 5},
-        ]).to_list(5)
+        # p628: debts = manual debts + open sales debts (sales.remaining /
+        # debt_amount — the P195 canonical source the old query never read,
+        # answering "لا توجد ديون" while real debt existed). Summed in Python
+        # with finite_or_zero so a poisoned document degrades to 0 instead of
+        # poisoning the total.
+        manual_debts = await db.debts.find(
+            {"remaining_amount": {"$gt": 0}},
+            {"_id": 0, "remaining_amount": 1}).to_list(5000)
+        open_sales = await db.sales.find(
+            {"$or": [{"remaining": {"$gt": 0}}, {"debt_amount": {"$gt": 0}},
+                     {"remaining": {"$type": "string"}}, {"debt_amount": {"$type": "string"}}]},
+            {"_id": 0, "remaining": 1, "debt_amount": 1}).to_list(5000)
+        debt_total = sum(finite_or_zero(d.get("remaining_amount")) for d in manual_debts)
+        debt_total += sum(max(finite_or_zero(s.get("remaining")),
+                              finite_or_zero(s.get("debt_amount"))) for s in open_sales)
+        debt_count = len(manual_debts) + len(open_sales)
+        try:
+            top_products = await db.sales.aggregate([
+                {"$unwind": "$items"},
+                {"$group": {"_id": "$items.product_name",
+                            "qty": {"$sum": {"$convert": {"input": "$items.quantity", "to": "double", "onError": 0, "onNull": 0}}},
+                            "total": {"$sum": {"$multiply": [
+                                {"$convert": {"input": "$items.quantity", "to": "double", "onError": 0, "onNull": 0}},
+                                {"$convert": {"input": {"$ifNull": ["$items.price", 0]}, "to": "double", "onError": 0, "onNull": 0}}]}}}},
+                {"$sort": {"total": -1}},
+                {"$limit": 5},
+            ]).to_list(5)
+        except PyMongoError:
+            # p628: a legacy poisoned sale must never kill the assistant —
+            # degrade this section, keep every other answer alive.
+            top_products = []
+        # p628: clamp non-finite aggregates (NaN propagates through $sum).
+        for tp in top_products:
+            tp["qty"] = finite_or_zero(tp.get("qty"))
+            tp["total"] = finite_or_zero(tp.get("total"))
         return {
             "today": (t_today, n_today), "week": (t_week, n_week), "month": (t_month, n_month),
             "low_stock": low_stock,
-            "debts": (debts[0]["t"], debts[0]["n"]) if debts else (0, 0),
+            "debts": (debt_total, debt_count),
             "customers": await db.customers.count_documents({}),
             "products": await db.products.count_documents({}),
             "top_products": top_products,
         }
 
     def _fmt(v):
-        return f"{v:,.0f}".replace(",", " ")
+        return f"{finite_or_zero(v):,.0f}".replace(",", " ")  # p628: never render nan/inf
 
     async def _local_answer(msg: str) -> str:
         s = await _store_snapshot()
@@ -131,7 +170,7 @@ def create_ai_assistant_routes(db, get_current_user, get_tenant_admin, require_t
         if any(w in m for w in ["مخزون", "نفد", "نواقص", "stock", "تخزين"]):
             if not s["low_stock"]:
                 return "✅ لا توجد منتجات منخفضة المخزون حالياً."
-            lines = [f"- {p.get('name_ar') or p.get('name')}: متبقٍ {p.get('stock', 0)}" for p in s["low_stock"]]
+            lines = [f"- {p.get('name_ar') or p.get('name')}: متبقٍ {finite_or_zero(p.get('quantity')):g}" for p in s["low_stock"]]  # p628: real field
             return "⚠️ منتجات منخفضة المخزون:\n" + "\n".join(lines)
         if any(w in m for w in ["ديون", "دين", "debt", "مستحقات"]):
             t, n = s["debts"]
@@ -143,7 +182,7 @@ def create_ai_assistant_routes(db, get_current_user, get_tenant_admin, require_t
         if any(w in m for w in ["أفضل", "الأكثر مبيعاً", "top"]):
             if not s["top_products"]:
                 return "لا توجد بيانات مبيعات كافية بعد."
-            lines = [f"- {p['_id'] or 'منتج'}: {_fmt(p['total'])} دج ({p['qty']} قطعة)" for p in s["top_products"]]
+            lines = [f"- {p['_id'] or 'منتج'}: {_fmt(p['total'])} دج ({p['qty']:g} قطعة)" for p in s["top_products"]]
             return "🏆 الأكثر مبيعاً:\n" + "\n".join(lines)
         t_t, n_t = s["today"]
         t_w, _ = s["week"]
@@ -235,7 +274,7 @@ def create_ai_assistant_routes(db, get_current_user, get_tenant_admin, require_t
         if request.analysis_type == "restock":
             if not s["low_stock"]:
                 return {"analysis": "✅ المخزون بحالة جيدة — لا توجد منتجات تحتاج إعادة تخزين حالياً.", "type": "restock"}
-            lines = [f"- {p.get('name_ar') or p.get('name')}: متبقٍ {p.get('stock', 0)}" for p in s["low_stock"]]
+            lines = [f"- {p.get('name_ar') or p.get('name')}: متبقٍ {finite_or_zero(p.get('quantity')):g}" for p in s["low_stock"]]  # p628
             return {"analysis": "المنتجات التي تحتاج إعادة تخزين (حسب الأولوية):\n" + "\n".join(lines), "type": "restock"}
         if request.analysis_type == "product_description":
             d = request.data or {}
