@@ -66,12 +66,21 @@ SUPPORTED_FEATURES = {
 
 def _clean_features_override(value):
     """Generic tenant update must honor the same supported-keys filter as the
-    dedicated features endpoint (p570)."""
+    dedicated features endpoint (p570). p626: strict bool wall — the raw
+    bool() coercion inverted "false"/"0"/"no" to True (measured P626-003)."""
     if value is None:
         return None
     if not isinstance(value, dict):
         raise HTTPException(status_code=400, detail="features_override يجب أن يكون كائنًا")
-    return {k: bool(v) for k, v in value.items() if k in SUPPORTED_FEATURES}
+    clean = {}
+    for k, v in value.items():
+        if k not in SUPPORTED_FEATURES:
+            continue
+        if not isinstance(v, bool):
+            raise HTTPException(status_code=400,
+                                detail=f"قيمة الميزة {k} يجب أن تكون منطقية (true/false)")
+        clean[k] = v
+    return clean
 
 
 def _clean_limits_override(value):
@@ -521,16 +530,36 @@ async def update_tenant(tenant_id: str, updates: TenantUpdate, admin: dict = Dep
         _plan = await db.saas_plans.find_one({"id": update_data["plan_id"]}, {"_id": 0, "id": 1})
         if not _plan:
             raise HTTPException(status_code=404, detail="الخطة غير موجودة")
+    # p626: dot-notation atomic per-key writes instead of read-modify-write
+    # merge — the merged map computed from a doc read at request start lost
+    # concurrent partial PUTs (measured http losses 58/60 features and
+    # 56/60 limits: P626-002). The merge doctrine (no wipe, false wins) is
+    # preserved per key; per-key $set is atomic at the document level.
+    _dot_sets = {}
     if "features_override" in update_data:
-        # p621: دمج بدل الاستبدال — حمولة جزئية (اختبار/أداة خارجية) كانت تمسح
-        # كل المفاتيح غير المذكورة (فقد gostofood وضع المطعم بهذا الطريق).
-        # الإيقاف يبقى ممكنًا (false يغلب) والحذف الكامل عبر مسارات التبديل المخصصة.
-        _cleaned = _clean_features_override(update_data["features_override"])
-        update_data["features_override"] = {**(tenant.get("features_override") or {}), **(_cleaned or {})}
+        _cleaned = _clean_features_override(update_data.pop("features_override"))
+        if _cleaned:
+            _dot_sets.update({f"features_override.{k}": v for k, v in _cleaned.items()})
     if "limits_override" in update_data:
-        # p621: دمج أيضًا — نفس علة المسح بالحمولة الجزئية
-        _cleaned_lim = _clean_limits_override(update_data["limits_override"])
-        update_data["limits_override"] = {**(tenant.get("limits_override") or {}), **(_cleaned_lim or {})}
+        _cleaned_lim = _clean_limits_override(update_data.pop("limits_override"))
+        if _cleaned_lim:
+            _dot_sets.update({f"limits_override.{k}": v for k, v in _cleaned_lim.items()})
+    # p626-004 doctrine: a legacy non-dict parent (null/string) breaks dot
+    # writes ("cannot create field") — normalize it BEFORE the dot $set.
+    _legacy_fix = {}
+    # p626 patch2: a null parent IS the crashing case — `is not None` wrongly
+    # excluded it (measured: dedicated PUT on null parent -> 500). The right
+    # test is field-present-and-not-a-dict (covers null AND string).
+    if any(k.startswith("features_override.") for k in _dot_sets) \
+            and "features_override" in tenant \
+            and not isinstance(tenant.get("features_override"), dict):
+        _legacy_fix["features_override"] = {}
+    if any(k.startswith("limits_override.") for k in _dot_sets) \
+            and "limits_override" in tenant \
+            and not isinstance(tenant.get("limits_override"), dict):
+        _legacy_fix["limits_override"] = {}
+    if _legacy_fix:
+        await db.saas_tenants.update_one({"id": tenant_id}, {"$set": _legacy_fix})
     # p570: the generic PUT is a second deactivation path — it must reverse
     # in-window pending commissions exactly like toggle-status does.
     _will_deactivate = (update_data.get("is_active") is False
@@ -540,7 +569,8 @@ async def update_tenant(tenant_id: str, updates: TenantUpdate, admin: dict = Dep
     new_email = update_data.get("email")
     email_changed = bool(new_email and new_email != tenant.get("email"))
     if not email_changed:
-        await db.saas_tenants.update_one({"id": tenant_id}, {"$set": update_data})
+        await db.saas_tenants.update_one({"id": tenant_id},
+                                         {"$set": {**update_data, **_dot_sets}})
     else:
         existing_email = await db.saas_tenants.find_one({
             "id": {"$ne": tenant_id}, "email": email_ci(new_email),
@@ -570,7 +600,8 @@ async def update_tenant(tenant_id: str, updates: TenantUpdate, admin: dict = Dep
                 async with session.start_transaction():
                     moved = await db.saas_tenants.update_one(
                         {"id": tenant_id, "_email_change_claim": claim_id},
-                        {"$set": update_data, "$unset": {"_email_change_claim": ""}},
+                        {"$set": {**update_data, **_dot_sets},
+                         "$unset": {"_email_change_claim": ""}},
                         session=session,
                     )
                     if moved.matched_count != 1:
@@ -653,20 +684,43 @@ async def update_tenant_features(tenant_id: str, body: dict, admin: dict = Depen
     if not tenant:
         raise HTTPException(status_code=404, detail="Tenant not found")
 
-    # Accept only known feature keys; unknown keys are silently dropped
-    clean = {k: bool(v) for k, v in body.items() if k in SUPPORTED_FEATURES}
+    # Accept only known feature keys; unknown keys are silently dropped.
+    # p626: strict bool wall — the raw bool() coercion inverted string values
+    # like "false"/"0"/"no" to True (measured P626-003).
+    clean = {}
+    for k, v in body.items():
+        if k not in SUPPORTED_FEATURES:
+            continue
+        if not isinstance(v, bool):
+            raise HTTPException(status_code=400,
+                                detail=f"قيمة الميزة {k} يجب أن تكون منطقية (true/false)")
+        clean[k] = v
     # p622: حماية من المسح بالسباق — الحوار كان يرسل {} أو خريطة جزئية إذا ضغط
     # المشرف «حفظ» قبل اكتمال تحميل الأعلام، فتمسح REPLACE كل التجاوزات (وقع
-    # هذا فعلًا لمطعم GostoFood مرتين). الحوار يرسل الخريطة الكاملة دائمًا،
-    # لذا الدمج معادل وظيفيًا له ويحمي من أي عميل يرسل خريطة جزئية. إزالة
-    # تجاوز مفتاح مقصودًا تكون عبر PUT /saas/features/bulk بقيمة null.
+    # هذا فعلًا لمطعم GostoFood مرتين). الحوار يرسل الخريطة الكاملة دائمًا.
+    # إزالة تجاوز مفتاح مقصودًا تكون عبر PUT /saas/features/bulk بقيمة null.
     if not clean:
         raise HTTPException(status_code=400, detail="empty_features_payload")
-    merged = {**(tenant.get("features_override") or {}), **clean}
-    await db.saas_tenants.update_one({"id": tenant_id}, {"$set": {"features_override": merged}})
+    # p626: dot-notation atomic per-key writes — the read-modify-write merge
+    # computed from the doc read above lost concurrent partial PUTs (measured
+    # http losses 56/60: P626-001). Per-key $set is atomic at the document
+    # level, so concurrent partial PUTs can no longer erase each other.
+    # A legacy non-dict parent (null/string) breaks dot writes — normalize
+    # it first (P626-004 doctrine).
+    if "features_override" in tenant \
+            and not isinstance(tenant.get("features_override"), dict):
+        await db.saas_tenants.update_one({"id": tenant_id},
+                                         {"$set": {"features_override": {}}})
+    await db.saas_tenants.update_one(
+        {"id": tenant_id},
+        {"$set": {f"features_override.{k}": v for k, v in clean.items()}})
     from core.business_profiles import invalidate_features_cache  # p341
     await invalidate_features_cache(tenant_id)
-    return {"features_override": merged}
+    # p626: response = the ACTUALLY-STORED map (honest contract after atomic
+    # writes) instead of the map computed from the stale pre-write read.
+    updated = await db.saas_tenants.find_one({"id": tenant_id},
+                                             {"_id": 0, "features_override": 1})
+    return {"features_override": (updated or {}).get("features_override") or {}}
 
 
 @router.put("/saas/features/bulk")
@@ -682,6 +736,19 @@ async def bulk_update_features(body: dict, admin: dict = Depends(get_super_admin
         raise HTTPException(status_code=400, detail="Unknown feature key")
     if not isinstance(tenant_ids, list) or not tenant_ids:
         raise HTTPException(status_code=400, detail="tenant_ids must be a non-empty list")
+    # p626: P626-004 walls — 5000 ids were accepted before (measured). Cap the
+    # fan-out and reject non-string ids; a legacy non-dict features_override
+    # parent crashed the update_many mid-write with a 500 (measured), so
+    # normalize those parents FIRST to keep the multi-tenant write clean.
+    if len(tenant_ids) > 200:
+        raise HTTPException(status_code=400,
+                            detail="tenant_ids يتجاوز السقف المسموح (200)")
+    if not all(isinstance(t, str) for t in tenant_ids):
+        raise HTTPException(status_code=400, detail="tenant_ids يجب أن تكون نصوصًا")
+    await db.saas_tenants.update_many(
+        {"id": {"$in": tenant_ids},
+         "features_override": {"$exists": True, "$not": {"$type": "object"}}},
+        {"$set": {"features_override": {}}})
 
     if value is None:
         await db.saas_tenants.update_many(
