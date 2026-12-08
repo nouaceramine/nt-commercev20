@@ -17,7 +17,7 @@ from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 
-async def _legacy_max(db, collection: str, prefix: str, year: str, field: str) -> int:
+async def _legacy_max(db, collection: str, prefix: str, year: str, field: str, session=None) -> int:
     """Max numeric part among existing codes, same acceptance rules the
     pre-p257 generators used (any digit count, optional /YY suffix)."""
     if year:
@@ -36,24 +36,24 @@ async def _legacy_max(db, collection: str, prefix: str, year: str, field: str) -
         {"$sort": {"num": -1}},
         {"$limit": 1},
     ]
-    result = await db[collection].aggregate(pipeline).to_list(1)
+    result = await db[collection].aggregate(pipeline, session=session).to_list(1)
     return int(result[0]["num"]) if result else 0
 
 
 async def next_code(db, collection: str, prefix: str, digits: int = 5,
-                    with_year: bool = True, field: str = "code") -> str:
+                    with_year: bool = True, field: str = "code", session=None) -> str:
     """Atomically draw the next code for (collection, field, prefix, year)."""
     year = datetime.now(timezone.utc).strftime("%y") if with_year else ""
     key = f"{collection}:{field}:{prefix}:{year or 'ever'}"
     counters = db["_code_counters"]
-    if not await counters.find_one({"_id": key}):
-        maxnum = await _legacy_max(db, collection, prefix, year, field)
+    if not await counters.find_one({"_id": key}, session=session):
+        maxnum = await _legacy_max(db, collection, prefix, year, field, session=session)
         try:
-            await counters.insert_one({"_id": key, "seq": maxnum})
+            await counters.insert_one({"_id": key, "seq": maxnum}, session=session)
         except DuplicateKeyError:
             pass  # a concurrent request initialised it first — fine
     doc = await counters.find_one_and_update(
-        {"_id": key}, {"$inc": {"seq": 1}}, return_document=ReturnDocument.AFTER)
+        {"_id": key}, {"$inc": {"seq": 1}}, return_document=ReturnDocument.AFTER, session=session)
     code = f"{prefix}{str(int(doc['seq'])).zfill(digits)}"
     if year:
         code += f"/{year}"

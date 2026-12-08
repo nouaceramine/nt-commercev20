@@ -37,6 +37,10 @@ DEFAULT_ACCOUNTS = [
 
 BOX_ACCOUNT = {box: code for code, _, _, box in DEFAULT_ACCOUNTS if box}
 
+# p624-001: central money ceiling — finite is not enough. A balanced
+# 1e308 entry used to commit and flip account mirrors to ±1e308 (probe).
+MAX_MONEY = 1e12
+
 
 def box_account_code(box_id):
     """p575: THE box→account resolution rule. Custom worker tills (p167,
@@ -47,11 +51,11 @@ def box_account_code(box_id):
     return BOX_ACCOUNT.get(box_id, "530")
 
 
-async def ensure_accounts(tdb) -> dict:
+async def ensure_accounts(tdb, session=None) -> dict:
     """Lazily seed the default chart of accounts. Returns {code: account_doc}."""
     out = {}
     for code, name, atype, _box in DEFAULT_ACCOUNTS:
-        acc = await tdb.accounts.find_one({"code": code})
+        acc = await tdb.accounts.find_one({"code": code}, session=session)
         if not acc:
             acc = {
                 "id": str(uuid.uuid4()),
@@ -67,17 +71,17 @@ async def ensure_accounts(tdb) -> dict:
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
             try:
-                await tdb.accounts.insert_one(acc)
+                await tdb.accounts.insert_one(acc, session=session)
             except Exception:
                 # p193: concurrent events may seed the chart simultaneously —
                 # the unique code index rejects the loser; re-fetch the winner
-                acc = await tdb.accounts.find_one({"code": code})
+                acc = await tdb.accounts.find_one({"code": code}, session=session)
         out[code] = acc
     return out
 
 
 async def _insert_entry(tdb, *, reference, reference_id, source_tag, description, lines,
-                        date: str = None, extra: dict = None):
+                        date: str = None, extra: dict = None, session=None):
     """Insert a balanced, approved auto journal entry + update balances.
     p209: optional date override (e.g. fiscal close dated YYYY-12-31) and
     extra doc fields (e.g. fiscal_year)."""
@@ -85,9 +89,10 @@ async def _insert_entry(tdb, *, reference, reference_id, source_tag, description
     # is False) — a non-finite line used to be COMMITTED and $inc the account
     # mirrors to NaN. Reject it before anything is written.
     for _l in lines:
-        if not math.isfinite(_l["debit"]) or not math.isfinite(_l["credit"]):
+        if (not math.isfinite(_l["debit"]) or not math.isfinite(_l["credit"])
+                or abs(_l["debit"]) > MAX_MONEY or abs(_l["credit"]) > MAX_MONEY):
             raise ValueError(
-                f"non-finite journal line amount: {_l['debit']!r}/{_l['credit']!r} ({source_tag})")
+                f"journal line amount outside the money ceiling: {_l['debit']!r}/{_l['credit']!r} ({source_tag})")
     total_debit = round(sum(line["debit"] for line in lines), 2)
     total_credit = round(sum(line["credit"] for line in lines), 2)
     if abs(total_debit - total_credit) > 0.01:
@@ -121,12 +126,12 @@ async def _insert_entry(tdb, *, reference, reference_id, source_tag, description
     # The auto_entry_unique dup guard still propagates.
     from services.code_generator import next_code
     doc["entry_number"] = await next_code(
-        tdb, "journal_entries", "JE", 6, False, "entry_number")
-    await tdb.journal_entries.insert_one(doc)
+        tdb, "journal_entries", "JE", 6, False, "entry_number", session=session)
+    await tdb.journal_entries.insert_one(doc, session=session)
     for line in lines:
         change = line["debit"] - line["credit"]
         if change:
-            await tdb.accounts.update_one({"id": line["account_id"]}, {"$inc": {"balance": change}})
+            await tdb.accounts.update_one({"id": line["account_id"]}, {"$inc": {"balance": change}}, session=session)
     doc.pop("_id", None)
     return doc
 

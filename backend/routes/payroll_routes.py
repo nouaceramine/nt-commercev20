@@ -34,6 +34,9 @@ PAYROLL_ACCOUNTS = [
 
 MONTH_RE = r"^\d{4}-(0[1-9]|1[0-2])$"
 
+# p624: central money ceiling (same 1e12 doctrine as P592/P600/P613).
+_MAX_MONEY = 1e12
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -60,26 +63,27 @@ class GenerateIn(BaseModel):
 
 
 class PayIn(BaseModel):
-    box: str = "cash"
-    notes: str = ""
+    # p624-004: payload ceilings — 1MB pay notes used to be stored verbatim.
+    box: str = Field("cash", max_length=60)
+    notes: str = Field("", max_length=2000)
 
 
 def create_payroll_routes(db, get_current_user, get_tenant_admin, require_tenant):
     router = APIRouter(prefix="/payroll", tags=["payroll"])
 
-    async def _ensure_accounts() -> dict:
+    async def _ensure_accounts(session=None) -> dict:
         out = {}
         for code, name, atype in PAYROLL_ACCOUNTS:
-            acc = await db.accounts.find_one({"code": code})
+            acc = await db.accounts.find_one({"code": code}, session=session)
             if not acc:
                 acc = {"id": new_id(), "code": code, "name": name, "name_ar": name,
                        "account_type": atype, "parent_id": None,
                        "description": "حساب الرواتب (نظام)", "balance": 0,
                        "is_active": True, "created_by": "system", "created_at": _now()}
                 try:
-                    await db.accounts.insert_one(acc)
+                    await db.accounts.insert_one(acc, session=session)
                 except Exception:
-                    acc = await db.accounts.find_one({"code": code})
+                    acc = await db.accounts.find_one({"code": code}, session=session)
             out[code] = acc
         return out
 
@@ -234,66 +238,95 @@ def create_payroll_routes(db, get_current_user, get_tenant_admin, require_tenant
     # ── Pay a draft payslip ──
     @router.post("/payslips/{payslip_id}/pay")
     async def pay_payslip(payslip_id: str, body: PayIn, user: dict = Depends(get_tenant_admin)):
-        # p502: atomic claim draft->paying BEFORE any side effect — the old
-        # check-then-act let concurrent pays all pass the status check and
-        # debit the box / post the journal multiple times. On any failure the
-        # claim rolls back to draft so the payslip stays payable.
-        p = await db.payslips.find_one_and_update(
-            {"id": payslip_id, "status": "draft"},
-            {"$set": {"status": "paying", "updated_at": _now()}})
-        if not p:
-            exists = await db.payslips.find_one({"id": payslip_id}, {"_id": 0, "status": 1})
-            if not exists:
-                raise HTTPException(status_code=404, detail="القسيمة غير موجودة")
-            raise HTTPException(status_code=400, detail="القسيمة مدفوعة أو ملغاة مسبقاً")
-        try:
-            box = await db.cash_boxes.find_one({"id": body.box})
-            if not box or box.get("type") == "ecom":
-                raise HTTPException(status_code=400, detail="اختر صندوق دفع حقيقياً (غير صناديق الناقلين)")
-            # p578-001: a legacy-poisoned payslip (net_salary=NaN) used to pass
-            # `net <= 0` (NaN compares False), post a NaN journal line and
-            # poison the cash box itself ($inc -nan) — a 500 AFTER the commit.
+        # p502/p624: the WHOLE pay unit is one Mongo transaction — claim,
+        # journal, cash box, advances, employee mirror and the final paid
+        # status commit or abort together. The old code posted the journal
+        # OUTSIDE any guard: a mid-flight failure left an approved orphan
+        # entry, rolled the payslip back to draft, and the retry posted a
+        # SECOND journal for the same payslip (probe-measured).
+        from config.database import client as _client
+        from pymongo.errors import PyMongoError as _PME
+        import asyncio as _asyncio
+
+        async def _pay_once():
+            async with await _client.start_session() as _tx:
+                async with _tx.start_transaction():
+                    p = await db.payslips.find_one_and_update(
+                        {"id": payslip_id, "status": "draft"},
+                        {"$set": {"status": "paying", "updated_at": _now()}},
+                        session=_tx)
+                    if not p:
+                        exists = await db.payslips.find_one(
+                            {"id": payslip_id}, {"_id": 0, "status": 1}, session=_tx)
+                        if not exists:
+                            raise HTTPException(status_code=404, detail="القسيمة غير موجودة")
+                        raise HTTPException(status_code=400, detail="القسيمة مدفوعة أو ملغاة مسبقاً")
+                    box = await db.cash_boxes.find_one({"id": body.box}, session=_tx)
+                    if not box or box.get("type") == "ecom":
+                        raise HTTPException(status_code=400, detail="اختر صندوق دفع حقيقياً (غير صناديق الناقلين)")
+                    # p578-001/p624: a legacy-poisoned payslip must fail CLOSED
+                    # before any money movement — and a finite-but-absurd one
+                    # (1e308) is not "valid" either: the central money ceiling
+                    # is 1e12 everywhere else (P592/P600/P613 doctrine).
+                    try:
+                        net = round(float(p["net_salary"]), 2)
+                    except (TypeError, ValueError):
+                        net = float("nan")
+                    if not math.isfinite(net):
+                        raise HTTPException(status_code=400, detail="القسيمة تحمل قيماً غير صالحة — راجع البيانات الموروثة")
+                    if net <= 0:
+                        raise HTTPException(status_code=422, detail="صافي الراتب يجب أن يكون أكبر من صفر")
+                    if net > _MAX_MONEY:
+                        raise HTTPException(status_code=422, detail="صافي الراتب يتجاوز السقف المالي المسموح")
+                    for _k in ("base_salary", "commission", "crm_commission", "advances", "total_sales"):
+                        try:
+                            _v = float(p.get(_k, 0) or 0)
+                        except (TypeError, ValueError):
+                            _v = float("nan")
+                        if not math.isfinite(_v) or abs(_v) > _MAX_MONEY:
+                            raise HTTPException(status_code=400, detail="القسيمة تحمل قيماً غير صالحة — راجع البيانات الموروثة")
+                    accs = await _ensure_accounts(session=_tx)
+                    from services.accounting_auto import BOX_ACCOUNT, ensure_accounts, _insert_entry
+                    await ensure_accounts(db, session=_tx)
+                    box_acc = await db.accounts.find_one({"code": BOX_ACCOUNT.get(body.box, "530")}, session=_tx)
+                    if not box_acc:
+                        raise HTTPException(status_code=400, detail="حساب الصندوق غير موجود")
+                    now = _now()
+                    await _insert_entry(
+                        db, reference=f"راتب {p['month']} — {p['employee_name']}",
+                        reference_id=payslip_id, source_tag="payroll",
+                        description=(f"{p['code']}: أساسي {p['base_salary']} + عمولة {p['commission']}"
+                                     f" − سلف {p['advances']} = صافي {net}"),
+                        lines=[_line(accs["641"], debit=net), _line(box_acc, credit=net)],
+                        date=now[:10], session=_tx)
+                    await db.cash_boxes.update_one({"id": body.box},
+                                                   {"$inc": {"balance": -net}, "$set": {"updated_at": now}},
+                                                   session=_tx)
+                    if p.get("advance_ids"):
+                        await db.advances.update_many(
+                            {"id": {"$in": p["advance_ids"]}},
+                            {"$set": {"settled_in_payslip": payslip_id, "settled_at": now}},
+                            session=_tx)
+                        await db.employees.update_one(
+                            {"id": p["employee_id"]},
+                            {"$inc": {"total_advances": -p["advances"]}},
+                            session=_tx)
+                    await db.payslips.update_one(
+                        {"id": payslip_id},
+                        {"$set": {"status": "paid", "box": body.box, "paid_at": now,
+                                  "paid_by": user.get("name", ""), "pay_notes": body.notes,
+                                  "updated_at": now}},
+                        session=_tx)
+                    return p, net
+
+        for _attempt in range(5):
             try:
-                net = round(float(p["net_salary"]), 2)
-            except (TypeError, ValueError):
-                net = float("nan")
-            if not math.isfinite(net):
-                raise HTTPException(status_code=400, detail="القسيمة تحمل قيماً غير صالحة — راجع البيانات الموروثة")
-            if net <= 0:
-                raise HTTPException(status_code=422, detail="صافي الراتب يجب أن يكون أكبر من صفر")
-            accs = await _ensure_accounts()
-            from services.accounting_auto import BOX_ACCOUNT, ensure_accounts, _insert_entry
-            await ensure_accounts(db)
-            box_acc = await db.accounts.find_one({"code": BOX_ACCOUNT.get(body.box, "530")})
-            if not box_acc:
-                raise HTTPException(status_code=400, detail="حساب الصندوق غير موجود")
-            now = _now()
-            await _insert_entry(
-                db, reference=f"راتب {p['month']} — {p['employee_name']}",
-                reference_id=payslip_id, source_tag="payroll",
-                description=(f"{p['code']}: أساسي {p['base_salary']} + عمولة {p['commission']}"
-                             f" − سلف {p['advances']} = صافي {net}"),
-                lines=[_line(accs["641"], debit=net), _line(box_acc, credit=net)],
-                date=now[:10])
-            await db.cash_boxes.update_one({"id": body.box},
-                                           {"$inc": {"balance": -net}, "$set": {"updated_at": now}})
-            if p.get("advance_ids"):
-                await db.advances.update_many(
-                    {"id": {"$in": p["advance_ids"]}},
-                    {"$set": {"settled_in_payslip": payslip_id, "settled_at": now}})
-                await db.employees.update_one(
-                    {"id": p["employee_id"]},
-                    {"$inc": {"total_advances": -p["advances"]}})
-        except Exception:
-            await db.payslips.update_one(
-                {"id": payslip_id, "status": "paying"},
-                {"$set": {"status": "draft", "updated_at": _now()}})
-            raise
-        await db.payslips.update_one(
-            {"id": payslip_id},
-            {"$set": {"status": "paid", "box": body.box, "paid_at": now,
-                      "paid_by": user.get("name", ""), "pay_notes": body.notes,
-                      "updated_at": now}})
+                p, net = await _pay_once()
+                break
+            except _PME as _exc:
+                if _attempt == 4 or not _exc.has_error_label("TransientTransactionError"):
+                    raise
+                await _asyncio.sleep(0.15 * (_attempt + 1))
         return {"id": payslip_id, "code": p["code"], "status": "paid", "net_paid": net,
                 "advances_settled": len(p.get("advance_ids", []))}
 
