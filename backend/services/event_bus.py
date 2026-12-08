@@ -366,10 +366,13 @@ class RedisEventBus:
             event.metadata.retries += 1
             if event.metadata.retries >= MAX_RETRIES:
                 # DLQ
-                try:
-                    await c.xadd(DLQ_STREAM, event.to_wire(), maxlen=10_000, approximate=True)
-                except Exception:
-                    pass
+                # p621: أحداث الاختبار (test.*) لا تُكتب في طابور المهملة إطلاقًا —
+                # فشلها مقصود ولا يجب أن يُلوّث لوحة مراقبة المالك.
+                if not (event.event_type or "").startswith("test."):
+                    try:
+                        await c.xadd(DLQ_STREAM, event.to_wire(), maxlen=10_000, approximate=True)
+                    except Exception:
+                        pass
                 await self._mark_finished(event, status="dlq", consumer="dlq", error=str(exc))
                 await self._raise_dlq_alert(event.event_id, event.event_type,
                                             event.tenant_id, str(exc))

@@ -522,9 +522,15 @@ async def update_tenant(tenant_id: str, updates: TenantUpdate, admin: dict = Dep
         if not _plan:
             raise HTTPException(status_code=404, detail="الخطة غير موجودة")
     if "features_override" in update_data:
-        update_data["features_override"] = _clean_features_override(update_data["features_override"])
+        # p621: دمج بدل الاستبدال — حمولة جزئية (اختبار/أداة خارجية) كانت تمسح
+        # كل المفاتيح غير المذكورة (فقد gostofood وضع المطعم بهذا الطريق).
+        # الإيقاف يبقى ممكنًا (false يغلب) والحذف الكامل عبر مسارات التبديل المخصصة.
+        _cleaned = _clean_features_override(update_data["features_override"])
+        update_data["features_override"] = {**(tenant.get("features_override") or {}), **(_cleaned or {})}
     if "limits_override" in update_data:
-        update_data["limits_override"] = _clean_limits_override(update_data["limits_override"])
+        # p621: دمج أيضًا — نفس علة المسح بالحمولة الجزئية
+        _cleaned_lim = _clean_limits_override(update_data["limits_override"])
+        update_data["limits_override"] = {**(tenant.get("limits_override") or {}), **(_cleaned_lim or {})}
     # p570: the generic PUT is a second deactivation path — it must reverse
     # in-window pending commissions exactly like toggle-status does.
     _will_deactivate = (update_data.get("is_active") is False
