@@ -5,6 +5,7 @@ Monitors overdue repairs, suggests spare parts, provides diagnostics insights
 import asyncio
 from datetime import datetime, timezone, timedelta
 import logging
+from core.db_naming import is_tenant_db  # p623
 
 logger = logging.getLogger(__name__)
 
@@ -78,13 +79,18 @@ class RepairRobot:
         try:
             cutoff = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat()
             dbs = await self.client.list_database_names()
-            for db_name in [d for d in dbs if d.startswith("tenant_")]:
-                tdb = self.client[db_name]
-                tickets = await tdb.repair_tickets.find(
-                    {"status": {"$in": ["received", "diagnosed"]}, "received_at": {"$lt": cutoff}},
-                    {"_id": 0, "id": 1, "ticket_number": 1, "customer_name": 1, "status": 1, "received_at": 1}
-                ).to_list(100)
-                overdue.extend(tickets)
+            # p623-001: was startswith("tenant_") — blind to the whole nt_*
+            # naming era (p589-009 class); is_tenant_db covers both.
+            for db_name in [d for d in dbs if is_tenant_db(d)]:
+                try:  # p623: one corrupt DB must never kill the sweep
+                    tdb = self.client[db_name]
+                    tickets = await tdb.repair_tickets.find(
+                        {"status": {"$in": ["received", "diagnosed"]}, "received_at": {"$lt": cutoff}},
+                        {"_id": 0, "id": 1, "ticket_number": 1, "customer_name": 1, "status": 1, "received_at": 1}
+                    ).to_list(100)
+                    overdue.extend(t for t in tickets if t.get("id"))
+                except Exception:
+                    continue
         except Exception:
             pass
         return overdue
@@ -93,12 +99,15 @@ class RepairRobot:
         low = []
         try:
             dbs = await self.client.list_database_names()
-            for db_name in [d for d in dbs if d.startswith("tenant_")]:
-                tdb = self.client[db_name]
-                parts = await tdb.spare_parts.find(
-                    {"quantity": {"$lt": 5}}, {"_id": 0, "id": 1, "name_ar": 1, "quantity": 1}
-                ).to_list(50)
-                low.extend(parts)
+            for db_name in [d for d in dbs if is_tenant_db(d)]:
+                try:
+                    tdb = self.client[db_name]
+                    parts = await tdb.spare_parts.find(
+                        {"quantity": {"$lt": 5}}, {"_id": 0, "id": 1, "name_ar": 1, "quantity": 1}
+                    ).to_list(50)
+                    low.extend(p for p in parts if p.get("id"))
+                except Exception:
+                    continue
         except Exception:
             pass
         return low
@@ -107,15 +116,18 @@ class RepairRobot:
         workload = {}
         try:
             dbs = await self.client.list_database_names()
-            for db_name in [d for d in dbs if d.startswith("tenant_")]:
-                tdb = self.client[db_name]
-                tickets = await tdb.repair_tickets.find(
-                    {"status": {"$in": ["received", "diagnosed", "in_repair"]}},
-                    {"_id": 0, "technician_name": 1}
-                ).to_list(500)
-                for t in tickets:
-                    tech = t.get("technician_name", "غير معين")
-                    workload[tech] = workload.get(tech, 0) + 1
+            for db_name in [d for d in dbs if is_tenant_db(d)]:
+                try:
+                    tdb = self.client[db_name]
+                    tickets = await tdb.repair_tickets.find(
+                        {"status": {"$in": ["received", "diagnosed", "in_repair"]}},
+                        {"_id": 0, "technician_name": 1}
+                    ).to_list(500)
+                    for t in tickets:
+                        tech = t.get("technician_name", "غير معين")
+                        workload[tech] = workload.get(tech, 0) + 1
+                except Exception:
+                    continue
         except Exception:
             pass
         return workload

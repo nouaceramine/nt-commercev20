@@ -5,6 +5,8 @@ Analyzes supplier performance, compares prices, tracks delivery times
 import asyncio
 from datetime import datetime, timezone
 import logging
+from core.db_naming import is_tenant_db  # p623
+from ._finite import ff  # p623
 
 logger = logging.getLogger(__name__)
 
@@ -69,23 +71,29 @@ class SupplierRobot:
         scores = []
         try:
             dbs = await self.client.list_database_names()
-            for db_name in [d for d in dbs if d.startswith("tenant_")]:
-                tdb = self.client[db_name]
-                suppliers = await tdb.suppliers.find({}, {"_id": 0, "id": 1, "name": 1}).to_list(100)
-                for s in suppliers:
-                    # Count purchases
-                    purchases = await tdb.purchases.count_documents({"supplier_id": s["id"]})
-                    # Count defective returns
-                    returns = await tdb.supplier_returns.count_documents({"supplier_id": s["id"]})
-                    # Score: more purchases + fewer returns = better
-                    score = max(0, min(10, 5 + (purchases * 0.5) - (returns * 2)))
-                    scores.append({
-                        "supplier_id": s["id"],
-                        "name": s.get("name", ""),
-                        "purchases": purchases,
-                        "returns": returns,
-                        "score": round(score, 1),
-                    })
+            # p623-002: was startswith("tenant_") — blind to the nt_* era.
+            for db_name in [d for d in dbs if is_tenant_db(d)]:
+                try:  # p623: one corrupt DB must never kill the sweep
+                    tdb = self.client[db_name]
+                    suppliers = await tdb.suppliers.find({}, {"_id": 0, "id": 1, "name": 1}).to_list(100)
+                    for s in suppliers:
+                        if not s.get("id"):
+                            continue
+                        # Count purchases
+                        purchases = await tdb.purchases.count_documents({"supplier_id": s["id"]})
+                        # Count defective returns
+                        returns = await tdb.supplier_returns.count_documents({"supplier_id": s["id"]})
+                        # Score: more purchases + fewer returns = better
+                        score = max(0, min(10, 5 + (purchases * 0.5) - (returns * 2)))
+                        scores.append({
+                            "supplier_id": s["id"],
+                            "name": s.get("name", ""),
+                            "purchases": purchases,
+                            "returns": returns,
+                            "score": round(score, 1),
+                        })
+                except Exception:
+                    continue
                 scores.sort(key=lambda x: x["score"], reverse=True)
         except Exception:
             pass
@@ -95,28 +103,37 @@ class SupplierRobot:
         alerts = []
         try:
             dbs = await self.client.list_database_names()
-            for db_name in [d for d in dbs if d.startswith("tenant_")]:
-                tdb = self.client[db_name]
-                goods = await tdb.supplier_goods.find({}, {"_id": 0}).to_list(500)
-                # Group by product_id
-                by_product = {}
-                for g in goods:
-                    pid = g.get("product_id", "")
-                    if pid not in by_product:
-                        by_product[pid] = []
-                    by_product[pid].append(g)
-                # Find products with multiple suppliers and big price differences
-                for pid, suppliers in by_product.items():
-                    if len(suppliers) > 1:
-                        prices = [s.get("purchase_price", 0) for s in suppliers]
-                        if max(prices) > 0 and (max(prices) - min(prices)) / max(prices) > 0.2:
-                            alerts.append({
-                                "product_id": pid,
-                                "min_price": min(prices),
-                                "max_price": max(prices),
-                                "difference_pct": round((max(prices) - min(prices)) / max(prices) * 100, 1),
-                            })
-                            self.stats["price_comparisons"] += 1
+            for db_name in [d for d in dbs if is_tenant_db(d)]:
+                try:  # p623-004: per-DB guard — one corrupt DB kills nothing
+                    tdb = self.client[db_name]
+                    goods = await tdb.supplier_goods.find({}, {"_id": 0}).to_list(500)
+                    # Group by product_id
+                    by_product = {}
+                    for g in goods:
+                        pid = g.get("product_id", "")
+                        if pid not in by_product:
+                            by_product[pid] = []
+                        by_product[pid].append(g)
+                    # Find products with multiple suppliers and big price differences
+                    for pid, suppliers in by_product.items():
+                        if len(suppliers) > 1:
+                            # p623-004: one text/None/NaN price used to raise
+                            # TypeError in max()/min() and kill the WHOLE sweep
+                            # (every later tenant DB included). Finite-only.
+                            prices = [p for p in (ff(s.get("purchase_price")) for s in suppliers)
+                                      if p is not None]
+                            if len(prices) < 2:
+                                continue
+                            if max(prices) > 0 and (max(prices) - min(prices)) / max(prices) > 0.2:
+                                alerts.append({
+                                    "product_id": pid,
+                                    "min_price": min(prices),
+                                    "max_price": max(prices),
+                                    "difference_pct": round((max(prices) - min(prices)) / max(prices) * 100, 1),
+                                })
+                                self.stats["price_comparisons"] += 1
+                except Exception:
+                    continue
         except Exception:
             pass
         return alerts
@@ -125,12 +142,15 @@ class SupplierRobot:
         deals = []
         try:
             dbs = await self.client.list_database_names()
-            for db_name in [d for d in dbs if d.startswith("tenant_")]:
-                tdb = self.client[db_name]
-                preferred = await tdb.supplier_goods.find(
-                    {"is_preferred": True}, {"_id": 0}
-                ).sort("purchase_price", 1).limit(10).to_list(10)
-                deals.extend(preferred)
+            for db_name in [d for d in dbs if is_tenant_db(d)]:
+                try:
+                    tdb = self.client[db_name]
+                    preferred = await tdb.supplier_goods.find(
+                        {"is_preferred": True}, {"_id": 0}
+                    ).sort("purchase_price", 1).limit(10).to_list(10)
+                    deals.extend(preferred)
+                except Exception:
+                    continue
         except Exception:
             pass
         return deals[:10]
