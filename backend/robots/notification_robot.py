@@ -66,12 +66,20 @@ class NotificationRobot:
 
         self.stats["notifications_sent"] += len(notifications)
 
-        # Store notifications
-        for n in notifications:
+        # Store notifications. p625-001: tenant-scoped alerts must be written
+        # to their OWN tenant DB. The old code wrote every debt/repair/task
+        # alert into main_db.notifications, where /smart-notifications (tenant
+        # DB) could never read it; worse, the upsert key omitted tenant/db, so
+        # the same customer id in two tenants collapsed into one alert.
+        for target_db_name, n in notifications:
             try:
-                await self.db.notifications.update_one(
+                target_db = self.client[target_db_name] if target_db_name else self.db
+                doc = {**n, "channel": "smart"}
+                if target_db_name:
+                    doc["tenant_db"] = target_db_name
+                await target_db.notifications.update_one(
                     {"reference_id": n.get("reference_id"), "type": n.get("type"), "channel": "smart"},
-                    {"$set": {**n, "channel": "smart"}, "$setOnInsert": {"id": str(uuid.uuid4()), "read": False}},
+                    {"$set": doc, "$setOnInsert": {"id": str(uuid.uuid4()), "read": False}},
                     upsert=True
                 )
             except Exception:
@@ -100,14 +108,15 @@ class NotificationRobot:
             for t in tenants:
                 if not t.get("id"):
                     continue
-                notifications.append({
+                notifications.append((None, {
                     "type": "subscription_expiring",
                     "severity": "warning",
                     "title_ar": f"اشتراك {t.get('name', '')} ينتهي قريباً",
                     "title_fr": f"Abonnement de {t.get('name', '')} expire bientôt",
                     "reference_id": t["id"],
+                    "tenant_id": t["id"],
                     "created_at": datetime.now(timezone.utc).isoformat(),
-                })
+                }))
         except Exception:
             pass
         return notifications
@@ -129,14 +138,14 @@ class NotificationRobot:
                         bal = ff(c.get("balance"))
                         if bal is None:
                             continue  # p623-005: -inf used to be written as "inf" in the title
-                        notifications.append({
+                        notifications.append((db_name, {
                             "type": "overdue_debt",
                             "severity": "high",
                             "title_ar": f"ديون مرتفعة: {c.get('name', '')} ({abs(bal):,.0f} DA)",
                             "title_fr": f"Dette élevée: {c.get('name', '')} ({abs(bal):,.0f} DA)",
                             "reference_id": c["id"],
                             "created_at": datetime.now(timezone.utc).isoformat(),
-                        })
+                        }))
                 except Exception:
                     continue
         except Exception:
@@ -158,14 +167,14 @@ class NotificationRobot:
                     for t in tickets:
                         if not t.get("id"):
                             continue
-                        notifications.append({
+                        notifications.append((db_name, {
                             "type": "overdue_repair",
                             "severity": "medium",
                             "title_ar": f"تذكرة إصلاح متأخرة: {t.get('ticket_number', '')} - {t.get('customer_name', '')}",
                             "title_fr": f"Réparation en retard: {t.get('ticket_number', '')}",
                             "reference_id": t["id"],
                             "created_at": datetime.now(timezone.utc).isoformat(),
-                        })
+                        }))
                 except Exception:
                     continue
         except Exception:
@@ -187,14 +196,14 @@ class NotificationRobot:
                     for t in tasks:
                         if not t.get("id"):
                             continue
-                        notifications.append({
+                        notifications.append((db_name, {
                             "type": "pending_task",
                             "severity": "low",
                             "title_ar": f"مهمة معلقة: {t.get('title_ar', '')}",
                             "title_fr": f"Tâche en attente: {t.get('task_number', '')}",
                             "reference_id": t["id"],
                             "created_at": datetime.now(timezone.utc).isoformat(),
-                        })
+                        }))
                 except Exception:
                     continue
         except Exception:

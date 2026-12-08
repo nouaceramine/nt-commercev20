@@ -11,7 +11,10 @@ Configured per tenant in store_settings:
 import asyncio
 import logging
 import math
+import time
 from datetime import datetime, timezone, timedelta
+
+from pymongo.errors import DuplicateKeyError
 
 import httpx
 
@@ -39,15 +42,19 @@ async def send_telegram(bot_token: str, chat_id: str, text: str) -> tuple[bool, 
         return False, str(exc)[:150]
 
 
+MAX_MONEY = 1e12  # p624 central money ceiling
+
+
 def _ff(v) -> float:
-    """p608-003: finite guard — one poisoned financial row used to kill the
-    tenant's daily summary forever (ValueError on TEXT, ValueError on
-    round(nan)); the summary must always build."""
+    """finite + clamp — p608 killed TEXT/NaN; p625 closes the remaining
+    finite-but-absurd 1e308+1e308=inf overflow in the official summary."""
     try:
         f = float(v)
     except (TypeError, ValueError):
         return 0.0
-    return f if math.isfinite(f) else 0.0
+    if not math.isfinite(f):
+        return 0.0
+    return max(-MAX_MONEY, min(f, MAX_MONEY))
 
 
 async def build_daily_summary(tdb, day: str) -> str:
@@ -135,13 +142,33 @@ async def _daily_cycle(main_db, get_tenant_db) -> None:
                 continue
             if st.get("telegram_last_daily") == today:
                 continue  # أُرسل اليوم بالفعل
-            text = await build_daily_summary(tdb, today)
-            ok, err = await send_telegram(token, chat, text)
-            if ok:
-                await tdb.store_settings.update_many({}, {"$set": {"telegram_last_daily": today}})
-                logger.info("telegram daily summary sent for %s", t.get("short_id") or tid[:8])
-            else:
-                logger.warning("telegram daily failed for %s: %s", t.get("short_id"), err)
+            # p625-002: every uvicorn worker runs this loop. The old
+            # check-last_daily → send → set-last_daily sequence let two
+            # workers send the same summary. Claim the tenant+day atomically
+            # BEFORE the external send; success keeps the marker, failure
+            # releases it for the next 5-minute retry.
+            claim_id = f"telegram-daily:{tid}:{today}"
+            claim = {"_id": claim_id, "tenant_id": tid, "day": today,
+                     "claimed_at": time.time(), "expires_at": time.time() + 3600}
+            try:
+                await tdb.telegram_daily_claims.insert_one(claim)
+            except DuplicateKeyError:
+                await tdb.telegram_daily_claims.delete_one(
+                    {"_id": claim_id, "expires_at": {"$lt": time.time()}})
+                try:
+                    await tdb.telegram_daily_claims.insert_one(claim)
+                except DuplicateKeyError:
+                    continue
+            try:
+                text = await build_daily_summary(tdb, today)
+                ok, err = await send_telegram(token, chat, text)
+                if ok:
+                    await tdb.store_settings.update_many({}, {"$set": {"telegram_last_daily": today}})
+                    logger.info("telegram daily summary sent for %s", t.get("short_id") or tid[:8])
+                else:
+                    logger.warning("telegram daily failed for %s: %s", t.get("short_id"), err)
+            finally:
+                await tdb.telegram_daily_claims.delete_one({"_id": claim_id})
         except Exception:  # noqa: BLE001
             logger.exception("telegram daily cycle failed for tenant %s", tid[:8])
         await asyncio.sleep(1)

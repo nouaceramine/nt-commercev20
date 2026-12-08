@@ -341,7 +341,13 @@ def create_notifications_routes(db, require_tenant, get_tenant_admin, get_curren
             except Exception:
                 continue
             _remaining = (_exp - _today).days
-            _alert = int(lot.get("alert_days") if lot.get("alert_days") is not None else 30)
+            # p625-011: one legacy alert_days='abc'/NaN killed the whole
+            # generator with ValueError before any later notification type.
+            try:
+                _alert_raw = float(lot.get("alert_days") if lot.get("alert_days") is not None else 30)
+            except (TypeError, ValueError):
+                _alert_raw = 30
+            _alert = max(0, min(int(_alert_raw), 3650)) if math.isfinite(_alert_raw) else 30
             if _remaining > _alert:
                 continue
             existing = await db.notifications.find_one({

@@ -29,18 +29,20 @@ def create_whatsapp_integration_routes(db, get_current_user, get_tenant_admin, r
         enabled: bool = True
 
     class WhatsAppMessageRequest(BaseModel):
-        to: str
-        message: str
+        # p625-006: outbound payloads were unbounded and bulk duplicates were
+        # sent twice. Bound every provider-bound field before the HTTP call.
+        to: str = Field(max_length=32)
+        message: str = Field(max_length=2000)
 
     class WhatsAppTemplateRequest(BaseModel):
-        to: str
-        template_name: str
-        language: str = "ar"
-        parameters: List[str] = []
+        to: str = Field(max_length=32)
+        template_name: str = Field(max_length=200)
+        language: str = Field(default="ar", max_length=10)
+        parameters: List[str] = Field(default=[], max_length=20)
 
     class WhatsAppBulkRequest(BaseModel):
-        numbers: List[str]
-        message: str
+        numbers: List[str] = Field(max_length=500)
+        message: str = Field(max_length=2000)
 
     async def _get_wa_config(tenant_id: str = None) -> dict:
         config = await db.whatsapp_integration_settings.find_one(
@@ -138,11 +140,13 @@ def create_whatsapp_integration_routes(db, get_current_user, get_tenant_admin, r
 
     @router.post("/send-bulk")
     async def send_bulk_whatsapp(request: WhatsAppBulkRequest, admin: dict = Depends(get_tenant_admin)):
-        numbers = [n.strip() for n in request.numbers if n and n.strip()]
+        numbers = list(dict.fromkeys(n.strip() for n in request.numbers if n and n.strip()))
         if not numbers:
             raise HTTPException(status_code=400, detail="قائمة الأرقام فارغة")
         if len(numbers) > 500:
             raise HTTPException(status_code=400, detail="الحد الأقصى 500 رقم في الدفعة")
+        if any(len(n) > 32 for n in numbers):
+            raise HTTPException(status_code=400, detail="رقم WhatsApp طويل جداً")
         if not (request.message or "").strip():
             raise HTTPException(status_code=400, detail="الرسالة فارغة")
         request.numbers = numbers
@@ -171,6 +175,8 @@ def create_whatsapp_integration_routes(db, get_current_user, get_tenant_admin, r
         phone_id = config["phone_number_id"]
         url = f"{WHATSAPP_API_URL}/{phone_id}/messages"
         components = []
+        if any(not isinstance(p, str) or len(p) > 500 for p in request.parameters):
+            raise HTTPException(status_code=400, detail="معاملات القالب غير صالحة")
         if request.parameters:
             components = [{"type": "body", "parameters": [{"type": "text", "text": p} for p in request.parameters]}]
         payload = {

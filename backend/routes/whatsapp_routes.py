@@ -57,8 +57,10 @@ COMMAND_MAP = {
 }
 
 
-def parse_whatsapp_command(text: str) -> dict:
-    """Parse incoming WhatsApp message into a command"""
+def parse_whatsapp_command(text) -> dict:
+    """Parse incoming WhatsApp message into a command (type-safe)."""
+    if not isinstance(text, str):
+        return {"command": "unknown", "args": "", "raw": ""}
     text = text.strip()
     parts = text.split(maxsplit=1)
     command_word = parts[0].lower() if parts else ""
@@ -262,32 +264,48 @@ def create_whatsapp_routes(db, get_current_user) -> dict:
                         # has no possible reader; log and skip instead of orphaning
                         logger.warning(f"WhatsApp webhook: unattributed phone_number_id={phone_id}")
                         continue
-                    for msg in value.get("messages", []):
-                        sender = msg.get("from", "")
-                        text = msg.get("text", {}).get("body", "")
-                        msg_type = msg.get("type", "text")
-
-                        # Parse command
-                        parsed = parse_whatsapp_command(text)
-
-                        # Log incoming message
-                        dedupe_id = f"wa:{msg['id']}" if msg.get("id") else str(uuid.uuid4())
-                        message_log = {
-                            "_id": dedupe_id,  # deterministic _id → Meta retries dedupe
-                            "id": dedupe_id,
-                            "tenant_id": tenant_id,
-                            "direction": "incoming",
-                            "from": sender,
-                            "message": text,
-                            "message_type": msg_type,
-                            "parsed_command": parsed,
-                            "status": "received",
-                            "created_at": datetime.now(timezone.utc).isoformat(),
-                        }
+                    messages = value.get("messages", [])
+                    if not isinstance(messages, list):
+                        continue
+                    for msg in messages:
                         try:
-                            await tdb.whatsapp_messages.insert_one(message_log)
-                        except DuplicateKeyError:
-                            pass  # Meta retry of an already-stored message
+                            if not isinstance(msg, dict):
+                                continue
+                            sender = msg.get("from") if isinstance(msg.get("from"), str) else ""
+                            text_obj = msg.get("text")
+                            raw_text = text_obj.get("body") if isinstance(text_obj, dict) else ""
+                            # p625-012: body={} used to raise AttributeError
+                            # and skip every later valid message in the signed
+                            # batch. Bound the stored text as well.
+                            text = raw_text[:5000] if isinstance(raw_text, str) else ""
+                            msg_type = msg.get("type") if isinstance(msg.get("type"), str) else "text"
+                            msg_type = msg_type[:50]
+
+                            # Parse command
+                            parsed = parse_whatsapp_command(text)
+
+                            # Log incoming message
+                            msg_id = msg.get("id") if isinstance(msg.get("id"), str) else ""
+                            dedupe_id = f"wa:{msg_id}" if msg_id else str(uuid.uuid4())
+                            message_log = {
+                                "_id": dedupe_id,  # deterministic _id → Meta retries dedupe
+                                "id": dedupe_id,
+                                "tenant_id": tenant_id,
+                                "direction": "incoming",
+                                "from": sender,
+                                "message": text,
+                                "message_type": msg_type,
+                                "parsed_command": parsed,
+                                "status": "received",
+                                "created_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                            try:
+                                await tdb.whatsapp_messages.insert_one(message_log)
+                            except DuplicateKeyError:
+                                pass  # Meta retry of an already-stored message
+                        except Exception as msg_exc:
+                            logger.warning(f"WhatsApp webhook message skipped: {msg_exc}")
+                            continue
 
         except Exception as e:
             logger.error(f"WhatsApp webhook error: {e}")

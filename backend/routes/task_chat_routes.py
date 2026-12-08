@@ -197,14 +197,23 @@ def create_chat_routes(db, get_current_user) -> dict:
     async def _member_room(room_id: str, uid: str) -> dict:
         """Room must exist and the caller must be a member/creator."""
         room = await db.chat_rooms.find_one({"id": room_id}, {"_id": 0})
-        members = room.get("members") or [] if room else []
+        # p625-007: only a Mongo ARRAY is a member list. A legacy STRING made
+        # Python do substring matching ("user" in "victim-user") and leaked
+        # the room; a dict/list-of-dicts is not an ACL either.
+        raw_members = room.get("members") if room else []
+        members = raw_members if isinstance(raw_members, list) else []
+        members = [m for m in members if isinstance(m, str)]
         if not room or (uid not in members and uid != room.get("created_by")):
             raise HTTPException(status_code=404, detail="الغرفة غير موجودة")
         return room
 
     @router.post("/rooms")
     async def create_room(data: dict, user: dict = Depends(block_cashier)):  # p531
-        raw_members = data.get("members") if isinstance(data.get("members"), list) else []
+        raw_members = data.get("members", [])
+        if not isinstance(raw_members, list) or len(raw_members) > 100:
+            raise HTTPException(status_code=400, detail="قائمة أعضاء الغرفة غير صالحة")
+        if any(not isinstance(m, str) or not m or len(m) > 100 for m in raw_members):
+            raise HTTPException(status_code=400, detail="عضو الغرفة غير صالح")
         members = list(dict.fromkeys([user.get("id")] + raw_members))
         others = [m for m in members if m != user.get("id")]
         if others:  # p550: rooms may only contain real active users of THIS tenant

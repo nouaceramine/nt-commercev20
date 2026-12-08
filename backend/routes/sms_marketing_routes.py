@@ -6,8 +6,10 @@ from fastapi import APIRouter, HTTPException, Depends, Query
 from pydantic import BaseModel, Field
 from typing import List, Optional, Literal
 from datetime import datetime, timezone, timedelta
+import hashlib
 import math
 import re
+import time
 import uuid
 
 from pymongo.errors import DuplicateKeyError
@@ -37,12 +39,24 @@ def create_sms_marketing_routes(db, get_current_user, get_tenant_admin, require_
         reminder_frequency: Literal["daily", "weekly", "monthly"] = "weekly"
         reminder_day: int = 1
         reminder_time: str = "09:00"
-        min_debt_amount: float = 100
+        min_debt_amount: float = Field(default=100, ge=0, le=1e12, allow_inf_nan=False)  # p625-013
         # p592-004: unbounded settings template — a 1MB template was stored
         # verbatim (cap = the campaign-message cap, 1600).
         message_template: str = Field(
             default="السلام عليكم {customer_name}، نذكركم بأن لديكم مبلغ {debt_amount} دج مستحق. شكراً لتعاملكم معنا.",
             max_length=1600)
+
+    _MONEY_CEILING = 1e12
+    _REMINDER_CLAIM_SECONDS = 900
+
+    def _money(value) -> float:
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(v):
+            return 0.0
+        return max(-_MONEY_CEILING, min(v, _MONEY_CEILING))
 
     DEFAULT_SMS_SETTINGS = {
         "auto_reminder_enabled": False,
@@ -204,9 +218,16 @@ def create_sms_marketing_routes(db, get_current_user, get_tenant_admin, require_
             if not customer.get("phone"):
                 results.append({"customer_id": customer_id, "success": False, "error": "No phone number"})
                 continue
-            debt_pipeline = [{"$match": {"customer_id": customer_id, "debt_amount": {"$gt": 0}}}, {"$group": {"_id": None, "total": {"$sum": "$debt_amount"}}}]
+            # p625-005: one absurd legacy debt row must not become an
+            # official "inf DA" SMS/log. Restrict the aggregate to the
+            # central money band, then clamp the returned total.
+            debt_pipeline = [
+                {"$match": {"customer_id": customer_id,
+                             "debt_amount": {"$gt": 0, "$lte": _MONEY_CEILING}}},
+                {"$group": {"_id": None, "total": {"$sum": "$debt_amount"}}},
+            ]
             debt_result = await db.sales.aggregate(debt_pipeline).to_list(1)
-            total_debt = debt_result[0]["total"] if debt_result else 0
+            total_debt = _money(debt_result[0]["total"] if debt_result else 0)
             if total_debt <= 0:
                 results.append({"customer_id": customer_id, "success": False, "error": "No debt"})
                 continue
@@ -214,10 +235,36 @@ def create_sms_marketing_routes(db, get_current_user, get_tenant_admin, require_
                 message = template.format(customer_name=customer.get("name", ""), debt_amount=f"{total_debt:,.0f}", phone=customer.get("phone", ""))
             except (KeyError, IndexError, ValueError):
                 raise HTTPException(status_code=400, detail="قالب الرسالة يحتوي متغيرات غير معروفة")
-            sms_result = await send_sms_real(customer["phone"], message)
-            sms_log = {"id": str(uuid.uuid4()), "customer_id": customer_id, "customer_name": customer.get("name", ""), "phone": customer.get("phone", ""), "message": message, "debt_amount": total_debt, "status": "sent" if sms_result["success"] else "failed", "provider_response": sms_result, "sent_by": user.get("name", ""), "created_at": datetime.now(timezone.utc).isoformat()}
-            await db.sms_logs.insert_one(sms_log)
-            results.append({"customer_id": customer_id, "customer_name": customer.get("name", ""), "phone": customer.get("phone", ""), "success": sms_result["success"], "error": sms_result.get("error")})
+            # p625-004: manual reminders had no send claim — two workers or a
+            # double-click sent the same SMS twice. Claim the customer+template
+            # before the provider call; success keeps a short duplicate wall,
+            # failure releases it for a truthful retry.
+            claim_key = hashlib.sha256(f"{customer_id}|{message}".encode()).hexdigest()
+            claim = {"_id": claim_key, "customer_id": customer_id,
+                     "claimed_by": user.get("id", ""), "claimed_at": time.time(),
+                     "expires_at": time.time() + _REMINDER_CLAIM_SECONDS}
+            try:
+                await db.sms_reminder_claims.insert_one(claim)
+            except DuplicateKeyError:
+                await db.sms_reminder_claims.delete_one(
+                    {"_id": claim_key, "expires_at": {"$lt": time.time()}})
+                try:
+                    await db.sms_reminder_claims.insert_one(claim)
+                except DuplicateKeyError:
+                    results.append({"customer_id": customer_id, "customer_name": customer.get("name", ""),
+                                    "phone": customer.get("phone", ""), "success": False,
+                                    "error": "تذكير مكرر — أُرسل أو قيد الإرسال مؤخرًا"})
+                    continue
+            try:
+                sms_result = await send_sms_real(customer["phone"], message)
+                sms_log = {"id": str(uuid.uuid4()), "customer_id": customer_id, "customer_name": customer.get("name", ""), "phone": customer.get("phone", ""), "message": message, "debt_amount": total_debt, "status": "sent" if sms_result["success"] else "failed", "provider_response": sms_result, "sent_by": user.get("name", ""), "created_at": datetime.now(timezone.utc).isoformat()}
+                await db.sms_logs.insert_one(sms_log)
+                if not sms_result.get("success"):
+                    await db.sms_reminder_claims.delete_one({"_id": claim_key})
+                results.append({"customer_id": customer_id, "customer_name": customer.get("name", ""), "phone": customer.get("phone", ""), "success": sms_result["success"], "error": sms_result.get("error")})
+            except Exception:
+                await db.sms_reminder_claims.delete_one({"_id": claim_key})
+                raise
         success_count = sum(1 for r in results if r.get("success"))
         return {"total": len(request.customer_ids), "success": success_count, "failed": len(request.customer_ids) - success_count, "results": results}
 
@@ -226,8 +273,8 @@ def create_sms_marketing_routes(db, get_current_user, get_tenant_admin, require_
         settings = await db.sms_settings.find_one({"id": "global"}, {"_id": 0})
         if not settings:
             settings = DEFAULT_SMS_SETTINGS
-        min_amount = min_debt if min_debt > 0 else settings.get("min_debt_amount", 100)
-        pipeline = [{"$match": {"debt_amount": {"$gt": 0}}}, {"$group": {"_id": "$customer_id", "total_debt": {"$sum": "$debt_amount"}}}, {"$match": {"total_debt": {"$gte": min_amount}}}]
+        min_amount = _money(min_debt if min_debt > 0 else settings.get("min_debt_amount", 100))
+        pipeline = [{"$match": {"debt_amount": {"$gt": 0, "$lte": _MONEY_CEILING}}}, {"$group": {"_id": "$customer_id", "total_debt": {"$sum": "$debt_amount"}}}, {"$match": {"total_debt": {"$gte": min_amount}}}]
         debts = await db.sales.aggregate(pipeline).to_list(1000)
         customer_ids = [d["_id"] for d in debts if d["_id"]]
         if not customer_ids:

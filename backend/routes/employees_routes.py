@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 from typing import Optional
 from datetime import datetime, timezone
+import asyncio
 import math
 import re
 import uuid
@@ -260,7 +261,22 @@ def create_employees_routes(db, get_current_user, get_tenant_admin, require_tena
             alert_settings = await db.employee_alerts.find_one({"employee_id": emp_id})
             if not alert_settings:
                 alert_settings = {"discount_threshold_percent": 80, "debt_threshold_percent": 80, "enable_discount_alert": True, "enable_debt_alert": True}
-            if emp.get("max_discount_percent", 0) > 0 and alert_settings.get("enable_discount_alert", True):
+            # p625-010: write walls protect NEW settings only. A legacy
+            # threshold stored as TEXT/NaN raised TypeError or collapsed the
+            # comparison and blinded the active-alerts surface.
+            def _pct(value, default=80):
+                try:
+                    v = float(value)
+                except (TypeError, ValueError):
+                    return default
+                return v if math.isfinite(v) and 0 <= v <= 100 else default
+            def _flag(value, default=True):
+                return value if isinstance(value, bool) else default
+            discount_threshold = _pct(alert_settings.get("discount_threshold_percent", 80))
+            debt_threshold = _pct(alert_settings.get("debt_threshold_percent", 80))
+            discount_enabled = _flag(alert_settings.get("enable_discount_alert", True))
+            debt_enabled = _flag(alert_settings.get("enable_debt_alert", True))
+            if emp.get("max_discount_percent", 0) > 0 and discount_enabled:
                 sales = await db.sales.find({"employee_id": emp_id, "created_at": {"$gte": month_start.isoformat()}}).to_list(1000)
                 # p585-002: raw sums crashed on string-typed legacy rows (500)
                 # and NaN collapsed `pct >= threshold` False — a REAL breach
@@ -271,13 +287,13 @@ def create_employees_routes(db, get_current_user, get_tenant_admin, require_tena
                 if total_s > 0:
                     pct = (total_disc / total_s) * 100
                     mx = _f0(emp.get("max_discount_percent", 0))
-                    if pct >= (mx * alert_settings.get("discount_threshold_percent", 80) / 100):
+                    if pct >= (mx * discount_threshold / 100):
                         alerts.append({"type": "discount_limit", "severity": "high" if pct >= mx else "warning", "employee_id": emp_id, "employee_name": emp_name, "current_value": round(pct, 2), "max_value": mx})
-            if emp.get("max_debt_amount", 0) > 0 and alert_settings.get("enable_debt_alert", True):
+            if emp.get("max_debt_amount", 0) > 0 and debt_enabled:
                 debts = await db.debts.find({"created_by": emp_id, "paid": False}).to_list(1000)
                 total_debt = sum(_f0(d.get("remaining_amount", 0)) for d in debts)  # p585-002
                 mx = _f0(emp.get("max_debt_amount", 0))
-                if total_debt >= (mx * alert_settings.get("debt_threshold_percent", 80) / 100):
+                if total_debt >= (mx * debt_threshold / 100):
                     alerts.append({"type": "debt_limit", "severity": "high" if total_debt >= mx else "warning", "employee_id": emp_id, "employee_name": emp_name, "current_value": total_debt, "max_value": mx})
         return alerts
 
@@ -412,11 +428,14 @@ def create_employees_routes(db, get_current_user, get_tenant_admin, require_tena
         name = getattr(db, "name", None)
         if not name or name in _attendance_idx:
             return
-        _attendance_idx.add(name)
         try:
             await db.attendance.create_index(
                 [("employee_id", 1), ("date", 1)],
                 unique=True, name="p521_attendance_day")
+            # p625-009: mark ONLY after success. Legacy duplicates used to
+            # poison the latch forever — deleting them later never rebuilt the
+            # index, and concurrent posts duplicated the same employee+day.
+            _attendance_idx.add(name)
         except Exception:
             pass
 
@@ -484,8 +503,23 @@ def create_employees_routes(db, get_current_user, get_tenant_admin, require_tena
         amount = round(amount, 2)
         now = datetime.now(timezone.utc).isoformat()
         doc = {"id": str(uuid.uuid4()), "employee_id": a.employee_id, "employee_name": emp["name"], "amount": amount, "notes": a.notes or "", "created_at": now}
-        await db.advances.insert_one(doc)
-        await db.employees.update_one({"id": a.employee_id}, {"$inc": {"total_advances": amount}})
+        # p625-008: advance row + employee mirror are ONE money unit. The old
+        # insert-then-increment left an orphan advance when the mirror update
+        # failed (probe-measured). Commit both or neither.
+        from config.database import client as _client
+        from pymongo.errors import PyMongoError as _PME
+        for _attempt in range(5):
+            try:
+                async with await _client.start_session() as _tx:
+                    async with _tx.start_transaction():
+                        await db.advances.insert_one(doc, session=_tx)
+                        await db.employees.update_one(
+                            {"id": a.employee_id}, {"$inc": {"total_advances": amount}}, session=_tx)
+                break
+            except _PME as _exc:
+                if _attempt == 4 or not _exc.has_error_label("TransientTransactionError"):
+                    raise
+                await asyncio.sleep(0.15 * (_attempt + 1))
         doc.pop("_id", None)
         return doc
 

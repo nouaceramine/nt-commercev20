@@ -41,14 +41,14 @@ def create_sendgrid_email_routes(db, main_db, get_current_user, get_tenant_admin
 
     class SendGridSettings(BaseModel):
         enabled: bool = False
-        api_key: str = ""
-        sender_email: str = ""
-        sender_name: str = "NT Commerce"
+        api_key: str = Field(default="", max_length=512)  # p625-013
+        sender_email: str = Field(default="", max_length=254)
+        sender_name: str = Field(default="NT Commerce", max_length=120)
         new_sale_notification: bool = True
         low_stock_notification: bool = True
         daily_report: bool = False
         weekly_report: bool = False
-        notification_email: str = ""
+        notification_email: str = Field(default="", max_length=254)
 
     class EmailNotificationRequest(BaseModel):
         notification_type: str
@@ -58,9 +58,9 @@ def create_sendgrid_email_routes(db, main_db, get_current_user, get_tenant_admin
 
     class EmailSettings(BaseModel):
         enabled: bool = False
-        resend_api_key: str = ""
-        sender_email: str = "onboarding@resend.dev"
-        sender_name: str = "NT POS System"
+        resend_api_key: str = Field(default="", max_length=512)  # p625-013
+        sender_email: str = Field(default="onboarding@resend.dev", max_length=254)
+        sender_name: str = Field(default="NT POS System", max_length=120)
 
     class SessionReportEmail(BaseModel):
         recipient_email: EmailStr
@@ -122,10 +122,20 @@ def create_sendgrid_email_routes(db, main_db, get_current_user, get_tenant_admin
         return f"""<div dir="rtl" style="font-family: Arial; max-width: 600px; margin: 0 auto; background: #f8f9fa; padding: 20px;"><div style="background: white; border-radius: 12px; padding: 30px;"><h1 style="color: #3b82f6; text-align: center;">التقرير اليومي</h1><p style="text-align:center;color:#6b7280;">{report_data.get('date', '')}</p><div style="display:grid;grid-template-columns:1fr 1fr;gap:15px;margin:20px 0;"><div style="background:#f0fdf4;border-radius:8px;padding:15px;text-align:center;"><p style="color:#6b7280;font-size:12px;">إجمالي المبيعات</p><p style="color:#16a34a;font-size:1.5em;font-weight:bold;">{report_data.get('total_sales',0):,.2f} دج</p></div><div style="background:#eff6ff;border-radius:8px;padding:15px;text-align:center;"><p style="color:#6b7280;font-size:12px;">عدد الفواتير</p><p style="color:#3b82f6;font-size:1.5em;font-weight:bold;">{report_data.get('sales_count',0)}</p></div></div></div></div>"""
 
     def generate_session_report_html(report: dict, language: str = 'ar') -> dict:
+        def _num(amount) -> float:
+            # p625-011: report_data is caller-supplied; TEXT/NaN used to
+            # crash the HTML builder or print "nan" after the API-key gate.
+            try:
+                v = float(amount)
+            except (TypeError, ValueError):
+                return 0.0
+            if not math.isfinite(v):
+                return 0.0
+            return max(-1e12, min(v, 1e12))
         def fmt(amount) -> dict:
-            return f"{amount:,.2f}"
+            return f"{_num(amount):,.2f}"
         currency = "دج"
-        diff = report.get('cashDifference', 0)
+        diff = _num(report.get('cashDifference', 0))
         diff_color = '#22c55e' if diff >= 0 else '#ef4444'
         diff_sign = '+' if diff >= 0 else ''
         return f"""<div dir="rtl" style="font-family: 'Segoe UI', Tahoma, sans-serif; background: #f3f4f6; padding: 20px;"><div style="max-width: 600px; margin: 0 auto; background: white; border-radius: 12px; overflow: hidden;"><div style="background: linear-gradient(135deg, #3b82f6, #1d4ed8); padding: 30px; text-align: center;"><h1 style="color: white;">تقرير غلق الحصة</h1></div><div style="padding: 20px;"><div style="margin-top: 15px; padding: 15px; background: {'#dcfce7' if diff >= 0 else '#fee2e2'}; border-radius: 8px;"><span>الفرق</span><span style="color: {diff_color}; font-size: 20px; font-weight: bold;">{diff_sign}{fmt(diff)} {currency}</span></div></div></div></div>"""
@@ -154,6 +164,10 @@ def create_sendgrid_email_routes(db, main_db, get_current_user, get_tenant_admin
             raise HTTPException(status_code=403, detail="غير مصرح لك")
         existing = await db.system_settings.find_one({"type": "sendgrid_settings"})
         settings_dict = settings.model_dump()
+        if settings.sender_email and not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", settings.sender_email):
+            raise HTTPException(status_code=400, detail="بريد المُرسِل غير صالح")
+        if settings.notification_email and not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", settings.notification_email):
+            raise HTTPException(status_code=400, detail="بريد الإشعارات غير صالح")
         if settings.api_key and ("..." in settings.api_key or settings.api_key == "***configured***"):
             if existing and existing.get("api_key"):
                 settings_dict["api_key"] = existing["api_key"]
@@ -327,6 +341,8 @@ def create_sendgrid_email_routes(db, main_db, get_current_user, get_tenant_admin
             raise HTTPException(status_code=403, detail="غير مصرح لك بتعديل إعدادات البريد")
         existing = await db.system_settings.find_one({"type": "email_settings"})
         settings_dict = settings.model_dump()
+        if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", settings.sender_email or ""):
+            raise HTTPException(status_code=400, detail="بريد المُرسِل غير صالح")
         if settings.resend_api_key and ("..." in settings.resend_api_key or settings.resend_api_key == "***configured***"):
             if existing and existing.get("resend_api_key"):
                 settings_dict["resend_api_key"] = existing["resend_api_key"]
@@ -449,7 +465,9 @@ def create_sendgrid_email_routes(db, main_db, get_current_user, get_tenant_admin
         today_profit = round(today_total - _cogs, 2)
         change = ((today_total - yesterday_total) / yesterday_total) * 100 if yesterday_total > 0 else 0
         low_stock = await db.products.find(low_stock_filter(), {"_id": 0, "name_ar": 1, "name_en": 1, "quantity": 1}).to_list(20)
-        low_stock_list = [{"name": p.get("name_ar") or p.get("name_en"), "quantity": p.get("quantity", 0)} for p in low_stock]
+        low_stock_list = [{"name": p.get("name_ar") or p.get("name_en"),
+                            "quantity": min(_f0(p.get("quantity", 0)), 1e12)}  # p625-011: NaN used to reach strict-JSON
+                           for p in low_stock]
         tips = []
         if len(low_stock) > 5:
             tips.append("لديك العديد من المنتجات منخفضة المخزون.")
