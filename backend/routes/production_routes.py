@@ -129,7 +129,11 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
             live = 0.0
             for c in (r.get("components") or []):
                 cp = await _product(c.get("product_id"))
-                cc = _fz(cp.get("purchase_price")) if cp else _fz(c.get("unit_cost"))
+                cc = _fz(cp.get("purchase_price")) if cp else 0
+                # p622: سعر شراء 0 = غير مُدخل → نرجع لتكلفة المكوّن المسجلة في الوصفة
+                # (نفس منطق sales_service — وإلا بقيت التكلفة الحية 0 رغم الإصلاح)
+                if not cc:
+                    cc = _fz(c.get("unit_cost"))
                 live += _fz(c.get("quantity")) * cc
             live_unit = round(live / (_fz(r.get("output_qty")) or 1), 2)
             r["live_unit_cost"] = live_unit
