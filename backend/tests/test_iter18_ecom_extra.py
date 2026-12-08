@@ -34,8 +34,12 @@ async def test_403_arabic_message_and_default_off():
         assert len(tenants) >= 2, "need >=2 tenants"
         target = tenants[1]
         tid = target["id"]
-        # Wipe override → must default to False (opt-in)
-        await c.put(f"{BASE_URL}/saas/tenants/{tid}/features", headers=H, json={})
+        # Clear the gate override → must default to False (opt-in).
+        # p626: the empty-PUT wipe now fails closed with 400 (anti-wipe
+        # doctrine); the documented removal path is bulk with value=null.
+        r = await c.put(f"{BASE_URL}/saas/features/bulk", headers=H,
+                        json={"tenant_ids": [tid], "gate": "ecommerce_hub", "value": None})
+        assert r.status_code == 200, r.text
         f = (await c.get(f"{BASE_URL}/saas/tenants/{tid}/features", headers=H)).json()
         assert "ecommerce_hub" in f["resolved"]
         assert f["resolved"]["ecommerce_hub"] is False

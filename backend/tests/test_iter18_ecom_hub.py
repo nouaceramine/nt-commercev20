@@ -46,11 +46,14 @@ async def test_ecom_hub_full_flow():
 
         # ── Verify the feature flag exists in the resolved features ───────
         # First clear any prior override from this test so we observe the default.
-        await client.put(
-            f"{BASE_URL}/saas/tenants/{tenant_id}/features",
+        # p626: the empty-PUT wipe now fails closed with 400 (anti-wipe
+        # doctrine); the documented removal path is bulk with value=null.
+        r = await client.put(
+            f"{BASE_URL}/saas/features/bulk",
             headers=super_h,
-            json={},  # empty body = wipe features_override entirely
+            json={"tenant_ids": [tenant_id], "gate": "ecommerce_hub", "value": None},
         )
+        assert r.status_code == 200, r.text
         r = await client.get(f"{BASE_URL}/saas/tenants/{tenant_id}/features", headers=super_h)
         assert r.status_code == 200
         resolved = r.json()["resolved"]
