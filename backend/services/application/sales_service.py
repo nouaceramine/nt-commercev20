@@ -313,7 +313,10 @@ async def _create_sale_impl(db, s, user: dict, _tx) -> dict:
         for c in (recipe.get("components") or []):
             cp = await db.products.find_one({"id": c["product_id"]}, {"_id": 0, "purchase_price": 1})
             ccost = (cp.get("purchase_price") if cp else None)
-            if ccost is None:
+            # p622: سعر شراء المكوّن = 0 يعني «غير مُدخل» عند معظم التجار، فيُحسب
+            # ربحًا وهميًا 100%. نعامل 0/None كغياب ونرجع لتكلفة المكوّن المسجلة
+            # في الوصفة نفسها (unit_cost).
+            if not ccost:
                 ccost = c.get("unit_cost", 0) or 0
             per_unit = (c.get("quantity") or 0) / out_qty
             unit_cost += per_unit * (ccost or 0)

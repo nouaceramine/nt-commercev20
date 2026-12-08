@@ -148,6 +148,7 @@ export default function SubscribersPage() {
   const [featureFlagsDialogOpen, setFeatureFlagsDialogOpen] = useState(false);
   const [selectedTenantForFlags, setSelectedTenantForFlags] = useState(null);
   const [tenantFeatureFlags, setTenantFeatureFlags] = useState({});
+  const [flagsLoading, setFlagsLoading] = useState(false);  // p622
   const [gateCatalog, setGateCatalog] = useState(null);  // p341: live gate catalog
   const [savingFlags, setSavingFlags] = useState(false);
 
@@ -383,6 +384,7 @@ export default function SubscribersPage() {
   const openFeatureFlagsDialog = async (tenant) => {
     setSelectedTenantForFlags(tenant);
     setFeatureFlagsDialogOpen(true);
+    setFlagsLoading(true);  // p622: منع الحفظ قبل اكتمال تحميل الأعلام (سباق كان يمسح التجاوزات)
     // p341: the dialog is fed by the live module-registry gate catalog so EVERY
     // module is toggleable — no static list to drift out of sync.
     let gates = [];
@@ -407,11 +409,14 @@ export default function SubscribersPage() {
       gates.forEach(g => { init[g.gate] = g.opt_in ? false : true; });
       ALL_FEATURES.forEach(f => { if (!(f.key in init)) init[f.key] = f.optIn ? false : true; });
       setTenantFeatureFlags(init);
+    } finally {
+      setFlagsLoading(false);  // p622
     }
   };
 
   const saveFeatureFlags = async () => {
-    if (!selectedTenantForFlags) return;
+    if (!selectedTenantForFlags || flagsLoading) return;  // p622: لا حفظ قبل اكتمال التحميل
+    if (!Object.keys(tenantFeatureFlags).length) { toast.error('الأعلام لم تُحمّل بعد'); return; }  // p622
     setSavingFlags(true);
     try {
       await apiClient.put(`/saas/tenants/${selectedTenantForFlags.id}/features`, tenantFeatureFlags);
@@ -1016,7 +1021,7 @@ export default function SubscribersPage() {
             </div>
             <DialogFooter>
               <Button variant="outline" onClick={() => setFeatureFlagsDialogOpen(false)}>إلغاء</Button>
-              <Button onClick={saveFeatureFlags} disabled={savingFlags} data-testid="save-feature-flags-btn">
+              <Button onClick={saveFeatureFlags} disabled={savingFlags || flagsLoading} data-testid="save-feature-flags-btn">
                 {savingFlags ? <RefreshCw className="h-4 w-4 animate-spin me-2" /> : <Check className="h-4 w-4 me-2" />}
                 حفظ الميزات
               </Button>

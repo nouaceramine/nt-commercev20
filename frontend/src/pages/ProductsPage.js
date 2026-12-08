@@ -838,8 +838,15 @@ export default function ProductsPage() {
                         alt=""
                         className="w-8 h-8 object-cover rounded"
                       />
-                      <span className="truncate font-medium">
-                        {language === 'ar' ? product.name_ar : product.name_en}
+                      <span className="flex flex-col min-w-0">
+                        <span className="truncate font-medium">
+                          {language === 'ar' ? product.name_ar : product.name_en}
+                        </span>
+                        {product.brand_name && (
+                          <span className="truncate text-[11px] text-muted-foreground" data-testid={`product-brand-${product.id}`}>
+                            {product.brand_name}
+                          </span>
+                        )}
                       </span>
                       <KindBadge product={product} />
                     </Link>
@@ -937,6 +944,9 @@ export default function ProductsPage() {
                       className="w-full aspect-square object-cover rounded-md mb-2"
                     />
                     <p className="text-xs font-medium truncate">{language === 'ar' ? product.name_ar : product.name_en}</p>
+                    {product.brand_name && (
+                      <p className="text-[10px] text-muted-foreground truncate" data-testid={`product-brand-${product.id}`}>{product.brand_name}</p>
+                    )}
                     <KindBadge product={product} />
                     <p className="text-xs font-bold text-primary">{product.retail_price?.toFixed(0)} {t.currency}</p>
                   </div>
@@ -1016,6 +1026,9 @@ export default function ProductsPage() {
                       <h3 className="font-semibold text-lg line-clamp-1">
                         {language === 'ar' ? product.name_ar : product.name_en}
                       </h3>
+                      {product.brand_name && (
+                        <p className="text-xs text-muted-foreground mt-0.5" data-testid={`product-brand-${product.id}`}>{product.brand_name}</p>
+                      )}
                       <div className="mt-1"><KindBadge product={product} /></div>
                       <p className="text-muted-foreground text-sm mt-1 line-clamp-2 flex-1">
                         {language === 'ar' ? product.description_ar : product.description_en}

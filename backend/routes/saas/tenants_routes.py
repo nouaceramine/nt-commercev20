@@ -655,10 +655,18 @@ async def update_tenant_features(tenant_id: str, body: dict, admin: dict = Depen
 
     # Accept only known feature keys; unknown keys are silently dropped
     clean = {k: bool(v) for k, v in body.items() if k in SUPPORTED_FEATURES}
-    await db.saas_tenants.update_one({"id": tenant_id}, {"$set": {"features_override": clean}})
+    # p622: حماية من المسح بالسباق — الحوار كان يرسل {} أو خريطة جزئية إذا ضغط
+    # المشرف «حفظ» قبل اكتمال تحميل الأعلام، فتمسح REPLACE كل التجاوزات (وقع
+    # هذا فعلًا لمطعم GostoFood مرتين). الحوار يرسل الخريطة الكاملة دائمًا،
+    # لذا الدمج معادل وظيفيًا له ويحمي من أي عميل يرسل خريطة جزئية. إزالة
+    # تجاوز مفتاح مقصودًا تكون عبر PUT /saas/features/bulk بقيمة null.
+    if not clean:
+        raise HTTPException(status_code=400, detail="empty_features_payload")
+    merged = {**(tenant.get("features_override") or {}), **clean}
+    await db.saas_tenants.update_one({"id": tenant_id}, {"$set": {"features_override": merged}})
     from core.business_profiles import invalidate_features_cache  # p341
     await invalidate_features_cache(tenant_id)
-    return {"features_override": clean}
+    return {"features_override": merged}
 
 
 @router.put("/saas/features/bulk")

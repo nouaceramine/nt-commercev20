@@ -448,7 +448,7 @@ function AppRoutes() {
       />
       <Route
         path="/screen-recording"
-        element={<ProtectedRoute><ScreenRecordingPage /></ProtectedRoute>}
+        element={<ProtectedRoute featureKey="screen_recording"><ScreenRecordingPage /></ProtectedRoute>}
       />
       {/* E-Commerce Hub — gated by ecommerce_hub feature flag (super-admin opt-in) */}
       <Route
@@ -484,7 +484,7 @@ function AppRoutes() {
       <Route
         path="/digital-services"
         element={
-          <ProtectedRoute>
+          <ProtectedRoute featureKey="digital_services">
             <DigitalServicesPage />
           </ProtectedRoute>
         }
@@ -508,7 +508,7 @@ function AppRoutes() {
       <Route
         path="/whatsapp"
         element={
-          <ProtectedRoute>
+          <ProtectedRoute featureKey="whatsapp">
             <WhatsAppPage />
           </ProtectedRoute>
         }
@@ -863,7 +863,7 @@ function AppRoutes() {
       <Route
         path="/purchases"
         element={
-          <ProtectedRoute adminOnly featureKey="inventory">
+          <ProtectedRoute adminOnly featureKey="purchases">
             <PurchasesPage />
           </ProtectedRoute>
         }
@@ -928,7 +928,7 @@ function AppRoutes() {
       <Route
         path="/employees"
         element={
-          <ProtectedRoute adminOnly>
+          <ProtectedRoute adminOnly featureKey="employees">
             <EmployeesPage />
           </ProtectedRoute>
         }
@@ -1276,7 +1276,7 @@ function AppRoutes() {
       <Route
         path="/expenses"
         element={
-          <ProtectedRoute>
+          <ProtectedRoute featureKey="expenses">
             <ExpensesPage />
           </ProtectedRoute>
         }
@@ -1284,7 +1284,7 @@ function AppRoutes() {
       <Route
         path="/partners"
         element={
-          <ProtectedRoute>
+          <ProtectedRoute featureKey="partners">
             <PartnersPage />
           </ProtectedRoute>
         }
@@ -1380,7 +1380,7 @@ function AppRoutes() {
       <Route
         path="/accounting"
         element={
-          <ProtectedRoute>
+          <ProtectedRoute featureKey="accounting">
             <AccountingPage />
           </ProtectedRoute>
         }

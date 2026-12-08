@@ -500,7 +500,7 @@ export const Layout = ({ children }) => {
     },
     {
       id: 'purchases',
-      featureKey: null,
+      featureKey: 'purchases',
       title: language === 'ar' ? 'المشتريات' : 'Achats',
       icon: ShoppingBag,
       items: [
@@ -579,7 +579,7 @@ export const Layout = ({ children }) => {
     },
     {
       id: 'expenses',
-      featureKey: null,
+      featureKey: 'expenses',
       title: language === 'ar' ? 'المصاريف' : 'Dépenses',
       icon: Receipt,
       items: [
@@ -593,8 +593,8 @@ export const Layout = ({ children }) => {
       icon: Wallet,
       items: [
         { path: '/cash', icon: Wallet, label: t.cashManagement },
-        { path: '/partners', icon: Handshake, label: language === 'ar' ? 'الشركاء والأرباح' : 'Associés & bénéfices' },
-        { path: '/accounting', icon: BookOpen, label: language === 'ar' ? 'ميزان المراجعة' : 'Balance de vérification' },
+        { path: '/partners', icon: Handshake, label: language === 'ar' ? 'الشركاء والأرباح' : 'Associés & bénéfices', featureKey: 'partners' },
+        { path: '/accounting', icon: BookOpen, label: language === 'ar' ? 'ميزان المراجعة' : 'Balance de vérification', featureKey: 'accounting' },
         { path: '/debts', icon: Receipt, label: t.debts },
         { path: '/tax-reports', icon: FileText, label: language === 'ar' ? 'الضرائب' : 'Taxes' },
         { path: '/currencies', icon: Coins, label: language === 'ar' ? 'العملات' : 'Devises' },
@@ -606,7 +606,7 @@ export const Layout = ({ children }) => {
     },
     {
       id: 'employees',
-      featureKey: null,
+      featureKey: 'employees',
       title: language === 'ar' ? 'الموظفون' : 'Employés',
       icon: Users,
       items: [
@@ -666,7 +666,7 @@ export const Layout = ({ children }) => {
         { path: '/digital-panel/resellers', icon: Users, label: language === 'ar' ? 'الموزّعون' : 'Revendeurs' },
         { path: '/digital-panel/services', icon: Boxes, label: language === 'ar' ? 'كتالوج الخدمات' : 'Catalogue' },
         ...(isAdmin ? [
-          { path: '/digital-services', icon: Boxes, label: language === 'ar' ? 'إدارة الخدمات' : 'Gestion services' },
+          { path: '/digital-services', icon: Boxes, label: language === 'ar' ? 'إدارة الخدمات' : 'Gestion services', featureKey: 'digital_services' },
           { path: '/digital-admin', icon: Shield, label: language === 'ar' ? 'إدارة البانل' : 'Admin panel' },
         ] : [])
       ]
@@ -712,7 +712,7 @@ export const Layout = ({ children }) => {
           { path: '/features', icon: Key, label: language === 'ar' ? 'إدارة الميزات' : 'Gestion fonctionnalités' },  // p270
           { path: '/integrations', icon: KeyRound, label: language === 'ar' ? 'مركز التكاملات' : 'Intégrations' },  // p287
           { path: '/screens', icon: Tv, label: language === 'ar' ? 'شاشات العرض' : 'Ecrans TV' },  // p329: لكل الأنشطة
-          { path: '/screen-recording', icon: Cctv, label: language === 'ar' ? 'تسجيل الشاشة (DVR)' : 'Enregistrement écran' },  // p281
+          { path: '/screen-recording', icon: Cctv, label: language === 'ar' ? 'تسجيل الشاشة (DVR)' : 'Enregistrement écran', featureKey: 'screen_recording' },  // p281
         ] : []),
         ...(isEffectiveSuperAdmin ? [
           { path: '/motherboard', icon: CircuitBoard, label: language === 'ar' ? 'اللوحة الأم' : 'Carte mère', minRole: 'super_admin' },
@@ -730,7 +730,7 @@ export const Layout = ({ children }) => {
           { path: '/smart-notifications', icon: Bell, label: language === 'ar' ? 'إشعارات ذكية' : 'Notif. IA' },
           { path: '/email-notifications', icon: Mail, label: language === 'ar' ? 'إشعارات البريد' : 'Email', subFeature: 'email_notifications' },
           { path: '/internal-chat', icon: MessageCircle, label: language === 'ar' ? 'الدردشة' : 'Chat' },
-          { path: '/whatsapp', icon: MessageSquare, label: 'WhatsApp' },
+          { path: '/whatsapp', icon: MessageSquare, label: 'WhatsApp', featureKey: 'whatsapp' },
           { path: '/support', icon: LifeBuoy, label: language === 'ar' ? 'تذاكر الدعم' : 'Support' },
         ] : [])
       ]
@@ -781,7 +781,7 @@ export const Layout = ({ children }) => {
     },
     {
       id: 'purchases',
-      featureKey: null,
+      featureKey: 'purchases',
       title: language === 'ar' ? 'المشتريات' : 'Achats',
       icon: ShoppingBag,
       items: [
@@ -796,7 +796,7 @@ export const Layout = ({ children }) => {
       icon: Wallet,
       items: [
         { path: '/cash', icon: Wallet, label: t.cashManagement },
-        { path: '/expenses', icon: Receipt, label: language === 'ar' ? 'المصاريف' : 'Dépenses' },
+        { path: '/expenses', icon: Receipt, label: language === 'ar' ? 'المصاريف' : 'Dépenses', featureKey: 'expenses' },
         { path: '/workers', icon: Users, label: language === 'ar' ? 'العمال' : 'Employes', featureKey: 'restaurant' },
         { path: '/daily-report', icon: Calendar, label: language === 'ar' ? 'التقرير اليومي' : 'Rapport journalier' },
         { path: '/reports', icon: BarChart3, label: language === 'ar' ? 'التقارير' : 'Rapports', featureKey: 'reports' },

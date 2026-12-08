@@ -1,5 +1,5 @@
 // p188: Production (BOM) — recipes + manufacturing runs
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import apiClient from '../lib/apiClient';
 import { errText } from '../lib/errorText';
 import { useLanguage } from '../contexts/LanguageContext';
@@ -16,7 +16,7 @@ import {
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from '../components/ui/select';
-import { Factory, Plus, Trash2, Play, Pencil } from 'lucide-react';
+import { Factory, Plus, Trash2, Play, Pencil, Search } from 'lucide-react';
 import { toast } from 'sonner';
 
 const ProductionPage = () => {
@@ -65,6 +65,9 @@ const ProductionPage = () => {
   const [tagSel, setTagSel] = useState([]);
   const [tagSaving, setTagSaving] = useState(false);
   const [modSaving, setModSaving] = useState(false);
+  // p622: بحث + فلترة الوصفات حسب العائلة
+  const [recipeSearch, setRecipeSearch] = useState('');
+  const [recipeFamily, setRecipeFamily] = useState('all');
 
   // p309: combo meal wizard state
   const [showComboDialog, setShowComboDialog] = useState(false);
@@ -285,6 +288,27 @@ const ProductionPage = () => {
     return p ? (p.name_ar || p.name_en || p.name) : pid;
   };
 
+  // p622: خريطة المنتج → عائلته، وقائمة العائلات الموجودة في الوصفات
+  const productFamilyMap = useMemo(() => {
+    const m = {};
+    for (const p of products) m[p.id] = p.family_name || '';
+    return m;
+  }, [products]);
+  const recipeFamilies = useMemo(() => {
+    const s = new Set();
+    for (const r of recipes) { const f = productFamilyMap[r.product_id]; if (f) s.add(f); }
+    return [...s].sort((a, b) => a.localeCompare(b, 'ar'));
+  }, [recipes, productFamilyMap]);
+  const filteredRecipes = useMemo(() => {
+    const q = recipeSearch.trim().toLowerCase();
+    return recipes.filter(r => {
+      if (recipeFamily !== 'all' && (productFamilyMap[r.product_id] || '') !== recipeFamily) return false;
+      if (!q) return true;
+      const hay = [r.name, r.product_name, ...(r.components || []).map(c => c.product_name)].filter(Boolean).join(' ').toLowerCase();
+      return hay.includes(q);
+    });
+  }, [recipes, recipeSearch, recipeFamily, productFamilyMap]);
+
   return (
     <Layout>
       <div className="p-4 space-y-4" dir={isAr ? 'rtl' : 'ltr'} data-testid="production-page">
@@ -304,10 +328,32 @@ const ProductionPage = () => {
           </TabsList>
 
           <TabsContent value="recipes" className="space-y-2 mt-3">
-            {recipes.length === 0 && !loading && (
-              <Card><CardContent className="py-10 text-center text-muted-foreground text-sm">{isAr ? 'لا وصفات بعد — أنشئ وصفة لمنتج نهائي' : 'Aucune recette'}</CardContent></Card>
+            {/* p622: بحث + فلتر العائلة */}
+            <div className="flex flex-col sm:flex-row gap-2">
+              <div className="relative flex-1">
+                <Search className="absolute top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground start-3" />
+                <Input
+                  value={recipeSearch}
+                  onChange={e => setRecipeSearch(e.target.value)}
+                  placeholder={isAr ? 'ابحث عن وصفة أو مكوّن…' : 'Rechercher une recette…'}
+                  className="ps-9"
+                  data-testid="recipe-search-input"
+                />
+              </div>
+              <Select value={recipeFamily} onValueChange={setRecipeFamily}>
+                <SelectTrigger className="w-full sm:w-[200px]" data-testid="recipe-family-filter">
+                  <SelectValue placeholder={isAr ? 'كل العائلات' : 'Toutes familles'} />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">{isAr ? 'كل العائلات' : 'Toutes familles'}</SelectItem>
+                  {recipeFamilies.map(f => <SelectItem key={f} value={f}>{f}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
+            {filteredRecipes.length === 0 && !loading && (
+              <Card><CardContent className="py-10 text-center text-muted-foreground text-sm">{recipes.length === 0 ? (isAr ? 'لا وصفات بعد — أنشئ وصفة لمنتج نهائي' : 'Aucune recette') : (isAr ? 'لا نتائج مطابقة للبحث' : 'Aucun résultat')}</CardContent></Card>
             )}
-            {recipes.map(r => (
+            {filteredRecipes.map(r => (
               <Card key={r.id}>
                 <CardContent className="p-3 flex items-center justify-between gap-3">
                   <div className="flex-1 min-w-0">
