@@ -30,6 +30,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Literal, Optional
 import hashlib
 import logging
+import math
 import re
 import secrets
 import uuid
@@ -58,6 +59,21 @@ def _iso(dt: datetime) -> str:
 
 def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _fin_or_none(v):
+    """Strict finite-number read (P627): returns float(v) only if it is a
+    real finite number — legacy-poisoned docs (strings/NaN/Inf) yield None
+    so callers can fail closed BEFORE any write instead of 500-ing halfway.
+    bool is rejected (bool("false") inversion doctrine, P626-003 family).
+    """
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
 
 
 def _normalize_phone(raw: str) -> str:
@@ -124,11 +140,47 @@ def create_kiosk_routes(db, main_db, require_tenant, get_tenant_admin, RECHARGE_
         return doc, tdb
 
     async def _sweep_expired(tdb) -> None:
-        """Lazy expiry: pending requests older than their TTL become 'expired'."""
+        """Lazy expiry: pending requests older than their TTL become 'expired'.
+        P627-004: also keeps the atomic pending counters honest — each swept
+        request decrements its session's counter (floored at 0 via pipeline)."""
+        iso_now = _iso(_now())
+        expired = await tdb.kiosk_requests.find(
+            {"status": "pending", "expires_at": {"$lt": iso_now}},
+            {"_id": 0, "id": 1, "session_id": 1},
+        ).to_list(1000)
+        if not expired:
+            return
         await tdb.kiosk_requests.update_many(
-            {"status": "pending", "expires_at": {"$lt": _iso(_now())}},
+            {"id": {"$in": [e["id"] for e in expired]}},
             {"$set": {"status": "expired"}},
         )
+        per_session = {}
+        for e in expired:
+            sid = e.get("session_id")
+            per_session[sid] = per_session.get(sid, 0) + 1
+        for sid, cnt in per_session.items():
+            await _dec_pending(tdb, sid, cnt)
+
+    async def _dec_pending(tdb, session_id: str, n: int = 1) -> None:
+        """Floored decrement of the atomic backlog counter (never < 0)."""
+        await tdb.kiosk_sessions.update_one(
+            {"id": session_id},
+            [{"$set": {"pending_count": {"$max": [
+                {"$subtract": [{"$ifNull": ["$pending_count", 0]}, n]}, 0]}}}],
+        )
+
+    async def _init_rate_fields(tdb, session_id: str) -> None:
+        """Lazy-init atomic cap counters for legacy sessions (P627-004)."""
+        doc = await tdb.kiosk_sessions.find_one(
+            {"id": session_id}, {"_id": 0, "rate_count": 1})
+        if doc is not None and "rate_count" not in doc:
+            actual = await tdb.kiosk_requests.count_documents(
+                {"session_id": session_id, "status": "pending"})
+            await tdb.kiosk_sessions.update_one(
+                {"id": session_id, "rate_count": {"$exists": False}},
+                {"$set": {"rate_bucket": "", "rate_count": 0,
+                          "pending_count": actual}},
+            )
 
     async def _store_name(tdb) -> str:
         for key in ("store_name", "shop_name", "company_name"):
@@ -156,6 +208,26 @@ def create_kiosk_routes(db, main_db, require_tenant, get_tenant_admin, RECHARGE_
         """Cash-only card sale for kiosk approvals — mirrors /cards/sell (cash path)."""
         qty = float(req.get("quantity", 1) or 1)
         now = _iso(_now())
+        # P627-001/002: validate EVERY stored value BEFORE the stock claim —
+        # legacy-poisoned price fields used to pass float() AFTER the atomic
+        # decrement, 500-ing with the stock moved and no rollback (partial
+        # write); a NaN sell_price passed `<= 0` and committed NaN money to
+        # the cash box. Fail closed here: no write has happened yet.
+        card0 = await db.card_stock.find_one({"id": req["card_id"]}, {"_id": 0})
+        if not card0:
+            raise HTTPException(status_code=400, detail="الكمية المتوفرة غير كافية")
+        raw_cost = card0.get("unit_cost")
+        if raw_cost is None:
+            raw_cost = 0
+        raw_price = card0.get("sell_price")
+        if raw_price is None or raw_price == 0:  # legacy fallback: denomination
+            raw_price = card0.get("denomination")
+        unit_cost = _fin_or_none(raw_cost)
+        sell_price = _fin_or_none(raw_price)
+        if unit_cost is None or sell_price is None:
+            raise HTTPException(status_code=409, detail="بيانات البطاقة غير صالحة — راجع المخزون قبل الموافقة")
+        if sell_price <= 0:
+            raise HTTPException(status_code=400, detail="سعر البيع غير مضبوط لهذه البطاقة")
         card = await db.card_stock.find_one_and_update(
             {"id": req["card_id"], "quantity": {"$gte": qty}},
             {"$inc": {"quantity": -qty}, "$set": {"updated_at": now}},
@@ -163,11 +235,6 @@ def create_kiosk_routes(db, main_db, require_tenant, get_tenant_admin, RECHARGE_
         )
         if not card:
             raise HTTPException(status_code=400, detail="الكمية المتوفرة غير كافية")
-        unit_cost = float(card.get("unit_cost", 0) or 0)
-        sell_price = float(card.get("sell_price") or card.get("denomination") or 0)
-        if sell_price <= 0:
-            await db.card_stock.update_one({"id": req["card_id"]}, {"$inc": {"quantity": qty}})
-            raise HTTPException(status_code=400, detail="سعر البيع غير مضبوط لهذه البطاقة")
         total = round(sell_price * qty, 2)
         profit = round((sell_price - unit_cost) * qty, 2)
 
@@ -280,6 +347,9 @@ def create_kiosk_routes(db, main_db, require_tenant, get_tenant_admin, RECHARGE_
             "created_by": admin.get("name", ""),
             "created_at": _iso(now),
             "last_used_at": None,
+            "rate_bucket": "",        # P627-004: atomic cap counters
+            "rate_count": 0,
+            "pending_count": 0,
         }
         await db.kiosk_sessions.insert_one(doc)
         return {
@@ -347,6 +417,9 @@ def create_kiosk_routes(db, main_db, require_tenant, get_tenant_admin, RECHARGE_
         )
         if not doc:
             raise HTTPException(status_code=409, detail="الطلب لم يعد في الانتظار (عولج أو انتهى)")
+        # P627-004: release the atomic backlog slot claimed at creation
+        if doc.get("session_id"):
+            await _dec_pending(db, doc["session_id"])
 
         try:
             if doc.get("kind") == "recharge":
@@ -407,7 +480,7 @@ def create_kiosk_routes(db, main_db, require_tenant, get_tenant_admin, RECHARGE_
 
     @router.post("/kiosk/requests/{request_id}/reject")
     async def reject_request(request_id: str, reason: Optional[str] = None, user: dict = Depends(require_tenant)):
-        res = await db.kiosk_requests.update_one(
+        doc = await db.kiosk_requests.find_one_and_update(
             {"id": request_id, "status": "pending"},
             {"$set": {
                 "status": "rejected",
@@ -415,9 +488,13 @@ def create_kiosk_routes(db, main_db, require_tenant, get_tenant_admin, RECHARGE_
                 "decided_at": _iso(_now()),
                 "error": (reason or "")[:200],
             }},
+            return_document=ReturnDocument.BEFORE,
         )
-        if res.matched_count == 0:
+        if not doc:
             raise HTTPException(status_code=409, detail="الطلب لم يعد في الانتظار")
+        # P627-004: release the atomic backlog slot claimed at creation
+        if doc.get("session_id"):
+            await _dec_pending(db, doc["session_id"])
         return {"ok": True}
 
     # ============ PUBLIC (kiosk token) — after all /kiosk/<literal> routes ============
@@ -452,13 +529,21 @@ def create_kiosk_routes(db, main_db, require_tenant, get_tenant_admin, RECHARGE_
                  "sell_price": 1, "quantity": 1},
             )
             async for c in cursor:
+                # P627-003: sanitize on read (P587 doctrine) — one legacy-
+                # poisoned doc (string/NaN price or qty) used to blind the
+                # whole public catalog with a raw 500. Show poison as 0.0.
+                raw_price = c.get("sell_price")
+                if raw_price is None or raw_price == 0:
+                    raw_price = c.get("denomination")
+                price = _fin_or_none(raw_price)
+                qty = _fin_or_none(c.get("quantity", 0))
                 cards.append({
                     "id": c["id"],
                     "name": c.get("name", ""),
                     "operator": c.get("operator", ""),
                     "denomination": c.get("denomination", 0),
-                    "price": float(c.get("sell_price") or c.get("denomination") or 0),
-                    "available": float(c.get("quantity", 0) or 0) > 0,
+                    "price": price if price is not None else 0.0,
+                    "available": qty is not None and qty > 0,
                 })
         return {
             "label": session.get("label", ""),
@@ -485,19 +570,12 @@ def create_kiosk_routes(db, main_db, require_tenant, get_tenant_admin, RECHARGE_
         session, tdb = await _get_session(token)
         now = _now()
 
-        # Rate limits: burst cap per minute + pending backlog cap
-        minute_ago = _iso(now - timedelta(minutes=1))
-        recent = await tdb.kiosk_requests.count_documents(
-            {"session_id": session["id"], "created_at": {"$gte": minute_ago}},
-        )
-        if recent >= MAX_CREATE_PER_MINUTE:
-            raise HTTPException(status_code=429, detail="طلبات كثيرة متتالية — انتظر قليلاً")
+        # P627-004: atomic caps — the old count-check-then-insert was a TOCTOU
+        # race (measured: 12/12 concurrent creates accepted over the 8/min cap
+        # with 4 real workers). Counters on the session doc are claimed
+        # atomically. The claim sits AFTER validation so rejected payloads
+        # never leak counter increments.
         await _sweep_expired(tdb)
-        pending = await tdb.kiosk_requests.count_documents(
-            {"session_id": session["id"], "status": "pending"},
-        )
-        if pending >= MAX_PENDING_PER_SESSION:
-            raise HTTPException(status_code=429, detail="قائمة الانتظار ممتلئة — راجع البائع")
 
         max_amount = float(session.get("max_amount", 5000) or 5000)
         doc = {
@@ -548,9 +626,20 @@ def create_kiosk_routes(db, main_db, require_tenant, get_tenant_admin, RECHARGE_
             qty = int(payload.quantity or 1)
             if qty < 1 or qty > MAX_CARD_QTY:
                 raise HTTPException(status_code=400, detail=f"الكمية بين 1 و {MAX_CARD_QTY}")
-            if float(card.get("quantity", 0) or 0) < qty:
+            avail = _fin_or_none(card.get("quantity", 0))
+            if avail is None:
+                # P627-003: poisoned stock — fail closed on the public surface
+                raise HTTPException(status_code=400, detail="بيانات البطاقة غير صالحة — راجع البائع")
+            if avail < qty:
                 raise HTTPException(status_code=400, detail="البطاقة غير متوفرة حالياً")
-            unit_price = float(card.get("sell_price") or card.get("denomination") or 0)
+            raw_price = card.get("sell_price")
+            if raw_price is None or raw_price == 0:
+                raw_price = card.get("denomination")
+            unit_price = _fin_or_none(raw_price)
+            if unit_price is None:
+                # P627-003: string/NaN price used to 500 the public endpoint,
+                # or store a NaN estimate. Fail closed honestly instead.
+                raise HTTPException(status_code=400, detail="سعر البطاقة غير مضبوط — راجع البائع")
             if unit_price <= 0:
                 raise HTTPException(status_code=400, detail="سعر البطاقة غير مضبوط — راجع البائع")
             total = round(unit_price * qty, 2)
@@ -565,8 +654,38 @@ def create_kiosk_routes(db, main_db, require_tenant, get_tenant_admin, RECHARGE_
             })
 
         from services.code_generator import generate_code
+
+        # P627-004: atomic cap claim — validation above already passed, so a
+        # 429/insert-failure here is the only path that needs compensation.
+        await _init_rate_fields(tdb, session["id"])
+        bucket = str(int(now.timestamp() // 60))
+        await tdb.kiosk_sessions.update_one(
+            {"id": session["id"], "rate_bucket": {"$ne": bucket}},
+            {"$set": {"rate_bucket": bucket, "rate_count": 0}},
+        )
+        claim = await tdb.kiosk_sessions.find_one_and_update(
+            {"id": session["id"], "rate_bucket": bucket,
+             "rate_count": {"$lt": MAX_CREATE_PER_MINUTE},
+             "pending_count": {"$lt": MAX_PENDING_PER_SESSION}},
+            {"$inc": {"rate_count": 1, "pending_count": 1}},
+            return_document=ReturnDocument.AFTER,
+        )
+        if not claim:
+            sess_now = await tdb.kiosk_sessions.find_one(
+                {"id": session["id"]}, {"_id": 0, "rate_count": 1, "pending_count": 1})
+            if sess_now and sess_now.get("rate_count", 0) >= MAX_CREATE_PER_MINUTE:
+                raise HTTPException(status_code=429, detail="طلبات كثيرة متتالية — انتظر قليلاً")
+            raise HTTPException(status_code=429, detail="قائمة الانتظار ممتلئة — راجع البائع")
+
         doc["code"] = await generate_code(tdb, "kiosk_requests", "K", 4, with_year=False)
-        await tdb.kiosk_requests.insert_one(doc)
+        try:
+            await tdb.kiosk_requests.insert_one(doc)
+        except Exception:
+            # P627-004: compensate the atomic counters if the insert fails
+            await tdb.kiosk_sessions.update_one(
+                {"id": session["id"]},
+                {"$inc": {"rate_count": -1, "pending_count": -1}})
+            raise
         return {
             "id": doc["id"],
             "code": doc["code"],
