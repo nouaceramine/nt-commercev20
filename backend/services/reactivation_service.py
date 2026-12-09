@@ -139,7 +139,7 @@ async def run_reactivation(tdb, tenant, sms, max_per_run=None):
             continue  # claimed (or freshly sent) by a concurrent run
         msg = msg_tpl.replace("{name}", d["name"]).replace("{company}", company)
         try:
-            ok = await sms.send_sms(d["phone"], msg)
+            ok = await sms.send_sms(d["phone"], msg, tdb)
         except Exception:
             ok = False
         if ok:

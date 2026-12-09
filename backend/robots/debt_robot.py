@@ -124,7 +124,7 @@ class DebtRobot:
                         f"نذكركم بوجود فاتورة بقيمة {debt['remaining']:,.0f} دج مستحقة منذ {days} يوم.\n"
                         f"NT Commerce"
                     )
-                    await self.sms.send_sms(customer["phone"], msg)
+                    await self.sms.send_sms(customer["phone"], msg, tdb)
                     self.stats["sms_sent"] += 1
                     await tdb.debt_reminders.insert_one({
                         "id": str(uuid.uuid4()),
