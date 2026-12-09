@@ -113,12 +113,15 @@ def create_margin_rules_routes(main_db, get_tenant_admin, get_super_admin):
     @router.get("/margin-rules/quote")
     async def quote(
         service_category: str = Query(...),
-        cost: float = Query(..., gt=0),
+        cost: float = Query(..., gt=0, le=1e12),  # p630: finite ليس سقفًا (عقيدة P624)
         user: dict = Depends(get_tenant_admin),
     ):
         """Dry-run: what would the customer pay for this cost basis?"""
         tid = user.get("tenant_id") or user.get("id")
-        return await quote_sale_price(main_db, tid, service_category.strip().lower(), cost)
+        try:  # p630: كلفة مسمومة => 400 نظيف بدل 500
+            return await quote_sale_price(main_db, tid, service_category.strip().lower(), cost)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve))
 
     # ── Super admin: platform-wide overview ─────────────────────────────────
 

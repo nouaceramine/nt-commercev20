@@ -77,7 +77,10 @@ async def execute_recharge_saga(db, main_db, effective_config: dict, recharge, u
         from services.pricing_engine import get_active_margin_rule, apply_margin_rule
         _margin_rule = await get_active_margin_rule(main_db, entity_id_for_mode, "recharge")
         if _margin_rule:
-            sale_price, margin_extra = apply_margin_rule(cost, _margin_rule)
+            try:  # p630: كلفة مسمومة تُرفض قبل أي كتابة؛ والقاعدة المسمومة يتجاهلها المحرك
+                sale_price, margin_extra = apply_margin_rule(cost, _margin_rule)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="بيانات التسعير غير صالحة — راجع الكلفة وقاعدة الهامش")
             margin_rule_id = _margin_rule.get("id", "")
             profit = round(sale_price - cost, 2)
 

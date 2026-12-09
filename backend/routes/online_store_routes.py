@@ -8,6 +8,7 @@ from typing import List, Optional
 from datetime import datetime, timezone
 import uuid
 import re
+import math
 
 from services.conversions_api_service import conversions_service
 from services.whatsapp_service import whatsapp_service
@@ -694,9 +695,12 @@ def create_online_store_routes(db, main_db, get_current_user, get_tenant_admin, 
             logger.warning(f"delivery fee recompute failed for {order_id}: {_fe}")
         _set = {"delivery_type": dt, "updated_at": now}
         if _new_fee is not None and _new_fee != float(order.get("delivery_fee", 0) or 0):
-            _set["delivery_fee"] = _new_fee
-            _set["total"] = round(
-                max(0.0, float(order.get("subtotal", 0) or 0) - float(order.get("coupon_discount", 0) or 0)) + _new_fee, 2)
+            _sub_f = float(order.get("subtotal", 0) or 0)
+            _disc_f = float(order.get("coupon_discount", 0) or 0)
+            # P630-016: لا تحديث للإجمالي إلا بمكوّنات منتهية — NaN لا يُلتزم
+            if math.isfinite(_sub_f) and math.isfinite(_disc_f) and math.isfinite(_new_fee):
+                _set["delivery_fee"] = _new_fee
+                _set["total"] = round(max(0.0, _sub_f - _disc_f) + _new_fee, 2)
         await db.store_orders.update_one(
             {"id": order_id},
             {"$set": _set}
@@ -962,11 +966,20 @@ def create_online_store_routes(db, main_db, get_current_user, get_tenant_admin, 
             if _qty < 1 or _qty > 999:
                 raise HTTPException(status_code=400, detail="كمية غير صالحة")
             item["quantity"] = _qty
-            item["price"] = round(float(_p.get("retail_price", 0) or 0), 2)
+            try:  # P630-015: سعر موروث مسموم (NaN/نص) كان يجعل الطلب مجانيًا أو الإجمالي NaN
+                _price = float(_p.get("retail_price", 0) or 0)
+            except (TypeError, ValueError):
+                _price = float("nan")
+            if not math.isfinite(_price) or _price < 0 or _price > 1e12:
+                _pname = _p.get("name_ar") or _p.get("name_en") or pid
+                raise HTTPException(status_code=409, detail=f"سعر المنتج '{_pname}' غير صالح — راجع التسعير")
+            item["price"] = round(_price, 2)
             if not item.get("name"):
                 item["name"] = _p.get("name_ar") or _p.get("name_en") or ""
             _subtotal += item["price"] * _qty
         order.subtotal = round(_subtotal, 2)
+        if not math.isfinite(order.subtotal) or order.subtotal > 1e12:  # P630-015
+            raise HTTPException(status_code=409, detail="بيانات تسعير المنتجات غير صالحة — راجع أسعار المنتجات")
         if settings.get("min_order_amount", 0) > 0 and order.subtotal < settings["min_order_amount"]:
             raise HTTPException(status_code=400, detail=f"Minimum order amount is {settings['min_order_amount']}")
         # p149: payment-method policy — online only if store enabled AND every item allows it
@@ -984,6 +997,13 @@ def create_online_store_routes(db, main_db, get_current_user, get_tenant_admin, 
                 raise HTTPException(status_code=400, detail="الدفع عند الاستلام غير متاح في هذا المتجر")
             order.payment_method = "cod"
         # p69: server-side delivery fee from tenant rates — never trust the client
+        def _fee_num(v):  # P630-016: رسوم موروثة مسمومة (NaN/نص/جامحة) => None => 409
+            try:
+                _f = float(v if v is not None else 0)
+            except (TypeError, ValueError):
+                return None
+            return _f if (math.isfinite(_f) and 0 <= _f <= 1e12) else None
+
         _fee = 0.0
         if order.shipping_company:
             # p150: customer picked a company — price MUST come from that company's rate sheet
@@ -1000,12 +1020,18 @@ def create_online_store_routes(db, main_db, get_current_user, get_tenant_admin, 
                     {"courier": order.shipping_company,
                      "$or": [{"wilaya_name": _w}, {"wilaya_id": _w}, {"wilaya_id": _w.zfill(2)}]}, {"_id": 0})
             if _row:
-                _fee = float(_row.get("office_price", 0) if order.delivery_type == "office" else _row.get("home_price", 0) or 0)
+                _fv = _fee_num(_row.get("office_price", 0) if order.delivery_type == "office" else _row.get("home_price", 0))
+                if _fv is None:
+                    raise HTTPException(status_code=409, detail="بيانات رسوم التوصيل غير صالحة — راجع أسعار شركة الشحن")
+                _fee = _fv
         else:
             _rates = {r["id"]: r for r in await tenant_db_inst.delivery_rates.find({}, {"_id": 0}).to_list(100)}
             _rate = _rates.get(str(order.delivery_wilaya).zfill(2))
             if _rate:
-                _fee = float(_rate.get("office_price", 0) if order.delivery_type == "office" else _rate.get("home_price", 0))
+                _fv = _fee_num(_rate.get("office_price", 0) if order.delivery_type == "office" else _rate.get("home_price", 0))
+                if _fv is None:
+                    raise HTTPException(status_code=409, detail="بيانات رسوم التوصيل غير صالحة — راجع تسعير الولاية")
+                _fee = _fv
         order.delivery_fee = _fee
         # p494i: كوبون الخصم — تحقق خادمي كامل (صلاحية/حدود/حد أدنى)؛ الإجمالي
         # يُحسب من قيم الخادم فقط، وقيمة الخصم من العميل تُتجاهل دائماً.
@@ -1020,13 +1046,18 @@ def create_online_store_routes(db, main_db, get_current_user, get_tenant_admin, 
                 raise HTTPException(status_code=400, detail=_cv.get("error") or "الكوبون غير صالح")
             _coupon_row = _cv
             order.coupon_code = _coupon_code
-            order.coupon_discount = round(float(_cv.get("discount", 0) or 0), 2)
+            _disc_raw = float(_cv.get("discount", 0) or 0)
+            if not math.isfinite(_disc_raw) or _disc_raw < 0:  # P630-001: خصم NaN لا يدخل الإجمالي أبدًا
+                raise HTTPException(status_code=400, detail="تعذر احتساب الخصم — راجع إعدادات الكوبون")
+            order.coupon_discount = round(_disc_raw, 2)
             if _cv.get("free_shipping"):
                 order.delivery_fee = 0.0
         else:
             order.coupon_code = ""
             order.coupon_discount = 0
         order.total = round(max(0.0, float(order.subtotal) - float(order.coupon_discount or 0)) + float(order.delivery_fee or 0), 2)
+        if not math.isfinite(order.total) or order.total > 1e12:  # P630-015/016: لا إجمالي NaN/جامح يُلتزم أبدًا
+            raise HTTPException(status_code=409, detail="تعذر احتساب إجمالي الطلب — راجع بيانات التسعير")
         if order.delivery_type == "office":
             order.delivery_address = ""  # desk delivery: no detailed address needed
         # Atomic stock claim per product (merged duplicates), all-or-nothing —
