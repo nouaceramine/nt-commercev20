@@ -75,10 +75,25 @@ export default function KitchenDisplayPage() {
   const [soundOn, setSoundOn] = useState(() => localStorage.getItem("kds_sound") !== "0");  // p381
   // D2: طابعة المطبخ الحرارية (ESC/POS عبر الشبكة)
   const [kpOpen, setKpOpen] = useState(false);
-  const [kp, setKp] = useState({ enabled: false, host: "", port: 9100, auto_print: false, encoding: "cp1256", width: 42, copies: 1, store_name: "" });
+  const [kp, setKp] = useState({ enabled: false, mode: "direct", host: "", port: 9100, auto_print: false, encoding: "cp1256", width: 42, copies: 1, store_name: "" });
+  const [kpAgent, setKpAgent] = useState(null);  // p623: حالة وكيل الطباعة
   const [kpBusy, setKpBusy] = useState(false);
   const fetchKp = async () => {
-    try { const r = await apiClient.get("/kitchen-print/settings"); setKp({ ...kp, ...(r.data?.kitchen_printer || {}) }); } catch (_e) {}
+    try { const r = await apiClient.get("/kitchen-print/settings"); setKp((prev) => ({ ...prev, ...(r.data?.kitchen_printer || {}) })); } catch (_e) {}
+    fetchKpStatus();
+  };
+  // p623: حالة وكيل الطباعة المحلي (متصل/غير متصل + المهام)
+  const fetchKpStatus = async () => {
+    try { const r = await apiClient.get("/kitchen-print/agent/status"); setKpAgent(r.data || null); } catch (_e) { setKpAgent(null); }
+  };
+  const retryFailedKp = async () => {
+    setKpBusy(true);
+    try {
+      const r = await apiClient.post("/kitchen-print/agent/retry-failed");
+      toast.success(`أُعيد ${r.data?.retried ?? 0} مهمة إلى قائمة الانتظار`);
+      fetchKpStatus();
+    } catch (_e) { toast.error("تعذّرت إعادة المحاولة"); }
+    setKpBusy(false);
   };
   const saveKp = async () => {
     setKpBusy(true);
@@ -345,6 +360,14 @@ export default function KitchenDisplayPage() {
               طبع تلقائي عند الطلب
             </label>
             <label className="col-span-2 flex items-center gap-2">
+              <span className="w-20">الوضع</span>
+              <select className="flex-1 h-9 rounded-md border bg-background px-2" value={kp.mode || "direct"}
+                onChange={(e) => setKp({ ...kp, mode: e.target.value })} data-testid="kp-mode">
+                <option value="direct">مباشر — الخادم يرسل للطابعة (نفس الشبكة فقط)</option>
+                <option value="agent">وكيل محلي — برنامج صغير داخل شبكة المطعم (موصى به)</option>
+              </select>
+            </label>
+            <label className="col-span-2 flex items-center gap-2">
               <span className="w-20">عنوان IP</span>
               <input dir="ltr" className="flex-1 h-9 rounded-md border bg-background px-2" placeholder="192.168.1.50"
                 value={kp.host} onChange={(e) => setKp({ ...kp, host: e.target.value })} data-testid="kp-host" />
@@ -377,6 +400,24 @@ export default function KitchenDisplayPage() {
                 value={kp.copies} onChange={(e) => setKp({ ...kp, copies: Math.min(3, Math.max(1, parseInt(e.target.value) || 1)) })} data-testid="kp-copies" />
             </label>
           </div>
+          {(kp.mode || "direct") === "agent" && (
+            <div className="rounded-md border bg-muted/40 p-2 text-xs space-y-1" data-testid="kp-agent-status">
+              <div className="flex items-center gap-2">
+                <span className={`inline-block w-2 h-2 rounded-full ${kpAgent?.agent_online ? "bg-green-500" : "bg-red-500"}`} />
+                {kpAgent?.agent_online ? "الوكيل متصل — الطباعة جاهزة" : "الوكيل غير متصل — شغّل برنامج الوكيل داخل شبكة المطعم"}
+                <Button size="sm" variant="ghost" className="h-6 px-2" onClick={fetchKpStatus} data-testid="kp-agent-refresh">↻</Button>
+              </div>
+              {kpAgent && (
+                <div className="flex items-center gap-3 text-muted-foreground">
+                  <span>بالانتظار: {kpAgent.pending ?? 0}</span>
+                  <span>فاشلة: {kpAgent.failed ?? 0}</span>
+                  {(kpAgent.failed ?? 0) > 0 && (
+                    <Button size="sm" variant="outline" className="h-6 px-2" onClick={retryFailedKp} disabled={kpBusy} data-testid="kp-retry-failed">إعادة الفاشلة</Button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
           <div className="flex gap-2 pt-1">
             <Button size="sm" onClick={saveKp} disabled={kpBusy} data-testid="kp-save">حفظ</Button>
             <Button size="sm" variant="outline" onClick={testKp} disabled={kpBusy} data-testid="kp-test">طباعة تجريبية</Button>

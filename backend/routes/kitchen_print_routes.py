@@ -20,6 +20,8 @@ from services.escpos import (
 def validate_kitchen_printer(data: dict) -> list:
     """Pure validation — returns a list of error codes (empty = valid)."""
     errors = []
+    if (data.get("mode") or "direct") not in ("direct", "agent"):  # p623
+        errors.append("bad_mode")
     if data.get("enabled") and not (data.get("host") or "").strip():
         errors.append("host_required")
     port = data.get("port", DEFAULT_PORT)
@@ -47,6 +49,7 @@ def validate_kitchen_printer(data: dict) -> list:
 
 
 _DEFAULT_KP = {
+    "mode": "direct",  # p623
     "enabled": False,
     "host": "",
     "port": DEFAULT_PORT,
@@ -67,6 +70,7 @@ class KitchenPrinterIn(BaseModel):
     width: int = DEFAULT_WIDTH
     copies: int = Field(default=1, ge=1, le=3)
     store_name: str = ""
+    mode: str = "direct"  # p623: direct (server→printer) | agent (LAN agent polls)
 
 
 def create_kitchen_print_routes(db, get_current_user, get_tenant_admin) -> dict:
@@ -105,6 +109,91 @@ def create_kitchen_print_routes(db, get_current_user, get_tenant_admin) -> dict:
         except Exception as e:  # noqa: BLE001
             raise HTTPException(status_code=502, detail=f"تعذّر الوصول للطابعة: {str(e)[:200]}")
         return {"ok": True}
+
+    # ── p623: LAN print agent (الطابعة على شبكة المطعم المحلية) ──
+    @router.get("/agent/jobs")
+    async def agent_poll_jobs(limit: int = 5, user: dict = Depends(get_current_user)):
+        """يسحب الوكيل التذاكر المعلّقة. التسليم lease لـ90 ثانية: إن لم يؤكّد
+        الوكيل الطباعة يعود الطلب pending تلقائيًا."""
+        from datetime import datetime, timezone, timedelta
+        now = datetime.now(timezone.utc)
+        stale = (now - timedelta(seconds=90)).isoformat()
+        limit = max(1, min(int(limit or 5), 20))
+        jobs = []
+        cursor = db.print_jobs.find({
+            "role": "kitchen",
+            "$or": [
+                {"status": "pending"},
+                {"status": "delivered", "delivered_at": {"$lt": stale}},
+            ],
+        }, {"_id": 0}).sort("created_at", 1).limit(limit)
+        async for j in cursor:
+            await db.print_jobs.update_one(
+                {"id": j["id"], "status": j["status"]},
+                {"$set": {"status": "delivered", "delivered_at": now.isoformat()},
+                 "$inc": {"attempts": 1}},
+            )
+            j["status"] = "delivered"
+            jobs.append(j)
+        # heartbeat — تعرضه الواجهة كـ«الوكيل متصل»
+        await db.printer_settings.update_one(
+            {"id": "default"},
+            {"$set": {"kitchen_printer.agent_last_seen": now.isoformat()}},
+            upsert=True,
+        )
+        return {"jobs": jobs}
+
+    @router.post("/agent/jobs/{job_id}/ack")
+    async def agent_ack_job(job_id: str, body: dict, user: dict = Depends(get_current_user)):
+        from datetime import datetime, timezone
+        ok = bool((body or {}).get("ok"))
+        err = str((body or {}).get("error") or "")[:300] or None
+        r = await db.print_jobs.update_one(
+            {"id": job_id},
+            {"$set": {
+                "status": "printed" if ok else "failed",
+                "printed_at": datetime.now(timezone.utc).isoformat(),
+                "error": err,
+            }},
+        )
+        if r.matched_count == 0:
+            raise HTTPException(status_code=404, detail="job not found")
+        try:
+            await db.print_logs.insert_one({
+                "type": "kitchen_ticket_agent_ack",
+                "job_id": job_id,
+                "ok": ok,
+                "error": err,
+                "at": datetime.now(timezone.utc),
+            })
+        except Exception:  # noqa: BLE001
+            pass
+        return {"ok": True}
+
+    @router.get("/agent/status")
+    async def agent_status(user: dict = Depends(get_current_user)):
+        """للواجهة: آخر ظهور للوكيل + عدّادات الطلبات."""
+        from datetime import datetime, timezone, timedelta
+        doc = await db.printer_settings.find_one({"id": "default"}, {"_id": 0}) or {}
+        kp = {**_DEFAULT_KP, **(doc.get("kitchen_printer") or {})}
+        last = kp.get("agent_last_seen")
+        online = False
+        if last:
+            try:
+                online = (datetime.now(timezone.utc) - datetime.fromisoformat(last.replace("Z", "+00:00"))) < timedelta(seconds=30)
+            except Exception:  # noqa: BLE001
+                online = False
+        pending = await db.print_jobs.count_documents({"role": "kitchen", "status": "pending"})
+        failed = await db.print_jobs.count_documents({"role": "kitchen", "status": "failed"})
+        return {"agent_online": online, "agent_last_seen": last, "pending": pending, "failed": failed}
+
+    @router.post("/agent/retry-failed")
+    async def agent_retry_failed(user: dict = Depends(get_current_user)):
+        r = await db.print_jobs.update_many(
+            {"role": "kitchen", "status": "failed"},
+            {"$set": {"status": "pending", "delivered_at": None, "error": None}},
+        )
+        return {"requeued": r.modified_count}
 
     @router.post("/ticket/{order_id}")
     async def fire_ticket(order_id: str, user: dict = Depends(get_current_user)):

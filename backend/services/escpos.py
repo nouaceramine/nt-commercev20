@@ -78,6 +78,10 @@ def build_kot_escpos(order: dict, store_name: str = "", encoding: str = "cp1256"
         for mod in it.get("modifiers") or []:
             if isinstance(mod, dict) and mod.get("name"):
                 parts.append(line(f"   + {_clip(str(mod['name']), width - 5)}"))
+        for rem in it.get("removed_ingredients") or []:  # p623: «بدون» على التذكرة
+            rn = rem.get("name_ar") or rem.get("name") if isinstance(rem, dict) else str(rem)
+            if rn:
+                parts.append(line(f"   - بدون {_clip(str(rn), width - 9)}"))
         if it.get("note"):
             parts.append(line(f"   ! {_clip(str(it['note']), width - 5)}"))
 
@@ -112,6 +116,41 @@ def send_escpos(host: str, port: int, payload: bytes, timeout: float = 5.0) -> N
         sock.sendall(payload)
 
 
+def _jsonable(obj):
+    """Kitchen order docs carry datetimes — jobs must be plain JSON."""
+    if isinstance(obj, datetime):
+        return obj.isoformat()
+    if isinstance(obj, dict):
+        return {k: _jsonable(v) for k, v in obj.items() if k != "_id"}
+    if isinstance(obj, list):
+        return [_jsonable(v) for v in obj]
+    return obj
+
+
+async def enqueue_kitchen_ticket(db, order: dict, trigger: str = "auto") -> dict:
+    """p623: queue a KOT for the LAN print agent (cloud server cannot reach
+    the restaurant's private 192.168.x.x printer). The agent polls
+    /kitchen-print/agent/jobs, prints, and ACKs."""
+    import uuid as _uuid
+    job = {
+        "id": "pj_" + _uuid.uuid4().hex[:16],
+        "role": "kitchen",
+        "kind": "kot",
+        "order_id": order.get("id"),
+        "order_code": order.get("code"),
+        "payload": _jsonable(order),
+        "status": "pending",          # pending → delivered → printed | failed
+        "trigger": trigger,
+        "attempts": 0,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "delivered_at": None,
+        "printed_at": None,
+        "error": None,
+    }
+    await db.print_jobs.insert_one(job)
+    return {"ok": True, "error": None, "sent": True, "queued": True, "job_id": job["id"]}
+
+
 async def fire_kitchen_ticket(db, order: dict, trigger: str = "auto") -> dict:
     """Send a KOT for `order` to the configured kitchen printer. Never raises.
 
@@ -123,6 +162,24 @@ async def fire_kitchen_ticket(db, order: dict, trigger: str = "auto") -> dict:
         kp = settings.get("kitchen_printer") or {}
         if not kp.get("enabled") or not kp.get("host"):
             return {"ok": False, "error": "kitchen printer not configured", "sent": False}
+        # p623: agent mode — the printer sits on the restaurant LAN; queue the
+        # ticket for the local print agent instead of dialing it from here.
+        if (kp.get("mode") or "direct") == "agent":
+            result = await enqueue_kitchen_ticket(db, order, trigger=trigger)
+            try:
+                await db.print_logs.insert_one({
+                    "type": "kitchen_ticket",
+                    "order_id": order.get("id"),
+                    "order_code": order.get("code"),
+                    "trigger": trigger,
+                    "mode": "agent",
+                    "ok": True,
+                    "error": None,
+                    "at": datetime.now(timezone.utc),
+                })
+            except Exception:  # noqa: BLE001
+                pass
+            return result
         payload = build_kot_escpos(
             order,
             store_name=kp.get("store_name") or settings.get("store_name") or "",
