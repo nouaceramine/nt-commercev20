@@ -14,6 +14,12 @@ from utils.money import sanitize_finite_tree  # p580-001
 # p580-002: fail-closed detail for legacy-poisoned money documents
 NON_FINITE_DOC_DETAIL = ("السجل يحمل قيماً مالية غير منتهية (بيانات موروثة تالفة) — "
                          "أوقفنا العملية لمنع انتشار التلف؛ راجع الدعم لإصلاح البيانات")
+# P631-003: same doctrine for poisoned PRODUCT money/stock fields
+NON_FINITE_PRODUCT_DETAIL = ("المنتج يحمل قيمة مخزون أو سعر تالفة (بيانات موروثة) — "
+                             "أوقفنا العملية لمنع انتشار التلف؛ راجع الدعم لإصلاح البيانات")
+# P631-006: same doctrine for poisoned payment-method fields
+POISONED_METHOD_DETAIL = ("وسيلة الدفع في السجل تالفة (قيمة موروثة غير نصية) — "
+                          "أوقفنا العملية لمنع تحويل المال إلى صندوق خاطئ؛ راجع الدعم")
 
 
 def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tenant) -> dict:
@@ -44,9 +50,28 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
 
     def _doc_money_finite(doc: dict) -> bool:
         pays = doc.get("payments") or []
+        if any(not isinstance(x, dict) for x in pays):
+            # P631-006: a non-dict legacy payment entry crashed the reversal
+            # with a bare AttributeError (500 deadlock, proven on staging).
+            return False
         return _finite_money(
             doc.get("total"), doc.get("paid_amount"), doc.get("remaining"),
             *[x.get("amount") for x in pays if isinstance(x, dict)])
+
+    def _doc_methods_sane(doc: dict) -> bool:
+        # P631-006: a legacy poisoned payment_method / payments[].method
+        # (dict like {"$ne": ""}) matched an ARBITRARY cash box via operator
+        # injection and debited it on the update path (proven: cash -50),
+        # and wedged reopen/delete with an unhashable TypeError (500).
+        def _ok(v):
+            return isinstance(v, str) and 0 < len(v) <= 40
+        pm = doc.get("payment_method")
+        if pm is not None and not _ok(pm):
+            return False
+        for p in doc.get("payments") or []:
+            if isinstance(p, dict) and p.get("method") is not None and not _ok(p.get("method")):
+                return False
+        return True
 
     class PurchasePaymentCreate(BaseModel):
         # p620: دفعة دلتا على فاتورة — المدير يسجّل ما يسلّمه للمورد الآن من الصندوق الذي يختاره
@@ -80,7 +105,14 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
         if rp_f is not None and not math.isfinite(rp_f):
             rp_f = None
         if rp_f is not None and rp_f > 0:
-            old_rp = float(product.get("retail_price") or 0)
+            # P631-003: a legacy TEXT retail price crashed here with a bare
+            # ValueError — the same persistent 500 deadlock on confirm.
+            try:
+                old_rp = float(product.get("retail_price") or 0)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=409, detail=NON_FINITE_PRODUCT_DETAIL)
+            if not math.isfinite(old_rp):
+                raise HTTPException(status_code=409, detail=NON_FINITE_PRODUCT_DETAIL)
             new_rp = rp_f
             if new_rp != old_rp:
                 await db.products.update_one(
@@ -166,10 +198,24 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
             product = await db.products.find_one({"id": pid}, session=session)
             if not product:
                 raise HTTPException(status_code=404, detail=f"المنتج المرتبط بالشراء غير موجود: {pid}")
-            old_quantity = float(product.get("quantity", 0) or 0)
+            # P631-003: a legacy TEXT/NaN product quantity crashed the
+            # confirm with a bare ValueError AFTER the claim — a persistent
+            # 500 deadlock (proven on staging). Fail closed BEFORE any write.
+            try:
+                old_quantity = float(product.get("quantity", 0) or 0)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=409, detail=NON_FINITE_PRODUCT_DETAIL)
+            if not math.isfinite(old_quantity):
+                raise HTTPException(status_code=409, detail=NON_FINITE_PRODUCT_DETAIL)
             updates = {"$inc": {"quantity": sign * qty}}
             sync_item_price = sync_prices and item.get("update_product_prices") is not False
-            old_pp = float(product.get("purchase_price") or 0)
+            # P631-003: same wall for a poisoned stored purchase price.
+            try:
+                old_pp = float(product.get("purchase_price") or 0)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=409, detail=NON_FINITE_PRODUCT_DETAIL)
+            if not math.isfinite(old_pp):
+                raise HTTPException(status_code=409, detail=NON_FINITE_PRODUCT_DETAIL)
             new_pp = float(item.get("unit_price", 0) or 0)
             if sign > 0 and sync_item_price:
                 updates["$set"] = {"purchase_price": new_pp, "updated_at": now}
@@ -237,6 +283,10 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
     ):
         # Financial activation is separate from stock activation: an
         # unconfirmed draft remains inert, while confirmation activates both.
+        # P631-006: a poisoned legacy payment_method would match an ARBITRARY
+        # cash box (operator injection) — fail closed before any movement.
+        if not _doc_methods_sane(purchase_doc):
+            raise HTTPException(status_code=409, detail=POISONED_METHOD_DETAIL)
         await adjust_supplier_mirror(
             db, purchase_doc["supplier_id"],
             total_purchases=purchase_doc.get("total", 0),
@@ -324,6 +374,12 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
                             "created_at": now, "created_by": admin["name"]
                         }
                         wid = purchase.get("warehouse_id") or ""
+                        if wid and (not isinstance(wid, str) or len(wid) > 120):
+                            # P631-005: a dict warehouse_id ({"$ne": ""}) matched an
+                            # ARBITRARY warehouse (operator injection), stamped its
+                            # name on the invoice and wrote a phantom
+                            # warehouse_stock row (proven on staging: 201 + leak).
+                            raise HTTPException(status_code=400, detail="معرّف المخزن غير صالح")
                         purchase_doc["warehouse_id"] = wid
                         raw_wn = purchase.get("warehouse_name") or ""
                         if not isinstance(raw_wn, str) or len(raw_wn) > 200:
@@ -549,6 +605,9 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
                                 *[it.get("quantity") for it in purchase_doc.get("items", []) if isinstance(it, dict)],
                                 *[it.get("unit_price") for it in purchase_doc.get("items", []) if isinstance(it, dict)]):
                             raise HTTPException(status_code=409, detail=NON_FINITE_DOC_DETAIL)
+                        if not _doc_methods_sane(purchase_doc):
+                            # P631-006: poisoned legacy payment method
+                            raise HTTPException(status_code=409, detail=POISONED_METHOD_DETAIL)
                         await _apply_purchase_stock(
                             purchase_doc.get("items", []), +1, now,
                             ref=purchase_doc.get("invoice_number", ""), admin_name=admin.get("name", ""),
@@ -613,6 +672,10 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
         # reversal — raising aborts the transaction and restores the claim.
         if not _doc_money_finite(purchase_doc):
             raise HTTPException(status_code=409, detail=NON_FINITE_DOC_DETAIL)
+        if not _doc_methods_sane(purchase_doc):
+            # P631-006: poisoned method dict wedged reopen with a TypeError
+            # (500) and could target an arbitrary box — fail closed.
+            raise HTTPException(status_code=409, detail=POISONED_METHOD_DETAIL)
         # p601-001: the p580-002 wall guarded the CONFIRM path's items only —
         # the reversal paths $inc'd raw legacy item quantities into product
         # stock (proven on staging: NaN quantity -> qty=nan, sc=200).
@@ -720,6 +783,10 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
         # phantom debt rewrite (proven on staging: mirror 0 -> nan).
         if not _doc_money_finite(purchase):
             raise HTTPException(status_code=409, detail=NON_FINITE_DOC_DETAIL)
+        if not _doc_methods_sane(purchase):
+            # P631-006: payment_method={"$ne":""} debited an ARBITRARY box on
+            # the adjust path (proven on staging: cash -50, 200 OK).
+            raise HTTPException(status_code=409, detail=POISONED_METHOD_DETAIL)
         now = datetime.now(timezone.utc).isoformat()
         update_dict = {"updated_at": now, "updated_by": admin["name"]}
         old_paid = float(purchase.get("paid_amount", 0) or 0)
@@ -918,6 +985,9 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
         # was already deleted (proven on staging: qty=nan, doc gone).
         if not _finite_money(*[it.get("quantity") for it in purchase.get("items", []) if isinstance(it, dict)]):
             raise HTTPException(status_code=409, detail=NON_FINITE_DOC_DETAIL)
+        if not _doc_methods_sane(purchase):
+            # P631-006: same poisoned-method wall on the delete reversal.
+            raise HTTPException(status_code=409, detail=POISONED_METHOD_DETAIL)
         now = datetime.now(timezone.utc).isoformat()
         financial_active = purchase.get("financial_status") == "active" or (
             "financial_status" not in purchase and purchase.get("stock_status", "confirmed") == "confirmed"

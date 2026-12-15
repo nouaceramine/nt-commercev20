@@ -50,6 +50,10 @@ def create_supplier_tracking_routes(db, get_current_user, get_tenant_admin) -> d
         # poisoned total_amount → on receive the NaN $inc would poison product
         # stock; a non-numeric string ("abc") raised ValueError → 500.
         for it in items:
+            if not isinstance(it, dict):
+                # P631-004: a raw non-dict entry (the update path accepts a raw
+                # dict body) crashed with a bare AttributeError (500, proven).
+                raise HTTPException(status_code=400, detail="بنود الطلبية غير صالحة")
             try:
                 qty = float(it.get("quantity", 0) or 0)
                 price = float(it.get("unit_price", 0) or 0)
@@ -211,6 +215,14 @@ def create_supplier_tracking_routes(db, get_current_user, get_tenant_admin) -> d
             raise HTTPException(status_code=400, detail="الملاحظة أطول من الحد المسموح (1000)")
         if isinstance(updates.get("items"), list) and len(updates["items"]) > 500:
             raise HTTPException(status_code=400, detail="عدد البنود يتجاوز الحد المسموح (500)")
+        if "items" in updates and not isinstance(updates["items"], list):
+            # P631-004: a dict body ({"quantity": 1}) iterated its KEYS into
+            # _validate_items and crashed with a bare AttributeError (500).
+            raise HTTPException(status_code=400, detail="بنود الطلبية يجب أن تكون قائمة")
+        if "notes" in updates and not isinstance(updates["notes"], str):
+            # P631-008: an object notes ({"خام": 1}) was stored verbatim — a
+            # silent type confusion in the whitelist (proven on staging).
+            raise HTTPException(status_code=400, detail="الملاحظة يجب أن تكون نصاً")
         new_status = updates.get("status")
         if new_status and new_status != current.get("status"):
             if new_status not in ORDER_FLOW:

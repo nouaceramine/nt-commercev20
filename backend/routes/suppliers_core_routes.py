@@ -117,7 +117,10 @@ def create_suppliers_routes(db, get_current_user, get_tenant_admin, require_tena
         return sanitize_finite_tree(updated)  # p580-001
 
     @router.post("/{supplier_id}/advance-payment")
-    async def add_supplier_advance_payment(supplier_id: str, payment: SupplierAdvancePayment, user: dict = Depends(require_permission("suppliers.view"))):
+    async def add_supplier_advance_payment(supplier_id: str, payment: SupplierAdvancePayment, user: dict = Depends(require_permission("suppliers.edit"))):
+    # P631-007: the advance DEBITS a cash box — it ran on suppliers.view (a
+    # READ permission), so a view-only seller moved real money (proven on
+    # staging: 200, cash -75). p492 parity doctrine: money writes need edit.
         supplier = await db.suppliers.find_one({"id": supplier_id})
         if not supplier:
             raise HTTPException(status_code=404, detail="Supplier not found")
@@ -125,8 +128,14 @@ def create_suppliers_routes(db, get_current_user, get_tenant_admin, require_tena
         # box, stored the row, then 500'd AFTER COMMIT (the reported
         # new_advance_balance was NaN). Fail closed BEFORE any mutation.
         _raw_adv = supplier.get("advance_balance")
-        if isinstance(_raw_adv, float) and not math.isfinite(_raw_adv):
-            raise HTTPException(status_code=409, detail="رصيد الدفعات المسبقة تالف (قيمة غير منتهية موروثة) — راجع الدعم لإصلاح البيانات")
+        if _raw_adv is not None and (
+                isinstance(_raw_adv, bool)
+                or not isinstance(_raw_adv, (int, float))
+                or not math.isfinite(_raw_adv)):
+            # P631-002: a TEXT legacy advance_balance crashed the $inc with a
+            # bare Mongo error AFTER the box was debited inside the retry loop
+            # (500 — same production-observed class as the text balance, P628).
+            raise HTTPException(status_code=409, detail="رصيد الدفعات المسبقة تالف (قيمة موروثة غير رقمية أو غير منتهية) — راجع الدعم لإصلاح البيانات")
         amount = round(float(payment.amount or 0), 2)
         if amount <= 0:
             raise HTTPException(status_code=400, detail="المبلغ يجب أن يكون أكبر من صفر")

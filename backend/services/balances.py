@@ -7,6 +7,7 @@ suppliers.total_purchases are stored mirrors kept in sync via the adjust_*
 helpers below. All call sites were rewired here without changing any update
 semantics (same $inc ops, same fields, same values).
 """
+import math
 from typing import Optional
 
 from fastapi import HTTPException
@@ -66,14 +67,50 @@ async def adjust_supplier_mirror(db, supplier_id: str, *,
                                  balance: Optional[float] = None,
                                  total_purchases: Optional[float] = None,
                                  session=None):
-    """$inc the stored supplier mirror fields. None = leave field untouched."""
+    """$inc the stored supplier mirror fields. None = leave field untouched.
+
+    P631-001: fail-closed chokepoint. A legacy TEXT/NaN mirror field
+    (production-observed: `$inc` on a text suppliers.balance) aborted EVERY
+    money path with a bare Mongo error (500) — create/confirm/update/delta/
+    reopen/delete all wedged on one poisoned document (proven on staging:
+    500 x6 with zero effect). Verify the targeted stored fields are numeric
+    and finite BEFORE the write; poison -> 409 with a clear detail, the
+    invoice/box untouched.
+    """
     inc = {}
     if balance is not None:
         inc["balance"] = balance
     if total_purchases is not None:
         inc["total_purchases"] = total_purchases
-    if inc:
-        await db.suppliers.update_one({"id": supplier_id}, {"$inc": inc}, session=session)
+    if not inc:
+        return
+    for _delta in inc.values():
+        try:
+            _d = float(_delta)
+        except (TypeError, ValueError):
+            raise HTTPException(
+                status_code=409,
+                detail="قيمة تسوية غير صالحة على مرآة المورد — أوقفنا العملية")
+        if not math.isfinite(_d):
+            raise HTTPException(
+                status_code=409,
+                detail="قيمة تسوية غير منتهية على مرآة المورد — أوقفنا العملية")
+    doc = await db.suppliers.find_one(
+        {"id": supplier_id}, {"_id": 0, **{k: 1 for k in inc}}, session=session)
+    if doc is None:
+        return  # preserve the legacy no-op on a missing supplier
+    for _field in inc:
+        _stored = doc.get(_field)
+        if _stored is None:
+            continue  # $inc creates a missing field — sound
+        if (isinstance(_stored, bool)
+                or not isinstance(_stored, (int, float))
+                or not math.isfinite(_stored)):
+            raise HTTPException(
+                status_code=409,
+                detail="رصيد المورد تالف (قيمة موروثة غير رقمية أو غير منتهية) — "
+                       "أوقفنا العملية لمنع انتشار التلف؛ راجع الدعم لإصلاح البيانات")
+    await db.suppliers.update_one({"id": supplier_id}, {"$inc": inc}, session=session)
 
 
 async def allocate_customer_payment(db, customer_id: str, amount: float, method: str = None, session=None):

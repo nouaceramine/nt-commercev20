@@ -84,13 +84,17 @@ def create_suppliers_routes(db, get_current_user):
         if not supplier:
             raise HTTPException(status_code=404, detail="المورد غير موجود")
         _raw_adv = supplier.get("advance_balance")
-        if isinstance(_raw_adv, float) and not math.isfinite(_raw_adv):
+        if _raw_adv is not None and (
+                isinstance(_raw_adv, bool)
+                or not isinstance(_raw_adv, (int, float))
+                or not math.isfinite(_raw_adv)):
             # p580-002: `advance > 0` is FALSE for NaN — a poisoned advance
             # balance silently bypassed the delete guard (proven on staging:
-            # 200, supplier gone).
+            # 200, supplier gone). P631-002: a TEXT value crashed float() with
+            # a bare ValueError (500) — the numeric-type wall covers both.
             raise HTTPException(
                 status_code=409,
-                detail="رصيد الدفعات المسبقة تالف (قيمة غير منتهية موروثة) — راجع الدعم لإصلاح البيانات",
+                detail="رصيد الدفعات المسبقة تالف (قيمة موروثة غير رقمية أو غير منتهية) — راجع الدعم لإصلاح البيانات",
             )
         advance = float(_raw_adv or 0)
         if advance > 0:
@@ -103,10 +107,15 @@ def create_suppliers_routes(db, get_current_user):
         # deleted 200 and the debt evaporated (P563 doctrine); NaN bypassed
         # the comparison entirely (P580-002 doctrine: fail closed).
         _raw_bal = supplier.get("balance")
-        if isinstance(_raw_bal, float) and not math.isfinite(_raw_bal):
+        if _raw_bal is not None and (
+                isinstance(_raw_bal, bool)
+                or not isinstance(_raw_bal, (int, float))
+                or not math.isfinite(_raw_bal)):
+            # P631-002: TEXT balance — float("نص") raised a bare ValueError
+            # (500) in the guard below. Fail closed instead.
             raise HTTPException(
                 status_code=409,
-                detail="رصيد المورد تالف (قيمة غير منتهية موروثة) — راجع الدعم لإصلاح البيانات",
+                detail="رصيد المورد تالف (قيمة موروثة غير رقمية أو غير منتهية) — راجع الدعم لإصلاح البيانات",
             )
         if abs(float(_raw_bal or 0)) > 0.005:
             raise HTTPException(
