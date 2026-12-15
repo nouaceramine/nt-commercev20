@@ -18,6 +18,13 @@ def create_customer_debts_routes(db, get_current_user, get_tenant_admin, require
     # p494c: the debt book (summary/export) is the same data as GET /debts —
     # it must sit behind the same debts.view permission, not bare require_tenant
     _require_debts_view = create_permission_checker(db, get_current_user)("debts.view")
+    # P632-003/004: the two settlement endpoints move REAL money in/out of
+    # cash boxes — they must enforce the SAME debts.collect permission their
+    # twin (/debts/{id}/pay, virtual and manual) already requires. Bare
+    # require_tenant let a customers.view-only user collect cash and a
+    # suppliers.view-only user pay a supplier (both probe-measured: 200, box
+    # moved) — the p492 parity doctrine (P631-007 precedent).
+    _require_debts_collect = create_permission_checker(db, get_current_user)("debts.collect")
     router = APIRouter(tags=["customer-debts"])
 
     class CustomerDebtPayment(BaseModel):
@@ -61,7 +68,7 @@ def create_customer_debts_routes(db, get_current_user, get_tenant_admin, require
         return {"customer_id": customer_id, "customer_name": customer.get("name", ""), "total_debt": total_debt, "unpaid_sales": sales, "payment_history": payments}
 
     @router.post("/customers/{customer_id}/debt/pay")
-    async def pay_customer_debt(customer_id: str, payment: CustomerDebtPayment, user: dict = Depends(require_tenant)):
+    async def pay_customer_debt(customer_id: str, payment: CustomerDebtPayment, user: dict = Depends(_require_debts_collect)):
         customer = await db.customers.find_one({"id": customer_id})
         if not customer:
             raise HTTPException(status_code=404, detail="Customer not found")
@@ -132,7 +139,7 @@ def create_customer_debts_routes(db, get_current_user, get_tenant_admin, require
         return {"success": True, "payment_applied": actual_payment, "remaining_from_payment": remaining_payment, "sales_updated": sales_updated, "session_id": session_id, "session_attached": bool(session_id)}  # p216
 
     @router.post("/supplier-debts/pay")
-    async def pay_supplier_debt(payment: SupplierDebtPayment, user: dict = Depends(require_tenant)):
+    async def pay_supplier_debt(payment: SupplierDebtPayment, user: dict = Depends(_require_debts_collect)):
         # p195: atomic settlement — allocation + mirror + box movement + outbox event commit/abort together
         from config.database import client as _client, main_db as _main_db
         from services.outbox import outbox_write

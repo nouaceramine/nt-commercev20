@@ -694,11 +694,14 @@ def create_repair_routes(db, get_current_user, get_tenant_admin, main_db=None) -
                         await db.sales.insert_one(sale_doc, session=_tx)
 
                         if customer_id:
-                            await db.customers.update_one(
-                                {"id": customer_id},
-                                {"$inc": {"total_purchases": total, "balance": remaining, "total_debt": remaining}},
-                                session=_tx,
-                            )
+                            # P632-002: through the guarded chokepoint —
+                            # poisoned mirror => 409, the transaction aborts
+                            # (probe: bare 500 with the sale rolled back).
+                            from services.balances import adjust_customer_mirror
+                            await adjust_customer_mirror(
+                                db, customer_id,
+                                total_purchases=total, balance=remaining,
+                                total_debt=remaining, session=_tx)
 
                         if paid_amount > 0:
                             await db.cash_boxes.update_one(

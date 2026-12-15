@@ -499,11 +499,14 @@ def create_rental_routes(db, get_current_user, get_tenant_admin, require_tenant)
 
                             # unpaid remainder becomes a customer debt (mirror + journal 411/701)
                             if remaining > 0 and c.get("customer_id"):
-                                await db.customers.update_one(
-                                    {"id": c["customer_id"]},
-                                    {"$inc": {"balance": remaining, "total_debt": remaining}},
-                                    session=_tx,
-                                )
+                                # P632-002: through the guarded chokepoint —
+                                # poisoned mirror => 409, the transaction and
+                                # the close claim abort (probe: bare 500).
+                                from services.balances import adjust_customer_mirror
+                                await adjust_customer_mirror(
+                                    db, c["customer_id"],
+                                    balance=remaining, total_debt=remaining,
+                                    session=_tx)
                                 await outbox_write(
                                     _main_db, "rental.close_billed",
                                     {"payment_id": contract_id + "-close", "contract_id": contract_id,

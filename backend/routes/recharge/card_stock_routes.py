@@ -414,10 +414,13 @@ def build_card_stock_router(db, main_db=None, require_tenant=None, get_tenant_ad
                 await tag_customer_source(db, SOURCE_RECHARGE, customer_id=payload.customer_id)
 
             if is_credit:
-                await db.customers.update_one(
-                    {"id": payload.customer_id},
-                    {"$inc": {"total_purchases": total, "balance": total, "total_debt": total}},
-                )
+                # P632-002: through the guarded chokepoint — a poisoned legacy
+                # mirror now fails CLOSED (409 + rollback below) instead of a
+                # bare $inc 500 (probe-measured).
+                from services.balances import adjust_customer_mirror
+                await adjust_customer_mirror(
+                    db, payload.customer_id,
+                    total_purchases=total, balance=total, total_debt=total)
             else:
                 await db.cash_boxes.update_one(
                     {"id": payload.payment_method},
@@ -470,6 +473,11 @@ def build_card_stock_router(db, main_db=None, require_tenant=None, get_tenant_ad
                 await db.card_stock.update_one({"id": payload.card_id}, {"$inc": {"quantity": qty}})
             except Exception:
                 logger.exception("card sale rollback (stock) failed for %s", payload.card_id)
+            if isinstance(e, HTTPException):
+                # P632-002: the rollback above already ran (sale deleted,
+                # stock restored — the mirror was never touched on a guard
+                # 409); surface the fail-closed status unchanged.
+                raise
             logger.exception("card sale failed: %s", e)
             raise HTTPException(status_code=500, detail="فشل تسجيل بيع البطاقة") from e
 

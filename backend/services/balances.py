@@ -51,7 +51,19 @@ async def adjust_customer_mirror(db, customer_id: str, *,
                                  total_debt: Optional[float] = None,
                                  total_purchases: Optional[float] = None,
                                  session=None):
-    """$inc the stored customer mirror fields. None = leave field untouched."""
+    """$inc the stored customer mirror fields. None = leave field untouched.
+
+    P632-001: fail-closed chokepoint — the customer twin of P631-001. A legacy
+    TEXT/NaN/bool mirror field aborted EVERY money path through here with a
+    bare Mongo error (500): debt collection (both route shapes), virt-debt
+    pay, sale additional payment, sale reassignment (proven on staging: 500 x5
+    with zero effect). Worse, $inc on a stored NaN does NOT error — it
+    committed the whole settlement (sale settled, cash collected, payment row
+    written) while the mirror stayed NaN: silent corruption with a 200
+    (probe-measured). Verify the targeted stored fields are numeric and finite
+    BEFORE the write; poison -> 409 with a clear detail, the transaction
+    aborts, nothing moves.
+    """
     inc = {}
     if balance is not None:
         inc["balance"] = balance
@@ -59,8 +71,35 @@ async def adjust_customer_mirror(db, customer_id: str, *,
         inc["total_debt"] = total_debt
     if total_purchases is not None:
         inc["total_purchases"] = total_purchases
-    if inc:
-        await db.customers.update_one({"id": customer_id}, {"$inc": inc}, session=session)
+    if not inc:
+        return
+    for _delta in inc.values():
+        try:
+            _d = float(_delta)
+        except (TypeError, ValueError):
+            raise HTTPException(
+                status_code=409,
+                detail="قيمة تسوية غير صالحة على مرآة الزبون — أوقفنا العملية")
+        if not math.isfinite(_d):
+            raise HTTPException(
+                status_code=409,
+                detail="قيمة تسوية غير منتهية على مرآة الزبون — أوقفنا العملية")
+    doc = await db.customers.find_one(
+        {"id": customer_id}, {"_id": 0, **{k: 1 for k in inc}}, session=session)
+    if doc is None:
+        return  # preserve the legacy no-op on a missing customer
+    for _field in inc:
+        _stored = doc.get(_field)
+        if _stored is None:
+            continue  # $inc creates a missing field — sound
+        if (isinstance(_stored, bool)
+                or not isinstance(_stored, (int, float))
+                or not math.isfinite(_stored)):
+            raise HTTPException(
+                status_code=409,
+                detail="رصيد الزبون تالف (قيمة موروثة غير رقمية أو غير منتهية) — "
+                       "أوقفنا العملية لمنع انتشار التلف؛ راجع الدعم لإصلاح البيانات")
+    await db.customers.update_one({"id": customer_id}, {"$inc": inc}, session=session)
 
 
 async def adjust_supplier_mirror(db, supplier_id: str, *,

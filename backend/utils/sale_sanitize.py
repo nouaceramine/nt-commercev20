@@ -39,9 +39,28 @@ GIFT_CARD_NUMBER_FIELDS = ("balance", "initial_balance")
 def _clamp_fields(doc, fields):
     if isinstance(doc, dict):
         for key in fields:
-            v = doc.get(key)
-            if isinstance(v, float) and not math.isfinite(v):
-                doc[key] = 0
+            if key not in doc:
+                continue
+            v = doc[key]
+            if v is None:
+                continue  # keep the response shape unchanged
+            if isinstance(v, bool):
+                doc[key] = 0  # P632-005: bool poison on a numeric field
+                continue
+            if isinstance(v, (int, float)):
+                if isinstance(v, float) and not math.isfinite(v):
+                    doc[key] = 0
+                continue
+            # P632-005: the float-only clamp let TEXT poison through verbatim
+            # (a legacy text balance reached GET /api/customers as-is —
+            # probe-measured). Convert like finite_or_zero ("120.5" -> 120.5)
+            # or clamp ("موروث-نصي" -> 0) so read surfaces never leak text
+            # where the UI expects a number (P581 display doctrine).
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                f = None
+            doc[key] = f if (f is not None and math.isfinite(f)) else 0
     return doc
 
 

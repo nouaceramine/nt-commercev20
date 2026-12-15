@@ -574,10 +574,14 @@ def create_digital_panel_routes(db, main_db, require_tenant, get_tenant_admin) -
                 await tag_customer_source(db, SOURCE_DIGITAL, customer_id=doc["customer_id"])
             if is_debt and doc.get("customer_id"):
                 # mirror debt on the customer record (reseller debt lives in the reseller ledger)
-                await db.customers.update_one(
-                    {"id": doc["customer_id"]},
-                    {"$inc": {"total_purchases": doc["price"], "balance": doc["price"], "total_debt": doc["price"]}},
-                )
+                # P632-002: through the guarded chokepoint — the p165 handler
+                # used to SWALLOW the bare $inc failure (201 + sale committed
+                # + mirror silently stale — probe-measured divergence).
+                from services.balances import adjust_customer_mirror
+                await adjust_customer_mirror(
+                    db, doc["customer_id"],
+                    total_purchases=doc["price"], balance=doc["price"],
+                    total_debt=doc["price"])
             if not is_debt:
                 # cash sale → money enters the main cash box
                 await db.cash_boxes.update_one(
@@ -600,6 +604,13 @@ def create_digital_panel_routes(db, main_db, require_tenant, get_tenant_admin) -
                 )
             except Exception:
                 pass
+        except HTTPException:
+            # P632-002: the fail-closed mirror guard (409) must SURFACE, not
+            # be swallowed into a silent divergence. Residual (pre-existing):
+            # this route runs without a transaction, so the sale row stays
+            # committed — but the error is now LOUD and the mirror was never
+            # half-moved.
+            raise
         except Exception:
             logger.exception("p165: failed to journal subscription sale %s (subscription itself is saved)", sub_id)
 
