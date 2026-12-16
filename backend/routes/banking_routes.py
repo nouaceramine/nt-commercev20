@@ -13,7 +13,7 @@ import logging
 
 from pymongo.errors import PyMongoError
 
-from utils.money import FINITE_BAND as _FINITE_BAND, finite_or_zero as _fz, sanitize_finite_tree as _sft  # p587
+from utils.money import FINITE_BAND as _FINITE_BAND, sanitize_finite_tree as _sft  # p587 (P641-004: _fz usage superseded by the FINITE_BAND aggregation)
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +21,23 @@ router = APIRouter(prefix="/banking", tags=["Banking"])
 
 # p505: whitelisted movement types - deposit/interest add, the rest subtract.
 _TX_TYPES = {"deposit", "withdrawal", "transfer", "fee", "interest"}
+
+# P641-001/002: money ceiling (P603-005/P624 doctrine — finite is not a
+# cap). Two 1e308 deposits saturated a balance to inf and crashed the
+# strict-JSON response AFTER the commit.
+_MONEY_CEILING = 1e12
+
+
+def _bounded_text(value, label: str, max_len: int):
+    """P641-005: P600-004 doctrine — 100KB payloads used to be stored on
+    bank names and transaction descriptions."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise HTTPException(status_code=400, detail=f"{label} غير صالح")
+    if len(value) > max_len:
+        raise HTTPException(status_code=400, detail=f"{label} طويل جداً")
+    return value
 
 
 class BankAccount(BaseModel):
@@ -60,7 +77,9 @@ def create_banking_routes(db, get_current_user) -> dict:
         """Get all bank accounts"""
         tenant_id = current_user.get("tenant_id")
         query = {"tenant_id": tenant_id} if tenant_id else {}
-        accounts = await db.bank_accounts.find(query, {"_id": 0}).to_list(50)
+        # P641-004: P640-006 parity — 505 real accounts used to return 50
+        # silently (the remaining cap is documented in the wave report)
+        accounts = await db.bank_accounts.find(query, {"_id": 0}).to_list(500)
         return _sft(accounts)  # p587-004: one legacy NaN balance blinded the list
 
     @router.post("/accounts")
@@ -70,8 +89,15 @@ def create_banking_routes(db, get_current_user) -> dict:
     ):
         """Create a new bank account"""
         # p505-002: NaN/inf initial balance used to poison the account forever
-        if not math.isfinite(float(account.initial_balance or 0)):
+        # P641-001: ...and a finite 1e308 opening used to be stored outright
+        if not math.isfinite(float(account.initial_balance or 0)) \
+                or abs(float(account.initial_balance or 0)) > _MONEY_CEILING:
             raise HTTPException(status_code=400, detail="الرصيد الافتتاحي غير صالح")
+        _bounded_text(account.bank_name, "اسم البنك", 200)
+        _bounded_text(account.bank_name_ar, "الاسم العربي", 200)
+        _bounded_text(account.account_number, "رقم الحساب", 100)
+        _bounded_text(account.iban, "IBAN", 100)
+        _bounded_text(account.swift_code, "SWIFT", 50)
         doc = account.model_dump()
         doc["id"] = str(uuid.uuid4())
         doc["tenant_id"] = current_user.get("tenant_id")
@@ -95,6 +121,12 @@ def create_banking_routes(db, get_current_user) -> dict:
         # included) that contradicts the ledger chain. Opening balance is
         # immutable post-create; corrections go through transactions.
         update_data.pop("initial_balance", None)
+        # P641-005: same text bounds as create
+        _bounded_text(account.bank_name, "اسم البنك", 200)
+        _bounded_text(account.bank_name_ar, "الاسم العربي", 200)
+        _bounded_text(account.account_number, "رقم الحساب", 100)
+        _bounded_text(account.iban, "IBAN", 100)
+        _bounded_text(account.swift_code, "SWIFT", 50)
         update_data["updated_at"] = datetime.now(timezone.utc).isoformat()
         result = await db.bank_accounts.update_one(
             {"id": account_id}, {"$set": update_data}
@@ -153,8 +185,13 @@ def create_banking_routes(db, get_current_user) -> dict:
         if tx.type not in _TX_TYPES:
             raise HTTPException(status_code=400, detail="نوع الحركة غير صالح")
         amount = float(tx.amount or 0)
-        if not math.isfinite(amount) or amount <= 0:
+        # P641-002: ceiling — a 1e308 deposit stored, a second saturated the
+        # balance to inf (write-then-crash on the strict-JSON response)
+        if not math.isfinite(amount) or amount <= 0 or amount > _MONEY_CEILING:
             raise HTTPException(status_code=400, detail="المبلغ غير صالح")
+        _bounded_text(tx.description, "الوصف", 1000)
+        _bounded_text(tx.reference, "المرجع", 200)
+        _bounded_text(tx.category, "الفئة", 100)
 
         doc = tx.model_dump()
         doc["amount"] = amount
@@ -179,7 +216,14 @@ def create_banking_routes(db, get_current_user) -> dict:
                             {"id": tx.bank_account_id}, session=_tx)
                         if not account:
                             raise HTTPException(status_code=404, detail="Bank account not found")
-                        new_balance = round(account.get("current_balance", 0) + balance_change, 2)
+                        # P641-003: p587-004 fail-closed doctrine on the WRITE
+                        # path — a legacy NaN balance used to be RE-COMMITTED
+                        # (with the tx row) and then 500 the response; a text
+                        # balance crashed with a bare TypeError 500.
+                        stored = account.get("current_balance", 0)
+                        if not isinstance(stored, (int, float)) or not math.isfinite(stored):
+                            raise HTTPException(status_code=409, detail="رصيد الحساب تالف (قيمة غير منتهية موروثة) — راجع الدعم لإصلاح البيانات")
+                        new_balance = round(stored + balance_change, 2)
                         await db.bank_accounts.update_one(
                             {"id": tx.bank_account_id},
                             {"$set": {"current_balance": new_balance, "updated_at": now}},
@@ -200,11 +244,20 @@ def create_banking_routes(db, get_current_user) -> dict:
         """Get banking overview summary"""
         tenant_id = current_user.get("tenant_id")
         query = {"tenant_id": tenant_id} if tenant_id else {}
-        accounts = await db.bank_accounts.find(query, {"_id": 0}).to_list(50)
-
-        # p587-004: python-sum over RAW balances NaN'd on one legacy doc
-        total_balance = sum(_fz(a.get("current_balance")) for a in accounts)
-        active_accounts = sum(1 for a in accounts if a.get("is_active"))
+        # P641-004: the list stays bounded (500, documented) but the MONEY
+        # totals aggregate over the FULL collection — the first-50 python-sum
+        # silently understated total_balance (505 real accounts -> 5000
+        # instead of 50500). FINITE_BAND keeps legacy poison out (p587-004).
+        accounts = await db.bank_accounts.find(query, {"_id": 0}).to_list(500)
+        agg = await db.bank_accounts.aggregate([
+            {"$match": {**query, "current_balance": _FINITE_BAND}},
+            {"$group": {"_id": None, "total": {"$sum": "$current_balance"},
+                        "n": {"$sum": 1},
+                        "active": {"$sum": {"$cond": ["$is_active", 1, 0]}}}},
+        ]).to_list(1)
+        totals = agg[0] if agg else {"total": 0.0, "n": 0, "active": 0}
+        total_balance = totals["total"] if math.isfinite(totals["total"]) else 0.0
+        active_accounts = totals["active"]
 
         # Get recent transaction stats
         pipeline = [
@@ -220,7 +273,7 @@ def create_banking_routes(db, get_current_user) -> dict:
         tx_summary = {s["_id"]: {"total": s["total"], "count": s["count"]} for s in tx_stats}
 
         return {
-            "total_accounts": len(accounts),
+            "total_accounts": totals["n"],  # P641-004: honest count, not len(capped list)
             "active_accounts": active_accounts,
             "total_balance": round(total_balance, 2),
             "accounts": _sft(accounts),  # p587-004
@@ -239,8 +292,15 @@ def create_banking_routes(db, get_current_user) -> dict:
 
         # p567-004: a NaN statement balance stored a poisoned reconciliation
         # document (BSON nan) and crashed the strict-JSON response with a 500
-        if not math.isfinite(float(req.statement_balance)):
+        if not math.isfinite(float(req.statement_balance)) \
+                or abs(float(req.statement_balance)) > _MONEY_CEILING:
             raise HTTPException(status_code=400, detail="رصيد كشف الحساب غير صالح")
+        # P641-006: p575 ISO-wall doctrine — a garbage statement date used to
+        # be stored verbatim on an official money document
+        try:  # py3.11+ fromisoformat accepts the Z suffix directly
+            datetime.fromisoformat(str(req.statement_date))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="تاريخ كشف الحساب غير صالح")
         system_balance = account.get("current_balance", 0)
         # p587-004: a legacy-poisoned stored balance used to WRITE a NaN
         # reconciliation row and then 500 AFTER the commit — fail closed first

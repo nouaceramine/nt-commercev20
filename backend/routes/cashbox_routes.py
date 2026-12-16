@@ -12,6 +12,10 @@ import uuid
 
 from pymongo.errors import PyMongoError
 
+# P641-007: money ceiling (P603-005/P624 doctrine — finite is not a cap) for
+# the cash-box money surfaces the doctrine never reached.
+_MONEY_CEILING = 1e12
+
 
 def create_cashbox_routes(db, get_current_user, get_tenant_admin, require_tenant, init_cash_boxes) -> dict:
     from utils.permissions import create_permission_checker
@@ -22,7 +26,9 @@ def create_cashbox_routes(db, get_current_user, get_tenant_admin, require_tenant
     async def get_cash_boxes(admin: dict = Depends(require_permission("pos"))):
         from utils.money import sanitize_finite_tree as _sft
         await init_cash_boxes()
-        boxes = await db.cash_boxes.find({}, {"_id": 0}).to_list(100)
+        # P641-010: P640-006 parity — CashManagementPage consumes the plain
+        # list; 106 real boxes used to return 100 silently
+        boxes = await db.cash_boxes.find({}, {"_id": 0}).to_list(500)
         return _sft(boxes)  # p587-007: one legacy NaN balance blinded the page
 
     # ============ p167: custom cash boxes linked to workers ============
@@ -45,8 +51,14 @@ def create_cashbox_routes(db, get_current_user, get_tenant_admin, require_tenant
         name = (body.name or "").strip()
         if not name:
             raise HTTPException(status_code=400, detail="اسم الصندوق مطلوب")
+        # P641-008: P600-004 doctrine — a 100KB name used to be stored 201
+        if len(name) > 200:
+            raise HTTPException(status_code=400, detail="اسم الصندوق طويل جداً")
+        if len(body.name_fr or "") > 200:
+            raise HTTPException(status_code=400, detail="الاسم الفرنسي طويل جداً")
         opening = float(body.opening_balance or 0)
-        if not math.isfinite(opening) or opening < 0:
+        # P641-007: ceiling — a finite 1e308 opening used to be stored
+        if not math.isfinite(opening) or opening < 0 or opening > _MONEY_CEILING:
             raise HTTPException(status_code=400, detail="الرصيد الافتتاحي غير صالح")
         assigned_user_id = _validate_worker_ref(body.assigned_user_id)
         if assigned_user_id:
@@ -116,7 +128,9 @@ def create_cashbox_routes(db, get_current_user, get_tenant_admin, require_tenant
     async def transfer_between_boxes(body: TransferBody, admin: dict = Depends(require_permission("pos"))):
         from_box, to_box = (body.from_box or "").strip(), (body.to_box or "").strip()
         amount = float(body.amount or 0)
-        if not math.isfinite(amount) or amount <= 0:
+        # P641-007: ceiling — a 1e308 transfer from `personal` (no balance
+        # claim on it) committed -1e308/+1e308 plus a 1e308 journal event
+        if not math.isfinite(amount) or amount <= 0 or amount > _MONEY_CEILING:
             raise HTTPException(status_code=400, detail="Amount must be positive")
         if not from_box or not to_box or from_box == to_box:
             raise HTTPException(status_code=400, detail="صناديق التحويل غير صالحة")
@@ -174,13 +188,16 @@ def create_cashbox_routes(db, get_current_user, get_tenant_admin, require_tenant
 
     @router.put("/cash-boxes/{box_id}/adjust")
     async def adjust_cash_box(box_id: str, new_balance: float, reason: str = "تعديل يدوي", admin: dict = Depends(require_permission("pos"))):
-        if not math.isfinite(float(new_balance)):
+        # P641-007: ceiling — adjust used to store a finite 1e308 outright
+        if not math.isfinite(float(new_balance)) or abs(float(new_balance)) > _MONEY_CEILING:
             raise HTTPException(status_code=400, detail="الرصيد الجديد غير صالح")
         # p567-005: p180 restricted negative balances to `personal` (transfers
         # enforce it with a balance-conditioned claim) — adjust bypassed the
         # doctrine and could push ANY box negative.
         if float(new_balance) < 0 and box_id != "personal":
             raise HTTPException(status_code=400, detail="الرصيد لا يمكن أن يكون سالباً")
+        if len(reason or "") > 300:
+            raise HTTPException(status_code=400, detail="السبب طويل جداً")
         reason = (reason or "").strip() or "تعديل يدوي"
         now = datetime.now(timezone.utc).isoformat()
         adjustment_id = str(uuid.uuid4())
@@ -254,7 +271,11 @@ def create_cashbox_routes(db, get_current_user, get_tenant_admin, require_tenant
             try:
                 async with await _client.start_session() as _tx:
                     async with _tx.start_transaction():
-                        boxes = await db.cash_boxes.find({}, {"_id": 0}, session=_tx).to_list(100)
+                        # P641-009: the update_many below zeroes EVERY box
+                        # (no cap) but only the first 100 used to get their
+                        # adjustment row + journal event — boxes beyond 100
+                        # were zeroed with NO audit. Read them all.
+                        boxes = await db.cash_boxes.find({}, {"_id": 0}, session=_tx).to_list(None)
                         await db.cash_boxes.update_many(
                             {}, {"$set": {"balance": 0, "updated_at": now}}, session=_tx)
                         for box in boxes:
@@ -295,9 +316,11 @@ def create_cashbox_routes(db, get_current_user, get_tenant_admin, require_tenant
         if type:
             query["type"] = type
         from utils.money import sanitize_finite_tree as _sft
-        transactions = await db.transactions.find(query, {"_id": 0}).sort("created_at", -1).to_list(1000)
+        # P641-010: P640-006 parity — CashManagementPage consumes the plain
+        # list; 1005 real rows used to return 1000 silently
+        transactions = await db.transactions.find(query, {"_id": 0}).sort("created_at", -1).to_list(5000)
         transactions = _sft(transactions)  # p587-007
-        cash_boxes = {b["id"]: b["name"] for b in await db.cash_boxes.find({}, {"_id": 0}).to_list(100)}
+        cash_boxes = {b["id"]: b["name"] for b in await db.cash_boxes.find({}, {"_id": 0}).to_list(500)}  # P641-010
         for t in transactions:
             t["cash_box_name"] = cash_boxes.get(t.get("cash_box_id"), t.get("cash_box_id", ""))
             t["balance_after"] = 0
@@ -318,7 +341,7 @@ def create_cashbox_routes(db, get_current_user, get_tenant_admin, require_tenant
         from utils.money import sanitize_finite_tree as _sft
         result = await paginate(db.transactions, query, page, page_size)
         result["items"] = _sft(result["items"])  # p587-007
-        cash_boxes = {b["id"]: b["name"] for b in await db.cash_boxes.find({}, {"_id": 0}).to_list(100)}
+        cash_boxes = {b["id"]: b["name"] for b in await db.cash_boxes.find({}, {"_id": 0}).to_list(500)}  # P641-010
         for t in result["items"]:
             t["cash_box_name"] = cash_boxes.get(t.get("cash_box_id"), t.get("cash_box_id", ""))
             t["balance_after"] = 0
