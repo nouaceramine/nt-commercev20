@@ -195,7 +195,8 @@ def create_suppliers_routes(db, get_current_user, get_tenant_admin, require_tena
 
     @router.get("/{supplier_id}/advance-payments")
     async def get_supplier_advance_payments(supplier_id: str, user: dict = Depends(require_permission("suppliers.view"))):
-        rows = await db.supplier_advance_payments.find({"supplier_id": supplier_id}, {"_id": 0}).sort("created_at", -1).to_list(100)
+        # P640-006: silent row loss beyond the cap (proven: 105 real -> 100).
+        rows = await db.supplier_advance_payments.find({"supplier_id": supplier_id}, {"_id": 0}).sort("created_at", -1).to_list(500)
         return sanitize_finite_tree(rows)  # p580-001
 
     return router

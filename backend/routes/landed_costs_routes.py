@@ -158,7 +158,11 @@ def create_landed_costs_routes(db, get_current_user, get_tenant_admin) -> dict:
         p = await db.purchases.find_one({"id": purchase_id}, {"_id": 0}, session=session)
         if not p:
             raise HTTPException(status_code=404, detail="فاتورة الشراء غير موجودة")
-        items = p.get("items") or []
+        # P640-005: a legacy purchase whose items are stored as a non-list
+        # (string) iterated CHARACTERS into distribute_landed and crashed
+        # it.get with a bare AttributeError (500). Keep dict lines only;
+        # a fully-poisoned list falls into the existing no-items 400.
+        items = [it for it in (p.get("items") or []) if isinstance(it, dict)]
         if not items:
             raise HTTPException(status_code=400, detail="الفاتورة بلا أصناف")
         # p580-002: legacy-poisoned items (NaN unit_price) — apply_to_cost
@@ -188,6 +192,12 @@ def create_landed_costs_routes(db, get_current_user, get_tenant_admin) -> dict:
             raise HTTPException(status_code=400, detail="لا توجد تكاليف — استخدم الحذف للتراجع")
 
         old_landed = p.get("landed") or {}
+        if not isinstance(old_landed, dict):
+            # P640-002: a poisoned legacy landed sub-document (non-dict)
+            # crashed .get("applied") with a bare AttributeError (500).
+            # Its applied-state is unknowable — fail closed; the DELETE
+            # path repairs the record.
+            raise HTTPException(status_code=400, detail="سجل التكاليف الموروث تالف (بنية غير صالحة) — احذفه أولاً لإصلاح السجل")
         if old_landed.get("applied"):
             raise HTTPException(status_code=409, detail="التكاليف مُطبَّقة على الأسعار — تراجع أولاً")
 
@@ -223,7 +233,12 @@ def create_landed_costs_routes(db, get_current_user, get_tenant_admin) -> dict:
                 if not prod:
                     continue
                 old_pp = finite_or_zero(prod.get("purchase_price", 0))  # p580: poison never enters prev_costs
-                prev[pid] = old_pp
+                if pid not in prev:
+                    # P640-001: duplicate lines for one product re-captured
+                    # prev AFTER the first line's write (110), so the revert
+                    # "restored" the first landed cost and the ORIGINAL price
+                    # (100) was lost forever. First capture is the truth.
+                    prev[pid] = old_pp
                 await db.products.update_one(
                     {"id": pid},
                     {"$set": {"purchase_price": ln["landed_unit_cost"], "updated_at": now}},
@@ -261,6 +276,12 @@ def create_landed_costs_routes(db, get_current_user, get_tenant_admin) -> dict:
         landed = p.get("landed")
         if not landed:
             return {"ok": True, "reverted": 0, "skipped": 0}
+        if not isinstance(landed, dict):
+            # P640-003: poisoned legacy landed (non-dict) crashed .get with
+            # a bare AttributeError (500). No structured prev_costs can
+            # exist inside — remove the garbage record (repair), never 500.
+            await db.purchases.update_one({"id": purchase_id}, {"$unset": {"landed": ""}}, session=session)
+            return {"ok": True, "reverted": 0, "skipped": 0}
         reverted = 0
         skipped = 0
         if landed.get("applied"):
@@ -268,8 +289,17 @@ def create_landed_costs_routes(db, get_current_user, get_tenant_admin) -> dict:
             admin_name = admin.get("name") or admin.get("email") or ""
             invoice = p.get("invoice_number", "")
             prev_costs = landed.get("prev_costs") or {}
-            lines = ((landed.get("allocation") or {}).get("lines")) or []
-            expected = {ln.get("product_id"): ln.get("landed_unit_cost") for ln in lines}
+            if not isinstance(prev_costs, dict):
+                # P640-004: poisoned prev_costs crashed .items() with a bare
+                # AttributeError (500). Restoring prices from an untyped
+                # structure is unsafe — fail closed, keep the record.
+                raise HTTPException(status_code=400, detail="سجل استرجاع الأسعار تالف (بنية غير صالحة) — راجع الدعم لإصلاح البيانات")
+            _alloc = landed.get("allocation")
+            # P640-004: a poisoned allocation (non-dict) crashed .get with a
+            # bare AttributeError (500); with no trustworthy expectations
+            # every restore is skipped and the live price is never stomped.
+            lines = (_alloc.get("lines") if isinstance(_alloc, dict) else None) or []
+            expected = {ln.get("product_id"): ln.get("landed_unit_cost") for ln in lines if isinstance(ln, dict)}
             for pid, price in prev_costs.items():
                 # p588-009: legacy-poisoned prev_costs (NaN) used to be
                 # written straight back onto the product — the p580 wall

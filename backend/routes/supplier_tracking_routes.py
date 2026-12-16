@@ -125,7 +125,8 @@ def create_supplier_tracking_routes(db, get_current_user, get_tenant_admin) -> d
             query["supplier_id"] = supplier_id
         if product_id:
             query["product_id"] = product_id
-        rows = await db.supplier_goods.find(query, {"_id": 0}).to_list(500)
+        # P640-006: silent row loss beyond the cap (proven: 505 real -> 500).
+        rows = await db.supplier_goods.find(query, {"_id": 0}).to_list(2000)
         return sanitize_finite_tree(rows)  # p580-001
 
     @router.get("/goods/best-price/{product_id}")
@@ -192,7 +193,8 @@ def create_supplier_tracking_routes(db, get_current_user, get_tenant_admin) -> d
             query["status"] = status
         if supplier_id:
             query["supplier_id"] = supplier_id
-        rows = await db.supplier_goods_orders.find(query, {"_id": 0}).sort("created_at", -1).to_list(200)
+        # P640-006: silent row loss beyond the cap (proven: 205 real -> 200).
+        rows = await db.supplier_goods_orders.find(query, {"_id": 0}).sort("created_at", -1).to_list(1000)
         return sanitize_finite_tree(rows)  # p580-001
 
     ORDER_FLOW = ["pending", "confirmed", "shipped", "received", "cancelled"]

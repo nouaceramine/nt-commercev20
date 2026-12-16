@@ -424,7 +424,10 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
     @router.get("")
     async def get_purchases(supplier_id: Optional[str] = None, admin: dict = Depends(require_permission("purchases.view"))):
         query = {"supplier_id": supplier_id} if supplier_id else {}
-        docs = await db.purchases.find(query, {"_id": 0}).sort("created_at", -1).to_list(1000)
+        # P640-006: the 1000-row cap silently dropped older invoices for any
+        # tenant beyond it (proven on staging: 1005 real -> 1000 served;
+        # PurchasesPage consumes this plain list). p492 parity raise.
+        docs = await db.purchases.find(query, {"_id": 0}).sort("created_at", -1).to_list(5000)
         # p580-001: one legacy-poisoned row used to 500 the whole list
         return sanitize_finite_tree(docs)
 
@@ -512,8 +515,31 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
         if not isinstance(draft, dict):
             raise HTTPException(status_code=422, detail="لم يتمكن النظام من قراءة الفاتورة — جرّب صورة أوضح بإضاءة أفضل")
 
+        def _safe_total(v):
+            # P640-007: Gemini's total may arrive as formatted text
+            # ("12,500 دج") — a raw float() raised ValueError (500) on an
+            # otherwise good draft. Coerce; only finite values pass.
+            try:
+                res = float(v or 0)
+                return res if math.isfinite(res) else 0.0
+            except (TypeError, ValueError):
+                pass
+            try:
+                cleaned = _re2.sub(r"[^\d.\-]", "", str(v))
+                res = float(cleaned) if cleaned else 0.0
+                return res if math.isfinite(res) else 0.0
+            except (TypeError, ValueError):
+                return 0.0
         items_out = []
-        for it in (draft.get("items") or [])[:60]:
+        _raw_items = draft.get("items")
+        if not isinstance(_raw_items, list):
+            # P640-007: a scalar/string items field iterated CHARACTERS into
+            # it.get — bare AttributeError (500). Malformed shape = no items.
+            _raw_items = []
+        for it in _raw_items[:60]:
+            if not isinstance(it, dict):
+                # P640-007: string entries crashed it.get (500) — skip them.
+                continue
             name = str(it.get("name") or "").strip()[:120]
             try:
                 qty = float(it.get("quantity") or 0) or 1
@@ -555,7 +581,7 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
                 "supplier_name": sname,
                 "invoice_number": str(draft.get("invoice_number") or "")[:60],
                 "invoice_date": str(draft.get("invoice_date") or "")[:20],
-                "total": float(draft.get("total") or 0),
+                "total": _safe_total(draft.get("total")),
                 "items": items_out,
             },
             "matched_supplier_id": supplier_id,
