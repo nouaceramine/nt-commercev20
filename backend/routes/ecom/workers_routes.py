@@ -24,6 +24,7 @@ from pydantic import BaseModel
 
 from config.database import db, main_db, get_tenant_db, set_tenant_context
 from utils.auth import require_tenant, ensure_active_account
+from utils.money import finite_or_zero as _foz
 
 from utils.permissions import create_cashier_block
 
@@ -171,9 +172,12 @@ async def _worker_stats(worker: dict) -> dict:
     delivered = await db.ecom_orders.count_documents(delivered_q)
     unsettled_q = {**delivered_q, "commission_settled": {"$exists": False}}
     unsettled = await db.ecom_orders.find(unsettled_q, {"_id": 0, "id": 1, "total": 1}).to_list(length=10000)
-    fixed = float(worker.get("commission_fixed") or 0)
-    pct = float(worker.get("commission_percent") or 0)
-    due = round(len(unsettled) * fixed + sum(float(o.get("total") or 0) for o in unsettled) * pct / 100.0, 2)
+    # P642-008: legacy-poison read defense (p580 finite_or_zero doctrine) —
+    # one NaN/text order total used to 500 the worker /me and the merchant's
+    # worker list; poison now reads as 0 and honest rows stay exact.
+    fixed = _foz(worker.get("commission_fixed"))
+    pct = _foz(worker.get("commission_percent"))
+    due = round(len(unsettled) * fixed + sum(_foz(o.get("total")) for o in unsettled) * pct / 100.0, 2)
     return {
         "confirmed": confirmed, "shipped": shipped, "delivered": delivered,
         "unsettled_delivered": len(unsettled), "commission_due": due,
@@ -326,20 +330,34 @@ def _valid_pin(pin: str) -> bool:
     return bool(re.fullmatch(r"\d{4,8}", (pin or "").strip()))
 
 
-def _valid_commission(v) -> bool:
+# P642-006: commission ceilings (P603-005/P624 doctrine) — a 1e308 fixed
+# commission was stored and settle wrote expense=inf / balance-=inf; percent
+# had NO cap at all (referral parity: 100).
+_COMMISSION_CEILING = 1e12
+_PERCENT_CAP = 100
+
+
+def _valid_commission(v, ceiling=_COMMISSION_CEILING) -> bool:
     """p507-004: NaN/inf commission used to be stored (500 on response) and would
     poison the cash box at settle time (total=nan slips past the `total <= 0` guard)."""
     try:
         f = float(v)
     except (TypeError, ValueError):
         return False
-    return math.isfinite(f) and f >= 0
+    return math.isfinite(f) and 0 <= f <= ceiling
+
+
+def _bounded_worker_name(name):
+    """P642-012: bounded text (P600-004 doctrine) — 100KB names were stored."""
+    if name and len(name) > 200:
+        raise HTTPException(status_code=400, detail="الاسم: الحد الأقصى 200 حرف")
 
 
 @router.get("/ecom-workers")
 async def list_workers(user: dict = Depends(block_cashier)):
     await require_ecom_feature(user)
-    workers = await db.ecom_workers.find({}, {"_id": 0, "pin_hash": 0}).sort("created_at", -1).to_list(length=500)
+    # P642-013: cap-blindness parity (p492/P640-006).
+    workers = await db.ecom_workers.find({}, {"_id": 0, "pin_hash": 0}).sort("created_at", -1).to_list(length=2500)
     out = []
     for w in workers:
         out.append({**w, "stats": await _worker_stats(w)})
@@ -358,7 +376,8 @@ async def create_worker(body: WorkerCreate, user: dict = Depends(block_cashier))
         raise HTTPException(status_code=400, detail="هاتف العامل مطلوب")
     if not _valid_pin(pin):
         raise HTTPException(status_code=400, detail="رمز الدخول: 4 إلى 8 أرقام")
-    if not _valid_commission(body.commission_fixed) or not _valid_commission(body.commission_percent):
+    _bounded_worker_name(name)
+    if not _valid_commission(body.commission_fixed) or not _valid_commission(body.commission_percent, _PERCENT_CAP):
         raise HTTPException(status_code=400, detail="قيمة العمولة غير صالحة")
     if await main_db.ecom_worker_index.find_one({"phone": phone}):
         raise HTTPException(status_code=400, detail="هذا الهاتف مسجّل لعامل آخر")
@@ -387,6 +406,7 @@ async def update_worker(worker_id: str, body: WorkerUpdate, user: dict = Depends
         raise HTTPException(status_code=404, detail="العامل غير موجود")
     upd = {"updated_at": _now()}
     if body.name is not None and body.name.strip():
+        _bounded_worker_name(body.name.strip())
         upd["name"] = body.name.strip()
     if body.active is not None:
         upd["active"] = bool(body.active)
@@ -395,7 +415,7 @@ async def update_worker(worker_id: str, body: WorkerUpdate, user: dict = Depends
             raise HTTPException(status_code=400, detail="قيمة العمولة غير صالحة")
         upd["commission_fixed"] = round(float(body.commission_fixed), 2)
     if body.commission_percent is not None:
-        if not _valid_commission(body.commission_percent):
+        if not _valid_commission(body.commission_percent, _PERCENT_CAP):
             raise HTTPException(status_code=400, detail="قيمة العمولة غير صالحة")
         upd["commission_percent"] = round(float(body.commission_percent), 2)
     if body.pin:
@@ -445,13 +465,14 @@ async def worker_commissions(worker_id: str, user: dict = Depends(block_cashier)
         {"_id": 0, "id": 1, "order_code": 1, "total": 1, "customer.name": 1,
          "delivered_at": 1, "updated_at": 1, "created_at": 1},
     ).sort("updated_at", -1).to_list(length=10000)
-    fixed = float(worker.get("commission_fixed") or 0)
-    pct = float(worker.get("commission_percent") or 0)
+    # P642-008: finite_or_zero on every money read (p580 doctrine).
+    fixed = _foz(worker.get("commission_fixed"))
+    pct = _foz(worker.get("commission_percent"))
     rows = []
     fixed_total = 0.0
     percent_total = 0.0
     for o in unsettled:
-        ot = float(o.get("total") or 0)
+        ot = _foz(o.get("total"))
         row_fixed = round(fixed, 2)
         row_pct = round(ot * pct / 100.0, 2)
         fixed_total += row_fixed
@@ -493,12 +514,26 @@ async def settle_worker_commissions(worker_id: str, body: dict, user: dict = Dep
     if _claimed.modified_count == 0:
         raise HTTPException(status_code=400, detail="لا عمولات مستحقة للتصفية")
     orders = await db.ecom_orders.find(
-        {"commission_settling": claim_id}, {"_id": 0, "id": 1, "total": 1}).to_list(length=10000)
-    fixed = float(worker.get("commission_fixed") or 0)
-    pct = float(worker.get("commission_percent") or 0)
-    fixed_total = round(len(orders) * fixed, 2)
-    percent_total = round(sum(float(o.get("total") or 0) for o in orders) * pct / 100.0, 2)
-    total = round(fixed_total + percent_total, 2)
+        {"commission_settling": claim_id}, {"_id": 0, "id": 1, "total": 1}
+    ).to_list(length=max(_claimed.modified_count, 1))
+    try:
+        fixed = float(worker.get("commission_fixed") or 0)
+        pct = float(worker.get("commission_percent") or 0)
+        fixed_total = round(len(orders) * fixed, 2)
+        percent_total = round(sum(float(o.get("total") or 0) for o in orders) * pct / 100.0, 2)
+        total = round(fixed_total + percent_total, 2)
+        if not (math.isfinite(fixed_total) and math.isfinite(percent_total)
+                and math.isfinite(total)):
+            raise ValueError("non-finite commission total")
+    except (TypeError, ValueError):
+        # P642-007: fail closed AND release the claim — text totals raised a
+        # bare 500 with orders stuck "settling" ~10min; NaN totals slipped the
+        # `total <= 0` guard and COMMITTED expense=NaN + a NaN cash-box
+        # balance (write-then-crash on a money surface).
+        await db.ecom_orders.update_many(
+            {"commission_settling": claim_id},
+            {"$unset": {"commission_settling": "", "commission_settling_at": ""}})
+        raise HTTPException(status_code=400, detail="قيمة طلب أو عمولة تالفة — راجع الدعم لإصلاح البيانات")
     if total <= 0:
         # p561: release the claim — the old bare raise left orders "settling"
         # for 10 minutes and the follow-up settle lied "no due commissions".

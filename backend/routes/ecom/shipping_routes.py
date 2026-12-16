@@ -6,6 +6,7 @@ we fall back to the P1 mock so the UI flow never breaks.
 """
 from datetime import datetime, timezone
 from typing import Optional
+import math
 import re
 import uuid
 import logging
@@ -14,6 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from config.database import db
 from utils.auth import require_tenant
+from utils.money import finite_or_zero as _foz
 
 from utils.permissions import create_cashier_block
 
@@ -32,6 +34,10 @@ from .constants import (
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["E-Commerce Shipping"])
+
+# P642-009: price ceiling (P603-005/P624 doctrine) — NaN/1e308 manual rates
+# were stored and crashed /cheapest with a strict-JSON 500.
+_PRICE_CEILING = 1e12
 
 
 def _mock_tracking_number(provider: str) -> str:
@@ -53,7 +59,8 @@ async def list_providers(user: dict = Depends(block_cashier)):
 @router.get("/ecom/shipping/labels")
 async def list_labels(user: dict = Depends(block_cashier)):
     await require_ecom_feature(user)
-    rows = await db.ecom_shipping_labels.find({}, {"_id": 0}).sort("created_at", -1).limit(200).to_list(200)
+    # P642-013: cap-blindness parity — 205 real labels were truncated to 200.
+    rows = await db.ecom_shipping_labels.find({}, {"_id": 0}).sort("created_at", -1).limit(1000).to_list(1000)
     return {"items": rows}
 
 
@@ -88,6 +95,17 @@ async def create_label(body: dict, user: dict = Depends(block_cashier)):
             status_code=400,
             detail="لا يمكن إنشاء بوليصة لطلب ملغى/مسترد/مسلَّم",
         )
+
+    # P642-011: fail closed on a poisoned order total BEFORE the claim —
+    # the old path COMMITTED the label + advanced the order to shipped and
+    # THEN crashed the strict-JSON response with a 500 (write-then-crash);
+    # the merchant's retry hit the 409 duplicate wall.
+    try:
+        _order_total = float(order.get("total", 0) or 0)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="قيمة الطلب تالفة — لا تُنشأ بوليصة")
+    if not math.isfinite(_order_total):
+        raise HTTPException(status_code=400, detail="قيمة الطلب تالفة — لا تُنشأ بوليصة")
 
     # ── p109: قاعدة «لا تشحن» — منع آلي قبل إنشاء البوليصة ──────────────
     if not body.get("force"):
@@ -189,7 +207,7 @@ async def create_label(body: dict, user: dict = Depends(block_cashier)):
             "customer_phone": order.get("customer", {}).get("phone", ""),
             "city": order.get("customer", {}).get("city", ""),
             "wilaya": order.get("customer", {}).get("wilaya", ""),
-            "total": order.get("total", 0),
+            "total": _order_total,
             "status": "created",
             "created_at": now,
             "created_by": user.get("id"),
@@ -321,7 +339,7 @@ async def sync_yalidine_statuses(user: dict = Depends(block_cashier)):
     orders = await db.ecom_orders.find(
         {"status": "shipped", "courier": "yalidine", "tracking_number": {"$nin": [None, ""]}},
         {"_id": 0},
-    ).to_list(500)
+    ).to_list(2500)
 
     from services.application.ecom_order_service import change_order_status
     from services.ecom.yalidine_service import fetch_parcel_status, map_yalidine_status
@@ -395,7 +413,7 @@ async def cheapest_courier(wilaya: str = "", desk: bool = False, user: dict = De
     if w:
         intgs = await db.ecom_integrations.find(
             {"kind": "shipping", "is_active": True}, {"_id": 0, "channel": 1}
-        ).to_list(20)
+        ).to_list(100)
         for intg in intgs:
             ch = intg.get("channel")
             if ch == "mock":
@@ -449,6 +467,11 @@ async def set_courier_prices(courier: str, body: dict, user: dict = Depends(bloc
             }
         except (TypeError, ValueError):
             continue
+        # P642-009: non-finite / jumbo prices poisoned the sheet (stored NaN
+        # crashed /cheapest with a strict-JSON 500) — same skip contract as
+        # the existing TypeError/ValueError rows.
+        if not (math.isfinite(doc["home_price"]) and math.isfinite(doc["office_price"]))                 or abs(doc["home_price"]) > _PRICE_CEILING                 or abs(doc["office_price"]) > _PRICE_CEILING:
+            continue
         if not (doc["wilaya_id"] or doc["wilaya_name"]):
             continue
         await db.ecom_courier_prices.update_one(
@@ -468,7 +491,7 @@ async def bulk_labels(date: Optional[str] = None, user: dict = Depends(block_cas
         from datetime import datetime as _dt, timezone as _tz, timedelta as _td
         date = (_dt.now(_tz.utc) + _td(hours=1)).date().isoformat()  # Africa/Algiers
     q = {"created_at": {"$regex": f"^{re.escape(date)}"}}
-    rows = await db.ecom_shipping_labels.find(q, {"_id": 0}).sort("created_at", 1).to_list(500)
+    rows = await db.ecom_shipping_labels.find(q, {"_id": 0}).sort("created_at", 1).to_list(2500)
     labels = []
     for r in rows:
         url = r.get("label_url") or ""
@@ -489,7 +512,7 @@ async def shipping_settlements(user: dict = Depends(block_cashier)):
     """p90: per-courier payout reconciliation.
     Wallet balance = what that courier owes us right now (COD collected, not paid out)."""
     await require_ecom_feature(user)
-    boxes = await db.cash_boxes.find({"type": "ecom"}, {"_id": 0}).to_list(50)
+    boxes = await db.cash_boxes.find({"type": "ecom"}, {"_id": 0}).to_list(250)
     out = []
     for b in boxes:
         box_id = b.get("id") or ""
@@ -500,18 +523,20 @@ async def shipping_settlements(user: dict = Depends(block_cashier)):
         else:
             q["$or"] = [{"courier": None}, {"courier": ""}]
         orders = await db.ecom_orders.find(q, {"_id": 0, "total": 1, "shipping_fee": 1}).to_list(5000)
-        delivered_total = round(sum(float(o.get("total") or 0) - float(o.get("shipping_fee") or 0) for o in orders), 2)
+        # P642-010: finite_or_zero on every money read (p580 doctrine) — one
+        # poisoned order used to blind the whole reconciliation surface.
+        delivered_total = round(sum(_foz(o.get("total")) - _foz(o.get("shipping_fee")) for o in orders), 2)
         ret_q = dict(q)
         ret_q["status"] = "refunded"
         returned = await db.ecom_orders.count_documents(ret_q)
         out.append({
             "box_id": box_id, "courier": courier or "manual", "name": b.get("name") or box_id,
-            "balance": round(float(b.get("balance") or 0), 2),
+            "balance": round(_foz(b.get("balance")), 2),
             "delivered_count": len(orders), "delivered_total": delivered_total,
             "returned_count": returned,
         })
     targets = [{"id": t.get("id"), "name": t.get("name")}
-               for t in await db.cash_boxes.find({"type": {"$ne": "ecom"}}, {"_id": 0, "id": 1, "name": 1}).to_list(20)]
+               for t in await db.cash_boxes.find({"type": {"$ne": "ecom"}}, {"_id": 0, "id": 1, "name": 1}).to_list(100)]
     return {"settlements": out, "targets": targets}
 
 
@@ -542,7 +567,7 @@ async def cash_forecast(user: dict = Depends(block_cashier)):
             {"_id": 0, "total": 1, "shipping_fee": 1},
         ).to_list(5000)
         in_transit = round(
-            sum(max(float(o.get("total") or 0) - float(o.get("shipping_fee") or 0), 0) for o in shipped), 2)
+            sum(max(_foz(o.get("total")) - _foz(o.get("shipping_fee")), 0) for o in shipped), 2)
         delivered = await db.ecom_orders.count_documents({"courier": c, "status": "delivered"})
         refunded = await db.ecom_orders.count_documents({"courier": c, "status": "refunded"})
         outcomes = delivered + refunded
@@ -551,7 +576,7 @@ async def cash_forecast(user: dict = Depends(block_cashier)):
         box = await db.cash_boxes.find_one({"id": f"ecom_store_{c}"}, {"_id": 0, "balance": 1})
         out.append({
             "courier": c,
-            "owed_now": round(float(box.get("balance") or 0), 2) if box else 0.0,
+            "owed_now": round(_foz(box.get("balance")), 2) if box else 0.0,
             "in_transit_count": len(shipped),
             "in_transit": in_transit,
             "delivery_rate": rate,
@@ -593,7 +618,7 @@ async def reconcile_statement(body: dict, user: dict = Depends(block_cashier)):
     missing, gap = [], 0.0
     for tn in sorted(sys_set - stmt_set):
         o = sys_map[tn]
-        amount = round(max(float(o.get("total") or 0) - float(o.get("shipping_fee") or 0), 0), 2)
+        amount = round(max(_foz(o.get("total")) - _foz(o.get("shipping_fee")), 0), 2)
         gap += amount
         missing.append({
             "tracking": o.get("tracking_number"),
