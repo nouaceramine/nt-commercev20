@@ -303,8 +303,11 @@ def create_backup_routes(db, main_db, get_current_user, get_tenant_admin, get_su
     async def get_backup_stats(user: dict = Depends(get_current_user)):
         owner = _owner_query(user)
         total = await main_db.backups.count_documents(owner)
+        # p633-003: band the sums (P581-001) — one tenant-owned legacy NaN
+        # file_size NaN'd the whole aggregate and 500'd the summary (probed)
+        from utils.money import FINITE_BAND as _FB, finite_or_zero as _fz
         size_agg = await main_db.backups.aggregate([
-            {"$match": owner},
+            {"$match": {**owner, "file_size": dict(_FB), "records_count": dict(_FB)}},
             {"$group": {"_id": None, "total_size": {"$sum": "$file_size"}, "total_records": {"$sum": "$records_count"}}}
         ]).to_list(1)
         schedules_active = await main_db.backup_schedules.count_documents(_owner_query(user, is_active=True))
@@ -314,8 +317,8 @@ def create_backup_routes(db, main_db, get_current_user, get_tenant_admin, get_su
         disk_size = sum(f.stat().st_size for f in disk_files)
         return {
             "total_backups": total,
-            "total_size": size_agg[0]["total_size"] if size_agg else 0,
-            "total_records": size_agg[0]["total_records"] if size_agg else 0,
+            "total_size": _fz(size_agg[0]["total_size"]) if size_agg else 0,  # p633-003
+            "total_records": _fz(size_agg[0]["total_records"]) if size_agg else 0,  # p633-003
             "active_schedules": schedules_active,
             "schema_version": meta.get("version", "1.0.0") if meta else "1.0.0",
             "system_version": SCHEMA_VERSION,

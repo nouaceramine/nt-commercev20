@@ -634,7 +634,9 @@ def create_digital_services_routes(db, main_db, get_current_user, get_tenant_adm
             snap = o.get("cost_price")
             if snap is None:
                 snap = product_cost.get(o.get("product_id"), 0)
-            return snap * o.get("quantity", 1)
+            # p633-004: coerce BOTH operands (P593-003) — a legacy TEXT
+            # quantity raised TypeError (500), a NaN quantity NaN'd the row
+            return _fz(snap) * _fz(o.get("quantity", 1))
         # p589-004: one legacy NaN order used to NaN the whole report
         from utils.money import finite_or_zero as _fz
         revenue = sum(_fz(o.get("amount")) for o in orders)
@@ -642,7 +644,7 @@ def create_digital_services_routes(db, main_db, get_current_user, get_tenant_adm
         by_product = {}
         for o in orders:
             bp = by_product.setdefault(o.get("product_name", ""), {"orders": 0, "revenue": 0, "cost": 0})
-            bp["orders"] += o.get("quantity", 1)
+            bp["orders"] += _fz(o.get("quantity", 1))  # p633-004: TEXT/NaN qty counts 0, not a 500
             bp["revenue"] += _fz(o.get("amount"))
             bp["cost"] += _fz(_line_cost(o))
         for v in by_product.values():

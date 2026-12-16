@@ -89,7 +89,7 @@ def create_performance_routes(db, get_current_user, get_tenant_admin) -> dict:  
     """Create performance monitoring routes"""
 
     @router.get("/stats")
-    async def get_performance_stats(current_user: dict = Depends(get_current_user)):
+    async def get_performance_stats(current_user: dict = Depends(get_tenant_admin)):  # p633-005: p527-004 parity — diagnostics are admin/manager (probed: cashier 200)
         """Get performance metrics"""
         if not _request_times:
             return PerformanceStats()

@@ -161,6 +161,7 @@ from routes.saas_routes import get_super_admin
 from routes.auth_routes import router as auth_router
 from routes.audit_routes import router as audit_router
 from utils.permissions import create_cashier_block
+from utils.money import FINITE_BAND, sanitize_finite_tree  # p633
 
 # ============ IMPORT MODELS FROM MODULES ============
 from models.schemas import (
@@ -1624,16 +1625,26 @@ except Exception as _smart_err:
     print(f"⚠️ smart router not loaded: {_smart_err}")
 
 # ── Advanced Dashboard endpoints ──
+# p633-005: cashier parity (p524) — the UI routes the cashier to POS and hides
+# every dashboard surface; the /dashboard/sales-stats + /dashboard/profit-stats
+# twins already 403 (probed: these three answered 200 to a cashier token)
+_block_cashier_dash = create_cashier_block(get_current_user)
+
+
 @app.get("/api/dashboard/advanced-stats")
-async def dashboard_advanced_stats(user: dict = Depends(get_current_user)):
+async def dashboard_advanced_stats(user: dict = Depends(_block_cashier_dash)):
     now = datetime.now(timezone.utc)
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
     week_start = (now - timedelta(days=7)).isoformat()
     month_start = (now - timedelta(days=30)).isoformat()
 
     async def _sum_sales(since):
+        # p633-001: FINITE_BAND before the $sum (P581-001) — one legacy
+        # NaN sale total NaN'd the whole window (500), one Inf saturated it
+        # (P593-005); poison is excluded, sound values flow
         agg = await db.sales.aggregate([
-            {"$match": {"created_at": {"$gte": since}, "status": {"$ne": "returned"}}},
+            {"$match": {"created_at": {"$gte": since}, "status": {"$ne": "returned"},
+                        "total": dict(FINITE_BAND)}},
             {"$group": {"_id": None, "total": {"$sum": "$total"}}},
         ]).to_list(1)
         return agg[0]["total"] if agg else 0
@@ -1643,11 +1654,13 @@ async def dashboard_advanced_stats(user: dict = Depends(get_current_user)):
     # number), flagging every product that simply lacks the legacy fields.
     from utils.inventory_queries import low_stock_filter
     low_stock = await db.products.count_documents(low_stock_filter())
+    # p633-001: same band on the debts aggregate (an Inf remaining_amount
+    # passed $gt:0 and saturated the $sum)
     debts_agg = await db.debts.aggregate([
-        {"$match": {"remaining_amount": {"$gt": 0}}},
+        {"$match": {"remaining_amount": {**FINITE_BAND, "$gt": 0}}},
         {"$group": {"_id": None, "total": {"$sum": "$remaining_amount"}}},
     ]).to_list(1)
-    return {
+    return sanitize_finite_tree({
         "todaySales": await _sum_sales(today_start),
         "weekSales": await _sum_sales(week_start),
         "monthSales": await _sum_sales(month_start),
@@ -1655,10 +1668,10 @@ async def dashboard_advanced_stats(user: dict = Depends(get_current_user)):
         "lowStockCount": low_stock,
         "pendingDebts": debts_agg[0]["total"] if debts_agg else 0,
         "activeCustomers": await db.customers.count_documents({}),
-    }
+    })  # p633-001: sanitize_finite_tree wraps the literal below
 
 @app.get("/api/dashboard/sales-chart")
-async def dashboard_sales_chart(user: dict = Depends(get_current_user)):
+async def dashboard_sales_chart(user: dict = Depends(_block_cashier_dash)):  # p633-005
     now = datetime.now(timezone.utc)
     results = []
     ar_days = ["أحد", "اثنين", "ثلا", "أرب", "خمي", "جمع", "سبت"]
@@ -1666,14 +1679,17 @@ async def dashboard_sales_chart(user: dict = Depends(get_current_user)):
         day = now - timedelta(days=i)
         day_start = day.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
         day_end = (day + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
-        agg = await db.sales.aggregate([
-            {"$match": {"created_at": {"$gte": day_start, "$lt": day_end}, "status": {"$ne": "returned"}}},
+        agg = await db.sales.aggregate([  # p633-001: banded (P581-001)
+            {"$match": {"created_at": {"$gte": day_start, "$lt": day_end}, "status": {"$ne": "returned"},
+                        "total": dict(FINITE_BAND)}},
             {"$group": {"_id": None, "sales": {"$sum": "$total"}, "orders": {"$sum": 1}}},
         ]).to_list(1)
         # p148: expenses were hardcoded to 0 — aggregate them per day (expense.date is ISO, prefix-match the day)
         day_prefix = day_start[:10]
-        exp_agg = await db.expenses.aggregate([
-            {"$match": {"date": {"$gte": day_prefix, "$lt": (day + timedelta(days=1)).strftime("%Y-%m-%d")}}},
+        exp_agg = await db.expenses.aggregate([  # p633-001: one NaN expense
+            # NaN'd this day's cell and 500'd the whole 7-day chart (probed)
+            {"$match": {"date": {"$gte": day_prefix, "$lt": (day + timedelta(days=1)).strftime("%Y-%m-%d")},
+                        "amount": dict(FINITE_BAND)}},
             {"$group": {"_id": None, "total": {"$sum": "$amount"}}},
         ]).to_list(1)
         row = agg[0] if agg else {"sales": 0, "orders": 0}
@@ -1683,10 +1699,10 @@ async def dashboard_sales_chart(user: dict = Depends(get_current_user)):
             "orders": row["orders"],
             "expenses": round(exp_agg[0]["total"], 2) if exp_agg else 0,
         })
-    return results
+    return sanitize_finite_tree(results)  # p633-001
 
 @app.get("/api/dashboard/alerts")
-async def dashboard_alerts(user: dict = Depends(get_current_user)):
+async def dashboard_alerts(user: dict = Depends(_block_cashier_dash)):  # p633-005
     alerts = []
     # p148: products store quantity/low_stock_threshold (not stock/min_stock) — old fields flagged everything with "(0)"
     low_stock = await db.products.find(

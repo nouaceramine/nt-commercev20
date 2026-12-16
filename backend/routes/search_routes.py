@@ -257,16 +257,20 @@ def create_search_routes(db, get_current_user) -> dict:
     @router.get("/stats")
     async def get_search_stats(user: dict = Depends(get_current_user)):
         total = await db.search_history.count_documents({})
+        # p633-002: band the $avg (P581-001) — one legacy NaN execution_time
+        # NaN'd the average and 500'd the surface (probed)
+        from utils.money import FINITE_BAND as _FB, finite_or_zero as _fz, sanitize_finite_tree as _sft
         avg_time = await db.search_history.aggregate([
+            {"$match": {"execution_time": dict(_FB)}},
             {"$group": {"_id": None, "avg": {"$avg": "$execution_time"}}}
         ]).to_list(1)
         top_queries = await db.search_suggestions.find(
             {}, {"_id": 0}
         ).sort("search_count", -1).limit(10).to_list(10)
-        return {
+        return _sft({  # p633-002: a raw NaN search_count 500'd strict-JSON
             "total_searches": total,
-            "avg_execution_time": round(avg_time[0]["avg"], 4) if avg_time else 0,
+            "avg_execution_time": round(_fz(avg_time[0]["avg"]), 4) if avg_time else 0,
             "top_queries": top_queries,
-        }
+        })
 
     return router
