@@ -18,6 +18,7 @@ from config.database import db
 from utils.auth import require_tenant
 
 from utils.permissions import create_cashier_block
+from utils.money import FINITE_BAND, finite_or_zero, sanitize_finite_tree  # p643
 
 
 # p528: UI shows AccessDenied to cashier for every ecom-hub page — the
@@ -29,6 +30,19 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["E-Commerce Analytics"])
 
 
+def _mnum(v) -> float:
+    """p643: poison money read — text/NaN/±Inf read 0; jumbo finite clamps
+    to the 1e12 ceiling (P642-001/P639-_mnum parity)."""
+    f = finite_or_zero(v)
+    return max(-1e12, min(1e12, f))
+
+
+def _qty(v) -> float:
+    """p643: quantity read with the legacy falsy->1 default (float(x or 1)
+    parity) — poison reads 0 then defaults to 1."""
+    return _mnum(v) or 1.0
+
+
 @router.get("/ecom/analytics/revenue")
 async def revenue_by_channel(
     days: int = Query(30, ge=1, le=365),
@@ -38,7 +52,8 @@ async def revenue_by_channel(
     await require_ecom_feature(user)
     since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     pipeline = [
-        {"$match": {"created_at": {"$gte": since}, "status": {"$nin": ["cancelled", "refunded"]}}},
+        {"$match": {"created_at": {"$gte": since}, "status": {"$nin": ["cancelled", "refunded"]},
+                    "total": dict(FINITE_BAND)}},  # p643: one NaN total NaN'd the whole $sum
         {"$group": {
             "_id": {
                 "channel": "$channel",
@@ -75,7 +90,8 @@ async def revenue_by_channel(
         })
     channels.sort(key=lambda x: x["total_revenue"], reverse=True)
 
-    return {
+    # p643: banded jumbo pairs saturate $sum to +inf (P593-005) — sanitize
+    return sanitize_finite_tree({
         "since": since,
         "days": days,
         "labels": sorted_days,
@@ -83,7 +99,7 @@ async def revenue_by_channel(
         "channels": channels,        # sorted by revenue
         "grand_total_revenue": round(sum(c["total_revenue"] for c in channels), 2),
         "grand_total_orders": sum(c["total_orders"] for c in channels),
-    }
+    })
 
 
 @router.get("/ecom/analytics/funnel")
@@ -151,6 +167,8 @@ async def top_products(
     pipeline = [
         {"$match": {"created_at": {"$gte": since}, "status": {"$nin": ["cancelled", "refunded"]}}},
         {"$unwind": "$items"},
+        {"$match": {"items.qty": dict(FINITE_BAND),  # p643: NaN qty NaN'd
+                    "items.total": dict(FINITE_BAND)}},  # the product's $sum
         {"$group": {
             "_id": "$items.name",
             "qty": {"$sum": "$items.qty"},
@@ -167,8 +185,8 @@ async def top_products(
         "items": [
             {
                 "name": r["_id"] or "—",
-                "qty": int(r["qty"]),
-                "revenue": round(r["revenue"], 2),
+                "qty": int(finite_or_zero(r["qty"])),  # p643: int(NaN) raised
+                "revenue": round(finite_or_zero(r["revenue"]), 2),
                 "orders": int(r["orders"]),
                 "skus": [s for s in r["skus"] if s],
             } for r in rows
@@ -224,15 +242,15 @@ async def ecom_profitability(days: int = 30, user: dict = Depends(block_cashier)
             continue
         st = f.get("status")
         if st == "realized":
-            realized_profit += float(f.get("realized_profit") or 0)
-            delivered_revenue += float(f.get("revenue") or 0)
-            delivered_cogs += float(f.get("cogs") or 0)
-            shipping_total += float(f.get("shipping_fee") or 0)
-            packaging_total += float(f.get("packaging_cost") or 0)
+            realized_profit += _mnum(f.get("realized_profit"))  # p643
+            delivered_revenue += _mnum(f.get("revenue"))
+            delivered_cogs += _mnum(f.get("cogs"))
+            shipping_total += _mnum(f.get("shipping_fee"))
+            packaging_total += _mnum(f.get("packaging_cost"))
         elif st == "returned":
-            losses += float(f.get("losses") or 0)
-            return_fees += float(f.get("return_fee") or 0)
-            packaging_total += float(f.get("packaging_cost") or 0)
+            losses += _mnum(f.get("losses"))  # p643
+            return_fees += _mnum(f.get("return_fee"))
+            packaging_total += _mnum(f.get("packaging_cost"))
 
     # Funded-ads spend: recorded as expenses under the ads category (p71)
     AD_CATS = ["إعلانات ممولة", "إعلانات", "ads", "Ads", "ADs", "Publicité", "publicité"]
@@ -241,7 +259,7 @@ async def ecom_profitability(days: int = 30, user: dict = Depends(block_cashier)
          "$or": [{"date": {"$gte": since_day}}, {"created_at": {"$gte": since}}]},
         {"_id": 0, "amount": 1},
     ).to_list(5000)
-    ad_spend = round(sum(float(e.get("amount") or 0) for e in ad_rows), 2)
+    ad_spend = round(sum(_mnum(e.get("amount")) for e in ad_rows), 2)  # p643
 
     realized_profit = round(realized_profit, 2)
     losses = round(losses, 2)
@@ -260,15 +278,15 @@ async def ecom_profitability(days: int = 30, user: dict = Depends(block_cashier)
         st = o.get("status")
         if st == "delivered":
             s["delivered"] += 1
-            s["revenue"] = round(s["revenue"] + float(o.get("total") or 0), 2)
+            s["revenue"] = round(s["revenue"] + _mnum(o.get("total")), 2)  # p643
             f = fin_by_id.get(o.get("id"))
             if f and f.get("status") == "realized":
-                s["profit"] = round(s["profit"] + float(f.get("realized_profit") or 0), 2)
+                s["profit"] = round(s["profit"] + _mnum(f.get("realized_profit")), 2)
         elif st == "refunded":
             s["refunded"] += 1
     utm_sources = sorted(sources.values(), key=lambda r: -r["revenue"])
 
-    return {
+    return sanitize_finite_tree({  # p643
         "days": days,
         "utm_sources": utm_sources,
         "total_orders": total_orders,
@@ -288,7 +306,7 @@ async def ecom_profitability(days: int = 30, user: dict = Depends(block_cashier)
         "ad_cost_per_delivered": round(ad_spend / delivered, 2) if delivered else 0.0,
         "true_roas": round(delivered_revenue / ad_spend, 2) if ad_spend > 0 else None,
         "roi_on_ads": round((net_profit / ad_spend) * 100, 1) if ad_spend > 0 else None,
-    }
+    })  # p643
 
 
 @router.get("/ecom/analytics/wilaya-risk")
@@ -374,10 +392,20 @@ async def analytics_copilot(body: dict, user: dict = Depends(block_cashier)):
     """Conversational analytics. Body: {question: str, session_id?: str, days?: int}"""
     await require_ecom_feature(user)
     from services.ecom.copilot_service import answer_copilot_question
+    try:
+        days = int(body.get("days", 30) or 30)  # p643: fail-closed 400
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="days غير صالح")
+    days = max(1, min(days, 365))  # p643: clamp like the other analytics
+    question = body.get("question", "")
+    if not isinstance(question, str) or len(question) > 2000:
+        # p643: bounded text before the LLM prompt (P642-012 parity)
+        raise HTTPException(status_code=400,
+                            detail="السؤال طويل جداً — الحد 2000 حرف")
     return await answer_copilot_question(
-        question=body.get("question", ""),
+        question=question,
         session_id=body.get("session_id"),
-        days=int(body.get("days", 30) or 30),
+        days=days,
     )
 
 
@@ -428,10 +456,10 @@ async def campaign_roas(days: int = Query(90, ge=1, le=365), user: dict = Depend
         r["orders"] += 1
         if o.get("status") == "delivered":
             r["delivered"] += 1
-            r["revenue"] += float(o.get("total") or 0)
+            r["revenue"] += _mnum(o.get("total"))  # p643
             f = fin_by_id.get(o.get("id")) or {}
             if f.get("status") == "realized":
-                r["profit"] += float(f.get("realized_profit") or 0)
+                r["profit"] += _mnum(f.get("realized_profit"))
         elif o.get("status") in ("refunded", "returned"):
             r["returned"] += 1
 
@@ -445,8 +473,8 @@ async def campaign_roas(days: int = Query(90, ge=1, le=365), user: dict = Depend
         if not any(k in blob for k in AD_CATEGORY_KEYS):
             continue
         src = _detect_ad_source(f"{e.get('title') or ''} {e.get('notes') or ''}")
-        _row(src)["spend"] += float(e.get("amount") or 0)
-        spend_total += float(e.get("amount") or 0)
+        _row(src)["spend"] += _mnum(e.get("amount"))  # p643
+        spend_total += _mnum(e.get("amount"))
 
     out = []
     for r in rows.values():
@@ -460,7 +488,8 @@ async def campaign_roas(days: int = Query(90, ge=1, le=365), user: dict = Depend
         )
         out.append(r)
     out.sort(key=lambda r: (r["spend"], r["revenue"]), reverse=True)
-    return {"days": days, "rows": out, "spend_total": round(spend_total, 2)}
+    return sanitize_finite_tree({"days": days, "rows": out,
+                                 "spend_total": round(spend_total, 2)})  # p643
 
 
 # ============ p105: P&L الحقيقي لكل منتج ============
@@ -484,7 +513,7 @@ async def product_pnl(days: int = Query(90, ge=1, le=365), user: dict = Depends(
 
     prod_cost = {}
     async for p in db.products.find({}, {"_id": 0, "id": 1, "purchase_price": 1}):
-        prod_cost[p.get("id")] = float(p.get("purchase_price") or 0)
+        prod_cost[p.get("id")] = _mnum(p.get("purchase_price"))  # p643
 
     # p290: رسوم الإرجاع لكل ناقل من إعدادات تكامله
     courier_return_fee: dict = {}
@@ -507,10 +536,10 @@ async def product_pnl(days: int = Query(90, ge=1, le=365), user: dict = Depends(
         })
 
     def _item_total(i: dict) -> float:
-        t = float(i.get("total") or 0)
+        t = _mnum(i.get("total"))  # p643
         if t > 0:
             return t
-        return float(i.get("price") or 0) * float(i.get("qty") or 1)
+        return _mnum(i.get("price")) * _qty(i.get("qty"))
 
     for o in orders:
         status = o.get("status")
@@ -519,10 +548,10 @@ async def product_pnl(days: int = Query(90, ge=1, le=365), user: dict = Depends(
         items = o.get("items") or []
         if not items:
             continue
-        ship_fee = float(o.get("shipping_fee") or 0)
-        pack_fee = float(o.get("packaging_cost") or 0)  # p290
+        ship_fee = _mnum(o.get("shipping_fee"))  # p643
+        pack_fee = _mnum(o.get("packaging_cost"))  # p290
         ret_fee = courier_return_fee.get((o.get("courier") or "").strip().lower(), 0.0)  # p290
-        items_total = sum(_item_total(i) for i in items) or float(o.get("total") or 0) or 1.0
+        items_total = sum(_item_total(i) for i in items) or _mnum(o.get("total")) or 1.0  # p643
         for i in items:
             key = i.get("product_id") or i.get("name") or "؟"
             r = _row(key, i.get("name") or "منتج")
@@ -531,7 +560,7 @@ async def product_pnl(days: int = Query(90, ge=1, le=365), user: dict = Depends(
             if status == "delivered":
                 r["delivered"] += 1
                 r["revenue"] += _item_total(i)
-                r["cogs"] += prod_cost.get(i.get("product_id") or "", 0.0) * float(i.get("qty") or 1)
+                r["cogs"] += prod_cost.get(i.get("product_id") or "", 0.0) * _qty(i.get("qty"))  # p643
                 r["shipping"] += ship_fee * share
                 r["packaging"] += pack_fee * share  # p290: تغليف المُسلَّم كلفة
             else:
@@ -548,7 +577,7 @@ async def product_pnl(days: int = Query(90, ge=1, le=365), user: dict = Depends(
         blob = f"{e.get('category') or ''} {e.get('title') or ''}".lower()
         if not any(k in blob for k in AD_CATEGORY_KEYS):
             continue
-        amt = float(e.get("amount") or 0)
+        amt = _mnum(e.get("amount"))  # p643
         ad_spend += amt
         pid = e.get("product_id")  # p290: نسبة مباشرة من تبويب الإعلانات
         if pid and pid in rows:
@@ -582,8 +611,9 @@ async def product_pnl(days: int = Query(90, ge=1, le=365), user: dict = Depends(
     # p290: مقارنة الرابح/الخاسر
     winners = [r for r in out if r["net"] > 0][:3]
     losers = sorted([r for r in out if r["net"] < 0], key=lambda r: r["net"])[:3]
-    return {"days": days, "rows": out, "winners": winners, "losers": losers,
-            "ad_spend_total": round(ad_spend, 2), "ad_attributed": round(ad_attributed, 2)}
+    return sanitize_finite_tree({"days": days, "rows": out, "winners": winners, "losers": losers,
+                                 "ad_spend_total": round(ad_spend, 2),  # p643
+                                 "ad_attributed": round(ad_attributed, 2)})
 
 
 # ============ p290: سجل المنتج — كل الطلبات والتكاليف على منتج واحد ============
@@ -601,7 +631,7 @@ async def product_history(key: str, days: int = Query(90, ge=1, le=365),
     pdoc = await db.products.find_one({"id": key}, {"_id": 0, "purchase_price": 1, "name": 1})
     prod_name = None
     if pdoc:
-        prod_cost = float(pdoc.get("purchase_price") or 0)
+        prod_cost = _mnum(pdoc.get("purchase_price"))  # p643
         prod_name = pdoc.get("name")
 
     courier_return_fee: dict = {}
@@ -622,10 +652,10 @@ async def product_history(key: str, days: int = Query(90, ge=1, le=365),
     ).sort("created_at", -1).to_list(5000)
 
     def _item_total(i: dict) -> float:
-        t = float(i.get("total") or 0)
+        t = _mnum(i.get("total"))  # p643
         if t > 0:
             return t
-        return float(i.get("price") or 0) * float(i.get("qty") or 1)
+        return _mnum(i.get("price")) * _qty(i.get("qty"))
 
     history, totals = [], {"delivered": 0, "returned": 0, "pending": 0,
                            "revenue": 0.0, "cogs": 0.0, "shipping": 0.0,
@@ -635,9 +665,9 @@ async def product_history(key: str, days: int = Query(90, ge=1, le=365),
         match = [i for i in items if i.get("product_id") == key or i.get("name") == key]
         if not match:
             continue
-        items_total = sum(_item_total(i) for i in items) or float(o.get("total") or 0) or 1.0
-        ship_fee = float(o.get("shipping_fee") or 0)
-        pack_fee = float(o.get("packaging_cost") or 0)
+        items_total = sum(_item_total(i) for i in items) or _mnum(o.get("total")) or 1.0  # p643
+        ship_fee = _mnum(o.get("shipping_fee"))
+        pack_fee = _mnum(o.get("packaging_cost"))
         ret_fee = courier_return_fee.get((o.get("courier") or "").strip().lower(), 0.0)
         st = o.get("status")
         for i in match:
@@ -676,7 +706,7 @@ async def product_history(key: str, days: int = Query(90, ge=1, le=365),
         {"product_id": key, "created_at": {"$gte": since}},
         {"_id": 0, "title": 1, "amount": 1, "date": 1, "created_at": 1},
     ).sort("created_at", -1).to_list(500)
-    ad_rows = [{"title": a.get("title"), "amount": a.get("amount"),
+    ad_rows = [{"title": a.get("title"), "amount": _mnum(a.get("amount")),  # p643
                 "date": (a.get("date") or a.get("created_at") or "")[:10]} for a in ads]
 
     return {
@@ -684,7 +714,7 @@ async def product_history(key: str, days: int = Query(90, ge=1, le=365),
         "history": history[:300],
         "totals": {k: (round(v, 2) if isinstance(v, float) else v) for k, v in totals.items()},
         "ad_expenses": ad_rows,
-        "ad_total": round(sum(float(a.get("amount") or 0) for a in ads), 2),
+        "ad_total": round(sum(_mnum(a.get("amount")) for a in ads), 2),  # p643
     }
 
 
@@ -710,7 +740,7 @@ async def pricing_suggestions(days: int = Query(90, ge=1, le=365), user: dict = 
 
     prod_cost, prod_name = {}, {}
     async for p in db.products.find({}, {"_id": 0, "id": 1, "name": 1, "purchase_price": 1}):
-        prod_cost[p.get("id")] = float(p.get("purchase_price") or 0)
+        prod_cost[p.get("id")] = _mnum(p.get("purchase_price"))  # p643
         prod_name[p.get("id")] = p.get("name") or ""
 
     stats: dict = {}
@@ -720,12 +750,12 @@ async def pricing_suggestions(days: int = Query(90, ge=1, le=365), user: dict = 
                                       "returned": 0, "ship_sum": 0.0, "rev": 0.0, "price_sum": 0.0})
 
     def _item_total(i: dict) -> float:
-        t = float(i.get("total") or 0)
-        return t if t > 0 else float(i.get("price") or 0) * float(i.get("qty") or 1)
+        t = _mnum(i.get("total"))  # p643
+        return t if t > 0 else _mnum(i.get("price")) * _qty(i.get("qty"))
 
     for o in orders:
         status = o.get("status")
-        ship_fee = float(o.get("shipping_fee") or 0)
+        ship_fee = _mnum(o.get("shipping_fee"))  # p643
         items = o.get("items") or []
         if not items:
             continue
@@ -734,7 +764,7 @@ async def pricing_suggestions(days: int = Query(90, ge=1, le=365), user: dict = 
             pid = i.get("product_id")
             if not pid:
                 continue
-            qty = float(i.get("qty") or 1)
+            qty = _qty(i.get("qty"))  # p643
             s = _s(pid, i.get("name") or prod_name.get(pid) or "منتج")
             share = _item_total(i) / items_total
             s["outcomes"] += 1
@@ -742,7 +772,7 @@ async def pricing_suggestions(days: int = Query(90, ge=1, le=365), user: dict = 
             if status == "delivered":
                 s["delivered_qty"] += qty
                 s["rev"] += _item_total(i)
-                s["price_sum"] += float(i.get("price") or 0) * qty
+                s["price_sum"] += _mnum(i.get("price")) * qty  # p643
             else:
                 s["returned"] += 1
 
@@ -754,7 +784,7 @@ async def pricing_suggestions(days: int = Query(90, ge=1, le=365), user: dict = 
     for e in expenses:
         blob = f"{e.get('category') or ''} {e.get('title') or ''}".lower()
         if any(k in blob for k in AD_CATEGORY_KEYS):
-            ad_spend += float(e.get("amount") or 0)
+            ad_spend += _mnum(e.get("amount"))  # p643
 
     total_rev = sum(s["rev"] for s in stats.values())
     out = []
@@ -788,4 +818,4 @@ async def pricing_suggestions(days: int = Query(90, ge=1, le=365), user: dict = 
         })
     order = {"losing": 0, "raise": 1, "ok": 2, "no_price": 3}
     out.sort(key=lambda r: (order.get(r["verdict"], 9), -r["real_cost"]))
-    return {"days": days, "rows": out}
+    return sanitize_finite_tree({"days": days, "rows": out})  # p643

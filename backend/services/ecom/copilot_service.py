@@ -14,6 +14,7 @@ import uuid
 from datetime import datetime, timezone, timedelta
 
 from config.database import db
+from utils.money import FINITE_BAND, finite_or_zero, sanitize_finite_tree  # p643
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +30,8 @@ async def _gather_analytics_context(days: int = 30) -> dict:
 
     # Revenue by channel
     chan_rows = await db.ecom_orders.aggregate([
-        {"$match": {"created_at": {"$gte": since}, "status": {"$nin": ["cancelled", "refunded"]}}},
+        {"$match": {"created_at": {"$gte": since}, "status": {"$nin": ["cancelled", "refunded"]},
+                    "total": dict(FINITE_BAND)}},  # p643
         {"$group": {"_id": "$channel", "revenue": {"$sum": "$total"}, "orders": {"$sum": 1}}},
         {"$sort": {"revenue": -1}},
     ]).to_list(20)
@@ -44,6 +46,8 @@ async def _gather_analytics_context(days: int = 30) -> dict:
     top_rows = await db.ecom_orders.aggregate([
         {"$match": {"created_at": {"$gte": since}, "status": {"$nin": ["cancelled", "refunded"]}}},
         {"$unwind": "$items"},
+        {"$match": {"items.qty": dict(FINITE_BAND),  # p643
+                    "items.total": dict(FINITE_BAND)}},
         {"$group": {"_id": "$items.name", "qty": {"$sum": "$items.qty"}, "revenue": {"$sum": "$items.total"}}},
         {"$sort": {"revenue": -1}},
         {"$limit": 5},
@@ -61,31 +65,34 @@ async def _gather_analytics_context(days: int = 30) -> dict:
     prev_until = since
     prev_rev = await db.ecom_orders.aggregate([
         {"$match": {"created_at": {"$gte": prev_since, "$lt": prev_until},
-                    "status": {"$nin": ["cancelled", "refunded"]}}},
+                    "status": {"$nin": ["cancelled", "refunded"]},
+                    "total": dict(FINITE_BAND)}},  # p643
         {"$group": {"_id": None, "revenue": {"$sum": "$total"}, "orders": {"$sum": 1}}},
     ]).to_list(1)
-    current_revenue = sum(r["revenue"] for r in chan_rows)
-    previous_revenue = prev_rev[0]["revenue"] if prev_rev else 0
+    current_revenue = sum(finite_or_zero(r["revenue"]) for r in chan_rows)  # p643
+    previous_revenue = finite_or_zero(prev_rev[0]["revenue"]) if prev_rev else 0  # p643
     delta_pct = round(((current_revenue - previous_revenue) / previous_revenue) * 100, 1) if previous_revenue else None
 
-    return {
+    return sanitize_finite_tree({  # p643: banded jumbo saturation -> 0, never a 500
         "period_days": days,
         "current_revenue": round(current_revenue, 2),
         "previous_period_revenue": round(previous_revenue, 2),
         "revenue_growth_pct": delta_pct,
         "channels": [
-            {"channel": r["_id"], "revenue": round(r["revenue"], 2), "orders": r["orders"]}
+            {"channel": r["_id"], "revenue": round(finite_or_zero(r["revenue"]), 2),  # p643
+             "orders": r["orders"]}
             for r in chan_rows
         ],
         "order_statuses": {r["_id"]: r["count"] for r in status_rows},
         "top_products": [
-            {"name": r["_id"], "qty": r["qty"], "revenue": round(r["revenue"], 2)}
+            {"name": r["_id"], "qty": finite_or_zero(r["qty"]),  # p643
+             "revenue": round(finite_or_zero(r["revenue"]), 2)}
             for r in top_rows
         ],
         "leads_total": leads_total,
         "leads_converted": leads_converted,
         "lead_conversion_pct": round((leads_converted / leads_total) * 100, 1) if leads_total else 0,
-    }
+    })
 
 
 _COPILOT_SYSTEM = (

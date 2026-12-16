@@ -20,6 +20,14 @@ def _sound_number(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
+def _item_list(sale) -> list:
+    """p643: only real lists iterate — a poisoned non-array `items` (string/
+    None) skips the sale's cost rows; it must never crash the report
+    (P639-D10 parity) nor zero the whole month's COGS."""
+    items = sale.get("items")
+    return items if isinstance(items, list) else []
+
+
 def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, init_cash_boxes, CURRENCY="DZD", main_db=None) -> dict:
     from utils.permissions import create_cashier_block
     router = APIRouter(tags=["stats-reports"])
@@ -117,11 +125,13 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         unread_notifications = await db.notifications.count_documents({"read": False})
 
         total_receivables = await db.debts.aggregate([
-            {"$match": {"type": "receivable", "status": {"$ne": "paid"}}},
+            {"$match": {"type": "receivable", "status": {"$ne": "paid"},
+                        "remaining_amount": dict(FINITE_BAND)}},  # p643: one NaN NaN'd the whole receivables line
             {"$group": {"_id": None, "total": {"$sum": "$remaining_amount"}}}
         ]).to_list(1)
         total_payables = await db.debts.aggregate([
-            {"$match": {"type": "payable", "status": {"$ne": "paid"}}},
+            {"$match": {"type": "payable", "status": {"$ne": "paid"},
+                        "remaining_amount": dict(FINITE_BAND)}},  # p643
             {"$group": {"_id": None, "total": {"$sum": "$remaining_amount"}}}
         ]).to_list(1)
 
@@ -280,11 +290,11 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
 
         monthly_purchase_cost = 0
         try:
-            monthly_sales = await db.sales.find({"created_at": {"$gte": month_start}, "status": {"$ne": "returned"}}, {"_id": 0, "items": 1}).to_list(1000)
-            product_ids = {item.get("product_id") for sale in monthly_sales for item in sale.get("items", [])}
+            monthly_sales = await db.sales.find({"created_at": {"$gte": month_start}, "status": {"$ne": "returned"}}, {"_id": 0, "items": 1}).to_list(5000)  # p643: cap x5 (P638-005/P642-013 parity — silent COGS truncation measured at 1005)
+            product_ids = {item.get("product_id") for sale in monthly_sales for item in _item_list(sale)}  # p643
             products_cache = await product_price_map(db, product_ids)
             for sale in monthly_sales:
-                for item in sale.get("items", []):
+                for item in _item_list(sale):  # p643
                     # p581-003: `or` swallowed the LEGAL 0 snapshot — a 0-cost
                     # gift line was re-costed at the LIVE product price
                     # (phantom +300 proven on staging). None/non-finite only.
@@ -317,7 +327,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             _ecom_pmap = await product_price_map(
                 db, (it.get("product_id") for s in ecom_sales for it in (s.get("items") or [])))
             for s in ecom_sales:
-                for it in (s.get("items") or []):
+                for it in _item_list(s):  # p643
                     _pp = it.get("purchase_price")
                     if not _sound_number(_pp):  # p581-001/003: keep legal 0, drop NaN/string
                         _pp = _ecom_pmap.get(it.get("product_id"), 0)
@@ -539,10 +549,10 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         start_date = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
         sales = await db.sales.find({"created_at": {"$gte": start_date}, "status": {"$ne": "returned"}}, {"_id": 0, "items": 1, "total": 1}).to_list(10000)
         total_revenue = sum(finite_or_zero(s.get("total")) for s in sales)  # p581-001: "abc"/NaN totals are 0, not a 500
-        docs = await product_docs_map(db, (it.get("product_id") for s in sales for it in s.get("items", [])))
+        docs = await product_docs_map(db, (it.get("product_id") for s in sales for it in _item_list(s)))  # p643
         total_cost = 0
         for sale in sales:
-            for item in sale.get("items", []):
+            for item in _item_list(sale):  # p643
                 product = docs.get(item["product_id"])
                 if product:
                     # p548: sale-time purchase_price snapshot first (the
@@ -566,7 +576,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
     async def get_detailed_profit_report(days: int = Query(30, ge=1, le=3660), admin: dict = Depends(get_tenant_admin)):  # p554
         start_date = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
         sales = await db.sales.find({"created_at": {"$gte": start_date}, "status": {"$ne": "returned"}}, {"_id": 0}).to_list(10000)
-        docs = await product_docs_map(db, (it.get("product_id") for s in sales for it in s.get("items", [])))
+        docs = await product_docs_map(db, (it.get("product_id") for s in sales for it in _item_list(s)))  # p643
 
         daily_data = {}
         product_profits = {}
@@ -576,7 +586,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
                 daily_data[sale_date] = {"revenue": 0, "cost": 0, "profit": 0, "sales_count": 0}
             daily_data[sale_date]["sales_count"] += 1
             daily_data[sale_date]["revenue"] += finite_or_zero(sale.get("total"))  # p581-001
-            for item in sale.get("items", []):
+            for item in _item_list(sale):  # p643
                 product_id = item.get("product_id")
                 if product_id:
                     product = docs.get(product_id)
@@ -654,11 +664,11 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
                                         "type": {"$nin": ["recharge_credit", "recharge_cash", "digital_subscription", "sim_activation", "card_sale"]}}, {"_id": 0}).to_list(5000)
         pos_active = [s for s in pos_docs if s.get("status") != "returned"]
         pos_returned = [s for s in pos_docs if s.get("status") == "returned"]
-        pos_ids = [it.get("product_id") for s in pos_active for it in (s.get("items") or [])]
+        pos_ids = [it.get("product_id") for s in pos_active for it in _item_list(s)]  # p643
         pmap = await product_docs_map(db, pos_ids)
         pos_profit = 0.0
         for s in pos_active:
-            for it in (s.get("items") or []):
+            for it in _item_list(s):  # p643
                 pp = it.get("purchase_price")
                 if not _sound_number(pp):  # p581-001: NaN/string snapshot -> product cost
                     pp = (pmap.get(it.get("product_id")) or {}).get("purchase_price", 0)
@@ -763,7 +773,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
                                              {"_id": 0, "total": 1, "items": 1}).to_list(3000)
         cards_profit = 0.0
         for s in card_sale_docs:
-            for it in (s.get("items") or []):
+            for it in _item_list(s):  # p643
                 # p581-003: same gift-row doctrine as the POS loop above
                 _csp = it.get("unit_price")
                 if _csp is None:
