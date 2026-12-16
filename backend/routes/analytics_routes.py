@@ -61,7 +61,9 @@ def create_analytics_routes(db, get_current_user, require_tenant):
         sales_query = {**query, "status": {"$ne": "returned"}}
 
         # Sales data
-        sales = await db.sales.find(sales_query, {"_id": 0}).to_list(length=1000)
+        # p639: cursor stream — the 1000-doc cap silently truncated the
+        # totals of any tenant beyond it (measured 2905/2906 truth)
+        sales = [s async for s in db.sales.find(sales_query, {"_id": 0})]
 
         total_sales = sum(finite_or_zero(s.get("total")) for s in sales)
         orders_count = len(sales)
@@ -70,14 +72,14 @@ def create_analytics_routes(db, get_current_user, require_tenant):
         aov = total_sales / orders_count if orders_count > 0 else 0
 
         # Orders data (for COD cancellation rate)
-        orders = await db.orders.find(query, {"_id": 0}).to_list(length=1000)
+        orders = [o async for o in db.orders.find(query, {"_id": 0})]  # p639
 
         total_orders = len(orders)
         cancelled_orders = len([o for o in orders if o.get("status") in ["cancelled", "returned", "refused"]])
         cod_cancellation_rate = (cancelled_orders / total_orders * 100) if total_orders > 0 else 0
 
         # Leads
-        leads = await db.leads.find(query, {"_id": 0}).to_list(length=1000)
+        leads = [l async for l in db.leads.find(query, {"_id": 0})]  # p639
         leads_count = len(leads)
 
         # Leads to orders conversion
@@ -89,7 +91,12 @@ def create_analytics_routes(db, get_current_user, require_tenant):
         # Top products
         product_sales = {}
         for sale in sales:
-            for item in sale.get("items", []):
+            items = sale.get("items")
+            if not isinstance(items, list):
+                continue  # p639: hostile stored doc reads as zero items
+            for item in items:
+                if not isinstance(item, dict):
+                    continue  # p639
                 pid = item.get("product_id", "unknown")
                 pname = item.get("product_name", "Unknown")
                 qty = finite_or_zero(item.get("quantity"))
@@ -147,11 +154,11 @@ def create_analytics_routes(db, get_current_user, require_tenant):
         query_month = {"created_at": {"$gte": month_start}, "status": {"$ne": "returned"}}
 
         # Today
-        sales_today = await db.sales.find(query_today, {"_id": 0, "total": 1}).to_list(length=1000)
+        sales_today = [s async for s in db.sales.find(query_today, {"_id": 0, "total": 1})]  # p639
         sales_today_total = sum(finite_or_zero(s.get("total")) for s in sales_today)
 
         # Month
-        sales_month = await db.sales.find(query_month, {"_id": 0, "total": 1}).to_list(length=1000)
+        sales_month = [s async for s in db.sales.find(query_month, {"_id": 0, "total": 1})]  # p639
         sales_month_total = sum(finite_or_zero(s.get("total")) for s in sales_month)
 
         # Products count
@@ -165,6 +172,12 @@ def create_analytics_routes(db, get_current_user, require_tenant):
         # the hardcoded qty<5 contradicted /stats and restock-suggestions
         from utils.inventory_queries import low_stock_filter
         low_stock = await db.products.count_documents(low_stock_filter())
+        # p639: real pending count — the stub answered 0 with 3 pending
+        # orders in the collection (measured); the field now tells the truth
+        pending_orders = await db.orders.count_documents({"status": "pending"})
+        # p639: real pending count — the stub answered 0 with 3 pending
+        # orders in the collection (measured); the field now tells the truth
+        pending_orders = await db.orders.count_documents({"status": "pending"})
 
         return sanitize_finite_tree({
             "success": True,
@@ -174,7 +187,7 @@ def create_analytics_routes(db, get_current_user, require_tenant):
                 "products_count": products_count,
                 "customers_count": customers_count,
                 "low_stock_count": low_stock,
-                "pending_orders": 0  # Will be calculated if orders collection exists
+                "pending_orders": pending_orders  # p639: was a lying 0 stub
             }
         })
 

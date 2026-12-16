@@ -284,6 +284,72 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
     def _orders():
         return db.kitchen_orders
 
+    # p639: factory-scope Mongo numeric guard (hoisted from _zreport_agg's
+    # p635 local) — text/NaN/±Inf stored operands read as 0, finite beyond
+    # ±1e12 clamped. One poisoned stored order must never 500 nor lie on
+    # any report endpoint sharing the _bill formula family.
+    def _mnum(expr, cap=1e12):
+        return {
+            "$cond": [
+                {"$and": [
+                    {"$isNumber": expr},
+                    {"$gte": [expr, -cap]},
+                    {"$lte": [expr, cap]},
+                ]},
+                expr,
+                {"$cond": [
+                    {"$and": [
+                        {"$isNumber": expr},
+                        {"$gt": [expr, cap]},
+                        {"$lt": [expr, 1e308]},
+                    ]},
+                    cap,
+                    {"$cond": [
+                        {"$and": [
+                            {"$isNumber": expr},
+                            {"$lt": [expr, -cap]},
+                            {"$gt": [expr, -1e308]},
+                        ]},
+                        -cap,
+                        0,
+                    ]},
+                ]},
+            ]
+        }
+
+    # p639: factory-scope Mongo numeric guard (hoisted from _zreport_agg's
+    # p635 local) — text/NaN/±Inf stored operands read as 0, finite beyond
+    # ±1e12 clamped. One poisoned stored order must never 500 nor lie on
+    # any report endpoint sharing the _bill formula family.
+    def _mnum(expr, cap=1e12):
+        return {
+            "$cond": [
+                {"$and": [
+                    {"$isNumber": expr},
+                    {"$gte": [expr, -cap]},
+                    {"$lte": [expr, cap]},
+                ]},
+                expr,
+                {"$cond": [
+                    {"$and": [
+                        {"$isNumber": expr},
+                        {"$gt": [expr, cap]},
+                        {"$lt": [expr, 1e308]},
+                    ]},
+                    cap,
+                    {"$cond": [
+                        {"$and": [
+                            {"$isNumber": expr},
+                            {"$lt": [expr, -cap]},
+                            {"$gt": [expr, -1e308]},
+                        ]},
+                        -cap,
+                        0,
+                    ]},
+                ]},
+            ]
+        }
+
     def _delivery():
         return db.delivery_orders
 
@@ -1248,32 +1314,22 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                                 "$subtract": [
                                     {
                                         "$reduce": {
-                                            "input": {"$ifNull": ["$items", []]},
+                                            "input": {"$cond": [{"$isArray": "$items"}, "$items", []]},  # p639
                                             "initialValue": 0,
                                             "in": {
                                                 "$add": [
                                                     "$$value",
                                                     {
                                                         "$multiply": [
-                                                            {
-                                                                "$ifNull": [
-                                                                    "$$this.quantity",
-                                                                    0,
-                                                                ]
-                                                            },
-                                                            {
-                                                                "$ifNull": [
-                                                                    "$$this.unit_price",
-                                                                    0,
-                                                                ]
-                                                            },
+                                                            _mnum({"$ifNull": ["$$this.quantity", 0]}),
+                                                            _mnum({"$ifNull": ["$$this.unit_price", 0]}),
                                                         ]
                                                     },
                                                 ]
                                             },
                                         }
                                     },
-                                    {"$ifNull": ["$discount.amount", 0]},
+                                    _mnum({"$ifNull": ["$discount.amount", 0]}),
                                 ]
                             },
                             0,
@@ -1297,7 +1353,11 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                                             {
                                                 "$reduce": {
                                                     "input": {
-                                                        "$ifNull": ["$items", []]
+                                                        "$cond": [
+                                                            {"$isArray": "$items"},
+                                                            "$items",
+                                                            [],
+                                                        ]
                                                     },
                                                     "initialValue": 0,
                                                     "in": {
@@ -1305,25 +1365,15 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                                                             "$$value",
                                                             {
                                                                 "$multiply": [
-                                                                    {
-                                                                        "$ifNull": [
-                                                                            "$$this.quantity",
-                                                                            0,
-                                                                        ]
-                                                                    },
-                                                                    {
-                                                                        "$ifNull": [
-                                                                            "$$this.unit_price",
-                                                                            0,
-                                                                        ]
-                                                                    },
+                                                                    _mnum({"$ifNull": ["$$this.quantity", 0]}),
+                                                                    _mnum({"$ifNull": ["$$this.unit_price", 0]}),
                                                                 ]
                                                             },
                                                         ]
                                                     },
                                                 }
                                             },
-                                            {"$ifNull": ["$discount.amount", 0]},
+                                            _mnum({"$ifNull": ["$discount.amount", 0]}),
                                         ]
                                     },
                                     0,
@@ -1331,12 +1381,12 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                             },
                             {
                                 "$reduce": {
-                                    "input": {"$ifNull": ["$payments", []]},
+                                    "input": {"$cond": [{"$isArray": "$payments"}, "$payments", []]},  # p639
                                     "initialValue": 0,
                                     "in": {
                                         "$add": [
                                             "$$value",
-                                            {"$ifNull": ["$$this.amount", 0]},
+                                            _mnum({"$ifNull": ["$$this.amount", 0]}),
                                         ]
                                     },
                                 }
@@ -1571,28 +1621,31 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
     async def waiter_stats(days: int = 7, user: dict = Depends(get_current_user)):
         days = max(1, min(int(days or 7), 90))
         since = _now() - timedelta(days=days)
+        # p639: operand-level guards — poisoned stored qty/price/discount
+        # (text/NaN/±Inf) reads as 0, non-array items as empty; sound
+        # values keep flowing (the P635 D6e doctrine)
         _bill = {
             "$max": [
                 {
                     "$subtract": [
                         {
                             "$reduce": {
-                                "input": {"$ifNull": ["$items", []]},
+                                "input": {"$cond": [{"$isArray": "$items"}, "$items", []]},
                                 "initialValue": 0,
                                 "in": {
                                     "$add": [
                                         "$$value",
                                         {
                                             "$multiply": [
-                                                {"$ifNull": ["$$this.quantity", 0]},
-                                                {"$ifNull": ["$$this.unit_price", 0]},
+                                                _mnum({"$ifNull": ["$$this.quantity", 0]}),
+                                                _mnum({"$ifNull": ["$$this.unit_price", 0]}),
                                             ]
                                         },
                                     ]
                                 },
                             }
                         },
-                        {"$ifNull": ["$discount.amount", 0]},
+                        _mnum({"$ifNull": ["$discount.amount", 0]}),
                     ]
                 },
                 0,
@@ -1604,9 +1657,9 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 _bill,
                 {
                     "$reduce": {
-                        "input": {"$ifNull": ["$payments", []]},
+                        "input": {"$cond": [{"$isArray": "$payments"}, "$payments", []]},  # p639
                         "initialValue": 0,
-                        "in": {"$add": ["$$value", {"$ifNull": ["$$this.amount", 0]}]},
+                        "in": {"$add": ["$$value", _mnum({"$ifNull": ["$$this.amount", 0]})]},
                     }
                 },
             ]
@@ -2727,35 +2780,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
     # ---------- p371: تقرير إقفال اليوم (Z) للمطعم — بتوقيت الجزائر ----------
     async def _zreport_agg(start, end) -> dict:
         # p380: نواة تجميع z-report — مشتركة بين اليوم الواحد (p371) وتقارير الفترات (p380)
-        # p635: سم الأرقام المخزنة (نص/NaN/±Inf) يُحسب 0 والسليم يتدفق — نسخة Mongo من _fnum
-        def _mnum(expr, cap=1e12):
-            return {
-                "$cond": [
-                    {"$and": [
-                        {"$isNumber": expr},
-                        {"$gte": [expr, -cap]},
-                        {"$lte": [expr, cap]},
-                    ]},
-                    expr,
-                    {"$cond": [
-                        {"$and": [
-                            {"$isNumber": expr},
-                            {"$gt": [expr, cap]},
-                            {"$lt": [expr, 1e308]},  # منتهٍ فوق السقف ⇒ يُثبَّت (سلوك _fnum)
-                        ]},
-                        cap,
-                        {"$cond": [
-                            {"$and": [
-                                {"$isNumber": expr},
-                                {"$lt": [expr, -cap]},
-                                {"$gt": [expr, -1e308]},
-                            ]},
-                            -cap,
-                            0,  # نص/NaN/±Inf ⇒ صفر
-                        ]},
-                    ]},
-                ]
-            }
+        # p635/p639: _mnum رُفع إلى نطاق المصنع — مصدر واحد للحقيقة
 
         _bill = {
             "$max": [
@@ -2763,7 +2788,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                     "$subtract": [
                         {
                             "$reduce": {
-                                "input": {"$ifNull": ["$items", []]},
+                                "input": {"$cond": [{"$isArray": "$items"}, "$items", []]},  # p639
                                 "initialValue": 0,
                                 "in": {
                                     "$add": [
@@ -2804,8 +2829,8 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                     # توحيد الدفعات: p366+ لها payments[]؛ الطلبات الأقدم المدفوعة تُشتق من payment_method
                     "pay_list": {
                         "$cond": [
-                            {"$gt": [{"$size": {"$ifNull": ["$payments", []]}}, 0]},
-                            "$payments",
+                            {"$gt": [{"$size": {"$cond": [{"$isArray": "$payments"}, "$payments", []]}}, 0]},  # p639
+                            {"$cond": [{"$isArray": "$payments"}, "$payments", []]},
                             {
                                 "$cond": [
                                     {"$eq": ["$payment_status", "paid"]},
@@ -4177,28 +4202,31 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             raise HTTPException(
                 status_code=400, detail="صيغة التاريخ غير صالحة (YYYY-MM-DD)"
             )
+        # p639: operand-level guards — poisoned stored qty/price/discount
+        # (text/NaN/±Inf) reads as 0, non-array items as empty; sound
+        # values keep flowing (the P635 D6e doctrine)
         _bill = {
             "$max": [
                 {
                     "$subtract": [
                         {
                             "$reduce": {
-                                "input": {"$ifNull": ["$items", []]},
+                                "input": {"$cond": [{"$isArray": "$items"}, "$items", []]},
                                 "initialValue": 0,
                                 "in": {
                                     "$add": [
                                         "$$value",
                                         {
                                             "$multiply": [
-                                                {"$ifNull": ["$$this.quantity", 0]},
-                                                {"$ifNull": ["$$this.unit_price", 0]},
+                                                _mnum({"$ifNull": ["$$this.quantity", 0]}),
+                                                _mnum({"$ifNull": ["$$this.unit_price", 0]}),
                                             ]
                                         },
                                     ]
                                 },
                             }
                         },
-                        {"$ifNull": ["$discount.amount", 0]},
+                        _mnum({"$ifNull": ["$discount.amount", 0]}),
                     ]
                 },
                 0,
@@ -4220,14 +4248,14 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                         "$cond": [
                             {"$eq": ["$status", "cancelled"]},
                             0,
-                            {"$ifNull": ["$discount.amount", 0]},
+                            _mnum({"$ifNull": ["$discount.amount", 0]}),  # p639
                         ]
                     },
                     # توحيد الدفعات كما في z-report: p366+ لها payments[] والأقدم يُشتق من payment_method
                     "pay_list": {
                         "$cond": [
-                            {"$gt": [{"$size": {"$ifNull": ["$payments", []]}}, 0]},
-                            "$payments",
+                            {"$gt": [{"$size": {"$cond": [{"$isArray": "$payments"}, "$payments", []]}}, 0]},  # p639
+                            {"$cond": [{"$isArray": "$payments"}, "$payments", []]},
                             {
                                 "$cond": [
                                     {"$eq": ["$payment_status", "paid"]},
@@ -4267,7 +4295,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                             },
                             "initialValue": 0,
                             "in": {
-                                "$add": ["$$value", {"$ifNull": ["$$this.amount", 0]}]
+                                "$add": ["$$value", _mnum({"$ifNull": ["$$this.amount", 0]})]  # p639
                             },
                         }
                     },
@@ -4502,28 +4530,31 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         min_idle = max(1, min(int(min_idle), 180))
         since = _now() - timedelta(days=365)
         cutoff = _now() - timedelta(days=min_idle)
+        # p639: operand-level guards — poisoned stored qty/price/discount
+        # (text/NaN/±Inf) reads as 0, non-array items as empty; sound
+        # values keep flowing (the P635 D6e doctrine)
         _bill = {
             "$max": [
                 {
                     "$subtract": [
                         {
                             "$reduce": {
-                                "input": {"$ifNull": ["$items", []]},
+                                "input": {"$cond": [{"$isArray": "$items"}, "$items", []]},
                                 "initialValue": 0,
                                 "in": {
                                     "$add": [
                                         "$$value",
                                         {
                                             "$multiply": [
-                                                {"$ifNull": ["$$this.quantity", 0]},
-                                                {"$ifNull": ["$$this.unit_price", 0]},
+                                                _mnum({"$ifNull": ["$$this.quantity", 0]}),
+                                                _mnum({"$ifNull": ["$$this.unit_price", 0]}),
                                             ]
                                         },
                                     ]
                                 },
                             }
                         },
-                        {"$ifNull": ["$discount.amount", 0]},
+                        _mnum({"$ifNull": ["$discount.amount", 0]}),
                     ]
                 },
                 0,
@@ -4541,8 +4572,8 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 "$addFields": {
                     "pay_list": {
                         "$cond": [
-                            {"$gt": [{"$size": {"$ifNull": ["$payments", []]}}, 0]},
-                            "$payments",
+                            {"$gt": [{"$size": {"$cond": [{"$isArray": "$payments"}, "$payments", []]}}, 0]},  # p639
+                            {"$cond": [{"$isArray": "$payments"}, "$payments", []]},
                             {
                                 "$cond": [
                                     {"$eq": ["$payment_status", "paid"]},
@@ -4574,7 +4605,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                             },
                             "initialValue": 0,
                             "in": {
-                                "$add": ["$$value", {"$ifNull": ["$$this.amount", 0]}]
+                                "$add": ["$$value", _mnum({"$ifNull": ["$$this.amount", 0]})]  # p639
                             },
                         }
                     }
@@ -4635,28 +4666,31 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
     ):
         days = max(1, min(int(days), 365))
         since = _now() - timedelta(days=days)
+        # p639: operand-level guards — poisoned stored qty/price/discount
+        # (text/NaN/±Inf) reads as 0, non-array items as empty; sound
+        # values keep flowing (the P635 D6e doctrine)
         _bill = {
             "$max": [
                 {
                     "$subtract": [
                         {
                             "$reduce": {
-                                "input": {"$ifNull": ["$items", []]},
+                                "input": {"$cond": [{"$isArray": "$items"}, "$items", []]},
                                 "initialValue": 0,
                                 "in": {
                                     "$add": [
                                         "$$value",
                                         {
                                             "$multiply": [
-                                                {"$ifNull": ["$$this.quantity", 0]},
-                                                {"$ifNull": ["$$this.unit_price", 0]},
+                                                _mnum({"$ifNull": ["$$this.quantity", 0]}),
+                                                _mnum({"$ifNull": ["$$this.unit_price", 0]}),
                                             ]
                                         },
                                     ]
                                 },
                             }
                         },
-                        {"$ifNull": ["$discount.amount", 0]},
+                        _mnum({"$ifNull": ["$discount.amount", 0]}),
                     ]
                 },
                 0,
@@ -4674,8 +4708,8 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 "$addFields": {
                     "pay_list": {
                         "$cond": [
-                            {"$gt": [{"$size": {"$ifNull": ["$payments", []]}}, 0]},
-                            "$payments",
+                            {"$gt": [{"$size": {"$cond": [{"$isArray": "$payments"}, "$payments", []]}}, 0]},  # p639
+                            {"$cond": [{"$isArray": "$payments"}, "$payments", []]},
                             {
                                 "$cond": [
                                     {"$eq": ["$payment_status", "paid"]},
@@ -4707,7 +4741,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                             },
                             "initialValue": 0,
                             "in": {
-                                "$add": ["$$value", {"$ifNull": ["$$this.amount", 0]}]
+                                "$add": ["$$value", _mnum({"$ifNull": ["$$this.amount", 0]})]  # p639
                             },
                         }
                     }
@@ -4775,28 +4809,31 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
     async def _top_customer_rows(days):
         days = max(1, min(int(days), 365))
         since = _now() - timedelta(days=days)
+        # p639: operand-level guards — poisoned stored qty/price/discount
+        # (text/NaN/±Inf) reads as 0, non-array items as empty; sound
+        # values keep flowing (the P635 D6e doctrine)
         _bill = {
             "$max": [
                 {
                     "$subtract": [
                         {
                             "$reduce": {
-                                "input": {"$ifNull": ["$items", []]},
+                                "input": {"$cond": [{"$isArray": "$items"}, "$items", []]},
                                 "initialValue": 0,
                                 "in": {
                                     "$add": [
                                         "$$value",
                                         {
                                             "$multiply": [
-                                                {"$ifNull": ["$$this.quantity", 0]},
-                                                {"$ifNull": ["$$this.unit_price", 0]},
+                                                _mnum({"$ifNull": ["$$this.quantity", 0]}),
+                                                _mnum({"$ifNull": ["$$this.unit_price", 0]}),
                                             ]
                                         },
                                     ]
                                 },
                             }
                         },
-                        {"$ifNull": ["$discount.amount", 0]},
+                        _mnum({"$ifNull": ["$discount.amount", 0]}),
                     ]
                 },
                 0,
@@ -4814,8 +4851,8 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 "$addFields": {
                     "pay_list": {
                         "$cond": [
-                            {"$gt": [{"$size": {"$ifNull": ["$payments", []]}}, 0]},
-                            "$payments",
+                            {"$gt": [{"$size": {"$cond": [{"$isArray": "$payments"}, "$payments", []]}}, 0]},  # p639
+                            {"$cond": [{"$isArray": "$payments"}, "$payments", []]},
                             {
                                 "$cond": [
                                     {"$eq": ["$payment_status", "paid"]},
@@ -4847,7 +4884,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                             },
                             "initialValue": 0,
                             "in": {
-                                "$add": ["$$value", {"$ifNull": ["$$this.amount", 0]}]
+                                "$add": ["$$value", _mnum({"$ifNull": ["$$this.amount", 0]})]  # p639
                             },
                         }
                     }
@@ -5173,28 +5210,31 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
     ):
         days = max(1, min(int(days), 365))
         since = _now() - timedelta(days=days)
+        # p639: operand-level guards — poisoned stored qty/price/discount
+        # (text/NaN/±Inf) reads as 0, non-array items as empty; sound
+        # values keep flowing (the P635 D6e doctrine)
         _bill = {
             "$max": [
                 {
                     "$subtract": [
                         {
                             "$reduce": {
-                                "input": {"$ifNull": ["$items", []]},
+                                "input": {"$cond": [{"$isArray": "$items"}, "$items", []]},
                                 "initialValue": 0,
                                 "in": {
                                     "$add": [
                                         "$$value",
                                         {
                                             "$multiply": [
-                                                {"$ifNull": ["$$this.quantity", 0]},
-                                                {"$ifNull": ["$$this.unit_price", 0]},
+                                                _mnum({"$ifNull": ["$$this.quantity", 0]}),
+                                                _mnum({"$ifNull": ["$$this.unit_price", 0]}),
                                             ]
                                         },
                                     ]
                                 },
                             }
                         },
-                        {"$ifNull": ["$discount.amount", 0]},
+                        _mnum({"$ifNull": ["$discount.amount", 0]}),
                     ]
                 },
                 0,
@@ -5213,8 +5253,8 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                     "cxl": {"$eq": ["$status", "cancelled"]},
                     "pay_list": {
                         "$cond": [
-                            {"$gt": [{"$size": {"$ifNull": ["$payments", []]}}, 0]},
-                            "$payments",
+                            {"$gt": [{"$size": {"$cond": [{"$isArray": "$payments"}, "$payments", []]}}, 0]},  # p639
+                            {"$cond": [{"$isArray": "$payments"}, "$payments", []]},
                             {
                                 "$cond": [
                                     {"$eq": ["$payment_status", "paid"]},
@@ -5246,7 +5286,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                             },
                             "initialValue": 0,
                             "in": {
-                                "$add": ["$$value", {"$ifNull": ["$$this.amount", 0]}]
+                                "$add": ["$$value", _mnum({"$ifNull": ["$$this.amount", 0]})]  # p639
                             },
                         }
                     }
@@ -5301,28 +5341,31 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
     ):
         days = max(1, min(int(days), 90))
         since = _now() - timedelta(days=days)
+        # p639: operand-level guards — poisoned stored qty/price/discount
+        # (text/NaN/±Inf) reads as 0, non-array items as empty; sound
+        # values keep flowing (the P635 D6e doctrine)
         _bill = {
             "$max": [
                 {
                     "$subtract": [
                         {
                             "$reduce": {
-                                "input": {"$ifNull": ["$items", []]},
+                                "input": {"$cond": [{"$isArray": "$items"}, "$items", []]},
                                 "initialValue": 0,
                                 "in": {
                                     "$add": [
                                         "$$value",
                                         {
                                             "$multiply": [
-                                                {"$ifNull": ["$$this.quantity", 0]},
-                                                {"$ifNull": ["$$this.unit_price", 0]},
+                                                _mnum({"$ifNull": ["$$this.quantity", 0]}),
+                                                _mnum({"$ifNull": ["$$this.unit_price", 0]}),
                                             ]
                                         },
                                     ]
                                 },
                             }
                         },
-                        {"$ifNull": ["$discount.amount", 0]},
+                        _mnum({"$ifNull": ["$discount.amount", 0]}),
                     ]
                 },
                 0,
@@ -5346,8 +5389,8 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                     "bill": _bill,
                     "pay_list": {
                         "$cond": [
-                            {"$gt": [{"$size": {"$ifNull": ["$payments", []]}}, 0]},
-                            "$payments",
+                            {"$gt": [{"$size": {"$cond": [{"$isArray": "$payments"}, "$payments", []]}}, 0]},  # p639
+                            {"$cond": [{"$isArray": "$payments"}, "$payments", []]},
                             {
                                 "$cond": [
                                     {"$eq": ["$payment_status", "paid"]},
@@ -5379,7 +5422,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                             },
                             "initialValue": 0,
                             "in": {
-                                "$add": ["$$value", {"$ifNull": ["$$this.amount", 0]}]
+                                "$add": ["$$value", _mnum({"$ifNull": ["$$this.amount", 0]})]  # p639
                             },
                         }
                     }
@@ -5459,28 +5502,31 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             raise HTTPException(
                 status_code=400, detail="صيغة التاريخ غير صالحة (YYYY-MM-DD)"
             )
+        # p639: operand-level guards — poisoned stored qty/price/discount
+        # (text/NaN/±Inf) reads as 0, non-array items as empty; sound
+        # values keep flowing (the P635 D6e doctrine)
         _bill = {
             "$max": [
                 {
                     "$subtract": [
                         {
                             "$reduce": {
-                                "input": {"$ifNull": ["$items", []]},
+                                "input": {"$cond": [{"$isArray": "$items"}, "$items", []]},
                                 "initialValue": 0,
                                 "in": {
                                     "$add": [
                                         "$$value",
                                         {
                                             "$multiply": [
-                                                {"$ifNull": ["$$this.quantity", 0]},
-                                                {"$ifNull": ["$$this.unit_price", 0]},
+                                                _mnum({"$ifNull": ["$$this.quantity", 0]}),
+                                                _mnum({"$ifNull": ["$$this.unit_price", 0]}),
                                             ]
                                         },
                                     ]
                                 },
                             }
                         },
-                        {"$ifNull": ["$discount.amount", 0]},
+                        _mnum({"$ifNull": ["$discount.amount", 0]}),
                     ]
                 },
                 0,
@@ -5499,8 +5545,8 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 "$addFields": {
                     "pay_list": {
                         "$cond": [
-                            {"$gt": [{"$size": {"$ifNull": ["$payments", []]}}, 0]},
-                            "$payments",
+                            {"$gt": [{"$size": {"$cond": [{"$isArray": "$payments"}, "$payments", []]}}, 0]},  # p639
+                            {"$cond": [{"$isArray": "$payments"}, "$payments", []]},
                             {
                                 "$cond": [
                                     {"$eq": ["$payment_status", "paid"]},
@@ -5532,7 +5578,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                             },
                             "initialValue": 0,
                             "in": {
-                                "$add": ["$$value", {"$ifNull": ["$$this.amount", 0]}]
+                                "$add": ["$$value", _mnum({"$ifNull": ["$$this.amount", 0]})]  # p639
                             },
                         }
                     }
@@ -5597,10 +5643,10 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 "$addFields": {
                     "qty": {
                         "$reduce": {
-                            "input": {"$ifNull": ["$items", []]},
+                            "input": {"$cond": [{"$isArray": "$items"}, "$items", []]},  # p639
                             "initialValue": 0,
                             "in": {
-                                "$add": ["$$value", {"$ifNull": ["$$this.quantity", 0]}]
+                                "$add": ["$$value", _mnum({"$ifNull": ["$$this.quantity", 0]})]  # p639
                             },
                         }
                     },
@@ -5665,28 +5711,31 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
     async def sales_by_hour_csv(days: int = 30, user: dict = Depends(get_current_user)):
         days = max(1, min(int(days), 90))
         since = _now() - timedelta(days=days)
+        # p639: operand-level guards — poisoned stored qty/price/discount
+        # (text/NaN/±Inf) reads as 0, non-array items as empty; sound
+        # values keep flowing (the P635 D6e doctrine)
         _bill = {
             "$max": [
                 {
                     "$subtract": [
                         {
                             "$reduce": {
-                                "input": {"$ifNull": ["$items", []]},
+                                "input": {"$cond": [{"$isArray": "$items"}, "$items", []]},
                                 "initialValue": 0,
                                 "in": {
                                     "$add": [
                                         "$$value",
                                         {
                                             "$multiply": [
-                                                {"$ifNull": ["$$this.quantity", 0]},
-                                                {"$ifNull": ["$$this.unit_price", 0]},
+                                                _mnum({"$ifNull": ["$$this.quantity", 0]}),
+                                                _mnum({"$ifNull": ["$$this.unit_price", 0]}),
                                             ]
                                         },
                                     ]
                                 },
                             }
                         },
-                        {"$ifNull": ["$discount.amount", 0]},
+                        _mnum({"$ifNull": ["$discount.amount", 0]}),
                     ]
                 },
                 0,
@@ -5700,8 +5749,8 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                     "cxl": {"$eq": ["$status", "cancelled"]},
                     "pay_list": {
                         "$cond": [
-                            {"$gt": [{"$size": {"$ifNull": ["$payments", []]}}, 0]},
-                            "$payments",
+                            {"$gt": [{"$size": {"$cond": [{"$isArray": "$payments"}, "$payments", []]}}, 0]},  # p639
+                            {"$cond": [{"$isArray": "$payments"}, "$payments", []]},
                             {
                                 "$cond": [
                                     {"$eq": ["$payment_status", "paid"]},
@@ -5736,7 +5785,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                             },
                             "initialValue": 0,
                             "in": {
-                                "$add": ["$$value", {"$ifNull": ["$$this.amount", 0]}]
+                                "$add": ["$$value", _mnum({"$ifNull": ["$$this.amount", 0]})]  # p639
                             },
                         }
                     },
@@ -5958,7 +6007,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                         "$group": {
                             "_id": {"$ifNull": ["$cancel_reason", ""]},
                             "count": {"$sum": 1},
-                            "value": {"$sum": {"$ifNull": ["$total", 0]}},
+                            "value": {"$sum": _mnum({"$ifNull": ["$total", 0]})}  # p639,
                         }
                     },
                     {"$sort": {"count": -1}},
@@ -5966,28 +6015,31 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             )
             .to_list(100)
         )
+        # p639: operand-level guards — poisoned stored qty/price/discount
+        # (text/NaN/±Inf) reads as 0, non-array items as empty; sound
+        # values keep flowing (the P635 D6e doctrine)
         _bill = {
             "$max": [
                 {
                     "$subtract": [
                         {
                             "$reduce": {
-                                "input": {"$ifNull": ["$items", []]},
+                                "input": {"$cond": [{"$isArray": "$items"}, "$items", []]},
                                 "initialValue": 0,
                                 "in": {
                                     "$add": [
                                         "$$value",
                                         {
                                             "$multiply": [
-                                                {"$ifNull": ["$$this.quantity", 0]},
-                                                {"$ifNull": ["$$this.unit_price", 0]},
+                                                _mnum({"$ifNull": ["$$this.quantity", 0]}),
+                                                _mnum({"$ifNull": ["$$this.unit_price", 0]}),
                                             ]
                                         },
                                     ]
                                 },
                             }
                         },
-                        {"$ifNull": ["$discount.amount", 0]},
+                        _mnum({"$ifNull": ["$discount.amount", 0]}),
                     ]
                 },
                 0,
@@ -6081,15 +6133,15 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                     "cxl": {"$eq": ["$status", "cancelled"]},
                     "bill": {
                         "$reduce": {
-                            "input": {"$ifNull": ["$items", []]},
+                            "input": {"$cond": [{"$isArray": "$items"}, "$items", []]},  # p639
                             "initialValue": 0,
                             "in": {
                                 "$add": [
                                     "$$value",
                                     {
                                         "$multiply": [
-                                            {"$ifNull": ["$$this.quantity", 0]},
-                                            {"$ifNull": ["$$this.unit_price", 0]},
+                                            _mnum({"$ifNull": ["$$this.quantity", 0]}),
+                                            _mnum({"$ifNull": ["$$this.unit_price", 0]}),
                                         ]
                                     },
                                 ]
@@ -6702,28 +6754,31 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
     ):
         days = max(1, min(int(days), 365))
         since = _now() - timedelta(days=days)
+        # p639: operand-level guards — poisoned stored qty/price/discount
+        # (text/NaN/±Inf) reads as 0, non-array items as empty; sound
+        # values keep flowing (the P635 D6e doctrine)
         _bill = {
             "$max": [
                 {
                     "$subtract": [
                         {
                             "$reduce": {
-                                "input": {"$ifNull": ["$items", []]},
+                                "input": {"$cond": [{"$isArray": "$items"}, "$items", []]},
                                 "initialValue": 0,
                                 "in": {
                                     "$add": [
                                         "$$value",
                                         {
                                             "$multiply": [
-                                                {"$ifNull": ["$$this.quantity", 0]},
-                                                {"$ifNull": ["$$this.unit_price", 0]},
+                                                _mnum({"$ifNull": ["$$this.quantity", 0]}),
+                                                _mnum({"$ifNull": ["$$this.unit_price", 0]}),
                                             ]
                                         },
                                     ]
                                 },
                             }
                         },
-                        {"$ifNull": ["$discount.amount", 0]},
+                        _mnum({"$ifNull": ["$discount.amount", 0]}),
                     ]
                 },
                 0,
@@ -6741,8 +6796,8 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                     "bill": _bill,
                     "pay_list": {
                         "$cond": [
-                            {"$gt": [{"$size": {"$ifNull": ["$payments", []]}}, 0]},
-                            "$payments",
+                            {"$gt": [{"$size": {"$cond": [{"$isArray": "$payments"}, "$payments", []]}}, 0]},  # p639
+                            {"$cond": [{"$isArray": "$payments"}, "$payments", []]},
                             {
                                 "$cond": [
                                     {"$eq": ["$payment_status", "paid"]},
@@ -6770,7 +6825,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                                 "_id": "$pay_list.method",
                                 "payments": {"$sum": 1},
                                 "amount": {
-                                    "$sum": {"$ifNull": ["$pay_list.amount", 0]}
+                                    "$sum": _mnum({"$ifNull": ["$pay_list.amount", 0]})  # p639
                                 },
                             }
                         },
