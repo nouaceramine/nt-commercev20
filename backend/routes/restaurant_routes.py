@@ -3057,7 +3057,16 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
     _dz = timezone(timedelta(hours=1))
 
     def _day_iso(d: Optional[str] = None) -> str:
-        return (str(d) if d else _now().astimezone(_dz).date().isoformat())[:10]
+        s = (str(d) if d else _now().astimezone(_dz).date().isoformat())[:10]
+        if d:
+            # p637-006: التاريخ لم يُتحقق منه قط — «GARBAGE!» قُبل (200) واستُحق
+            # عنه أجر يوم لا وجود له (مقاس: الرصيد قفز +أجرة كاملة). السلاسل
+            # الفارغة تبقى بسلوك «اليوم» القديم.
+            try:
+                datetime.fromisoformat(s)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="تاريخ غير صالح")
+        return s
 
     async def _worker_fin(wid: str) -> dict:
         w = await db.workers.find_one({"id": wid}, {"_id": 0})
@@ -3067,7 +3076,14 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         att = await db.worker_attendance.find(
             {"worker_id": wid, "present": True}, {"_id": 0, "date": 1}
         ).to_list(5000)
-        accrued = round(len(att) * wage, 2)
+        # p637-005: لا فهرس فريد على (worker_id, date) — وثيقة حضور مكررة
+        # (سباق upsert أو استيراد معطوب) كانت تُحسب يومًا ثانيًا فتتضاعف
+        # الأجرة (مقاس: present_days=5 وأجر 750 بدل 4/600). الاستحقاق بالأيام
+        # المميزة نصية التاريخ — قراءة صادقة حتى مع تكرار مخزن. الجدار
+        # البنيوي (فهرس فريد) قرار مالك بسبب مخاطر الهجرة.
+        present_days = len({a.get("date") for a in att
+                            if isinstance(a.get("date"), str)})
+        accrued = round(present_days * wage, 2)
         adv = await db.worker_advances.find(
             {"worker_id": wid}, {"_id": 0, "amount": 1}
         ).to_list(5000)
@@ -3077,7 +3093,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         ).to_list(5000)
         pay_total = round(sum(_fnum(x.get("amount")) for x in pays), 2)
         return {
-            "present_days": len(att),
+            "present_days": present_days,
             "wages_accrued": accrued,
             "advances_total": adv_total,
             "payouts_total": pay_total,
@@ -3088,11 +3104,17 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
     async def list_workers(user: dict = Depends(_workers_view)):
         ws = await db.workers.find({}, {"_id": 0}).sort("created_at", 1).to_list(500)
         out = []
+        skipped = 0
         for w in ws:
+            # p637-004: وثيقة عامل بلا id كانت تُسقط قائمة الرواتب كلها
+            # KeyError ⇒ 500 (مقاس) — تُتخطّى وتُحصى (امتداد عقد متوافق).
+            if not isinstance(w.get("id"), str) or not w.get("id"):
+                skipped += 1
+                continue
             # p599-001: الحقل الخام نفسه قد يكون مسمومًا (موروث ما قبل الجدران)
             out.append({**w, "daily_wage": _fnum(w.get("daily_wage")),
                         **await _worker_fin(w["id"])})
-        return {"workers": out}
+        return {"workers": out, "skipped_malformed": skipped}
 
     @router.post("/workers")
     async def create_worker(
@@ -3153,6 +3175,10 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             if res.matched_count != 1:
                 raise HTTPException(status_code=404, detail="العامل غير موجود")
         w = await db.workers.find_one({"id": wid}, {"_id": 0})
+        # p637-001: جسم لا يُنتج $set ({} أو حقول فارغة) يتجاوز حارس `if upd:`
+        # ثم كان `{**w}` يُفكّ None ⇒ 500 على عامل مجهول بدل 404 (مقاس).
+        if not w:
+            raise HTTPException(status_code=404, detail="العامل غير موجود")
         return {**w, "daily_wage": _fnum(w.get("daily_wage")),
                 **await _worker_fin(wid)}
 
@@ -3175,11 +3201,26 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         att = await db.worker_attendance.find(
             {"date": day}, {"_id": 0, "worker_id": 1, "present": 1}
         ).to_list(1000)
-        pmap = {a["worker_id"]: bool(a.get("present")) for a in att}
-        return {
-            "date": day,
-            "items": [{**w, "present": pmap.get(w["id"], False)} for w in ws],
-        }
+        # p637-002: وثيقة حضور بلا worker_id كانت تُسقط لوحة اليوم كلها
+        # KeyError ⇒ 500 (مقاس) — تُتخطّى وتُحصى. p637-004: وثيقة عامل بلا
+        # id كذلك. p637-007: الأجرة كانت تُعرض خامًا — NaN مخزنة أعمت اللوحة
+        # (500 مقاس) بينما list_workers يعقمها بـ_fnum منذ p599-001.
+        skipped = 0
+        pmap = {}
+        for a in att:
+            _aw = a.get("worker_id")
+            if not isinstance(_aw, str) or not _aw:
+                skipped += 1
+                continue
+            pmap[_aw] = bool(a.get("present"))
+        items = []
+        for w in ws:
+            if not isinstance(w.get("id"), str) or not w.get("id"):
+                skipped += 1
+                continue
+            items.append({**w, "daily_wage": _fnum(w.get("daily_wage")),
+                          "present": pmap.get(w["id"], False)})
+        return {"date": day, "items": items, "skipped_malformed": skipped}
 
     @router.post("/workers/{wid}/attendance")
     async def set_attendance(
@@ -3265,31 +3306,42 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             {"worker_id": wid}, {"_id": 0, "date": 1, "amount": 1, "notes": 1}
         ).to_list(5000)
         rows = []
+        # p637-005: صفوف الحضور تُدمج باليوم (الحاضر يُفضَّل) — التكرار
+        # المخزن كان يُظهر اليوم صفين ويضاعف الاستحقاق.
+        seen_att = {}
         for a in att:
+            _ad = a.get("date") if isinstance(a.get("date"), str) else ""
+            _pr = bool(a.get("present"))
+            _prev = seen_att.get(_ad)
+            if _prev is None or (_pr and not _prev[1]):
+                seen_att[_ad] = (a, _pr)
+        for _ad, (a, _pr) in seen_att.items():
             rows.append({
                 "kind": "attendance",
-                "date": a.get("date") or "",
-                "present": bool(a.get("present")),
-                "amount": wage if a.get("present") else 0,
+                "date": _ad,
+                "present": _pr,
+                "amount": wage if _pr else 0,
                 "notes": "",
             })
+        # p637-003: تاريخ مالي مخزن غير نصي (رقم 5 مثلًا) كان يكسر فرز الدفتر
+        # TypeError ⇒ 500 (مقاس) — التاريخ والملاحظات يُعقمان نصيًا (_txt).
         for x in adv:
             rows.append({
                 "kind": "advance",
-                "date": x.get("date") or "",
+                "date": _txt(x.get("date")),
                 "present": None,
                 "amount": _fnum(x.get("amount")),
-                "notes": x.get("notes") or "",
+                "notes": _txt(x.get("notes")),
             })
         for x in pays:
             rows.append({
                 "kind": "payout",
-                "date": x.get("date") or "",
+                "date": _txt(x.get("date")),
                 "present": None,
                 "amount": _fnum(x.get("amount")),
-                "notes": x.get("notes") or "",
+                "notes": _txt(x.get("notes")),
             })
-        rows.sort(key=lambda r: r.get("date") or "", reverse=True)
+        rows.sort(key=lambda r: r["date"], reverse=True)
         return {"worker": {**w, "daily_wage": wage}, "rows": rows,
                 **await _worker_fin(wid)}
 
