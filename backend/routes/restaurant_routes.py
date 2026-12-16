@@ -2727,6 +2727,36 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
     # ---------- p371: تقرير إقفال اليوم (Z) للمطعم — بتوقيت الجزائر ----------
     async def _zreport_agg(start, end) -> dict:
         # p380: نواة تجميع z-report — مشتركة بين اليوم الواحد (p371) وتقارير الفترات (p380)
+        # p635: سم الأرقام المخزنة (نص/NaN/±Inf) يُحسب 0 والسليم يتدفق — نسخة Mongo من _fnum
+        def _mnum(expr, cap=1e12):
+            return {
+                "$cond": [
+                    {"$and": [
+                        {"$isNumber": expr},
+                        {"$gte": [expr, -cap]},
+                        {"$lte": [expr, cap]},
+                    ]},
+                    expr,
+                    {"$cond": [
+                        {"$and": [
+                            {"$isNumber": expr},
+                            {"$gt": [expr, cap]},
+                            {"$lt": [expr, 1e308]},  # منتهٍ فوق السقف ⇒ يُثبَّت (سلوك _fnum)
+                        ]},
+                        cap,
+                        {"$cond": [
+                            {"$and": [
+                                {"$isNumber": expr},
+                                {"$lt": [expr, -cap]},
+                                {"$gt": [expr, -1e308]},
+                            ]},
+                            -cap,
+                            0,  # نص/NaN/±Inf ⇒ صفر
+                        ]},
+                    ]},
+                ]
+            }
+
         _bill = {
             "$max": [
                 {
@@ -2740,15 +2770,15 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                                         "$$value",
                                         {
                                             "$multiply": [
-                                                {"$ifNull": ["$$this.quantity", 0]},
-                                                {"$ifNull": ["$$this.unit_price", 0]},
+                                                _mnum({"$ifNull": ["$$this.quantity", 0]}),
+                                                _mnum({"$ifNull": ["$$this.unit_price", 0]}),
                                             ]
                                         },
                                     ]
                                 },
                             }
                         },
-                        {"$ifNull": ["$discount.amount", 0]},
+                        _mnum({"$ifNull": ["$discount.amount", 0]}),
                     ]
                 },
                 0,
@@ -2815,7 +2845,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                             "$group": {
                                 "_id": "$pay_list.method",
                                 "amount": {
-                                    "$sum": {"$ifNull": ["$pay_list.amount", 0]}
+                                    "$sum": _mnum({"$ifNull": ["$pay_list.amount", 0]})  # p635
                                 },
                                 "count": {"$sum": 1},
                             }
@@ -2828,7 +2858,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                         {
                             "$group": {
                                 "_id": "$items.product_name",
-                                "qty": {"$sum": "$items.quantity"},
+                                "qty": {"$sum": _mnum("$items.quantity")},  # p635
                             }
                         },
                         {"$sort": {"qty": -1}},
@@ -2858,7 +2888,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         methods = [
             {
                 "method": m["_id"],
-                "amount": round(float(m.get("amount") or 0), 2),
+                "amount": round(_fnum(m.get("amount")), 2),  # p635
                 "count": m["count"],
             }
             for m in (fac.get("methods") or [])
@@ -2866,8 +2896,8 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         return {
             "orders": ov.get("orders", 0),
             "cancelled": ov.get("cancelled", 0),
-            "discounts": round(float(ov.get("discounts") or 0), 2),
-            "avg_order": round(float(ov.get("avg_bill") or 0), 2),
+            "discounts": round(_fnum(ov.get("discounts")), 2),  # p635
+            "avg_order": round(_fnum(ov.get("avg_bill")), 2),  # p635
             "revenue": round(
                 sum(m["amount"] for m in methods if m["method"] != "debt"), 2
             ),
@@ -3019,6 +3049,10 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         if x < -cap:
             return -cap
         return x
+
+    def _txt(v):
+        """p635 (عقيدة P615-002): قيمة نصية آمنة للعرض — غير النص (NaN/رقم/None) فارغ."""
+        return v if isinstance(v, str) else ""
 
     _dz = timezone(timedelta(hours=1))
 
@@ -3279,7 +3313,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         end = start + timedelta(days=1)
         s_iso, e_iso = start.isoformat(), end.isoformat()
         zr = await _zreport_agg(start, end)
-        income = round(float(zr.get("revenue") or 0), 2)
+        income = round(_fnum(zr.get("revenue")), 2)  # p635
 
         exp_docs = await db.expenses.find(
             {"date": {"$gte": s_iso, "$lt": e_iso}}, {"_id": 0}
@@ -3289,9 +3323,9 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         for e in exp_docs:
             if (e.get("currency") or "DZD") != "DZD":
                 continue
-            amt = float(e.get("amount") or 0)
+            amt = _fnum(e.get("amount"))  # p635
             exp_total += amt
-            c = (e.get("category") or "أخرى").strip() or "أخرى"
+            c = (_txt(e.get("category")) or "أخرى").strip() or "أخرى"  # p635
             by_cat[c] = round(by_cat.get(c, 0.0) + amt, 2)
         exp_total = round(exp_total, 2)
 
@@ -3299,8 +3333,8 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             {"created_at": {"$gte": s_iso, "$lt": e_iso}},
             {"_id": 0, "id": 1, "code": 1, "supplier_name": 1, "total": 1, "paid_amount": 1},
         ).to_list(1000)
-        pur_paid = round(sum(float(p.get("paid_amount") or 0) for p in pur_docs), 2)
-        pur_total = round(sum(float(p.get("total") or 0) for p in pur_docs), 2)
+        pur_paid = round(sum(_fnum(p.get("paid_amount")) for p in pur_docs), 2)  # p635
+        pur_total = round(sum(_fnum(p.get("total")) for p in pur_docs), 2)  # p635
 
         # p597: أجور عمال الحاضرين اليوم — تُخصم تلقائيًا من صافي اليوم وتظهر في العمليات اليومية
         att_today = await db.worker_attendance.find(
@@ -3341,15 +3375,15 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             "wages_today": wages_today,
             "wages_workers": wages_workers,
             "expenses": [
-                {
-                    "id": e.get("id"),
-                    "title": e.get("title"),
-                    "category": e.get("category"),
-                    "amount": e.get("amount"),
-                    "notes": e.get("notes") or "",
-                    "date": e.get("date"),
+                {  # p635: تعقيم العرض — السم المخزن لا يكسر اللوحة
+                    "id": _txt(e.get("id")),
+                    "title": _txt(e.get("title")),
+                    "category": _txt(e.get("category")),
+                    "amount": _fnum(e.get("amount")),
+                    "notes": _txt(e.get("notes")),
+                    "date": _txt(e.get("date")),
                 }
-                for e in sorted(exp_docs, key=lambda e: e.get("date") or "", reverse=True)[:50]
+                for e in sorted(exp_docs, key=lambda e: _txt(e.get("date")), reverse=True)[:50]
                 if (e.get("currency") or "DZD") == "DZD"
             ],
         }

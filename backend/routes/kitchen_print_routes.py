@@ -4,7 +4,10 @@
 Configuration lives under printer_settings (id "default").kitchen_printer:
   {enabled, host, port, auto_print, encoding, width, copies, store_name}
 """
-from fastapi import APIRouter, Depends, HTTPException
+import math
+from datetime import datetime
+
+from fastapi import APIRouter, Depends, HTTPException  # p635
 from pydantic import BaseModel, Field
 
 from services.escpos import (
@@ -73,6 +76,51 @@ class KitchenPrinterIn(BaseModel):
     mode: str = "direct"  # p623: direct (server→printer) | agent (LAN agent polls)
 
 
+def _safe_int(v, default, lo, hi):
+    """p635: stored-pre-wall numerics may be NaN/text — default + clamp."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(f):
+        return default
+    return max(lo, min(int(f), hi))
+
+
+def _safe_kp(kp: dict) -> dict:
+    """p635 (عقيدة P615-002): تعقيم إعدادات الطابعة المخزنة للعرض والاستخدام —
+    السم لا يكسر القراءة ولا تذكرة الاختبار؛ يُعرض بالقيم الافتراضية."""
+    out = dict(kp or {})
+    out["port"] = _safe_int(out.get("port", DEFAULT_PORT), DEFAULT_PORT, 1, 65535)
+    out["width"] = _safe_int(out.get("width", DEFAULT_WIDTH), DEFAULT_WIDTH, 24, 48)
+    out["copies"] = _safe_int(out.get("copies", 1), 1, 1, 3)
+    if out.get("encoding") not in SUPPORTED_ENCODINGS:
+        out["encoding"] = "cp1256"
+    if (out.get("mode") or "direct") not in ("direct", "agent"):
+        out["mode"] = "direct"
+    for k in ("host", "store_name"):
+        if not isinstance(out.get(k), str):
+            out[k] = ""
+    out["enabled"] = bool(out.get("enabled"))
+    out["auto_print"] = bool(out.get("auto_print"))
+    return out
+
+
+def _json_safe(obj):
+    """p635: strict-JSON read defense for stored print jobs — NaN/Inf -> 0."""
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else 0
+    if isinstance(obj, datetime):
+        return obj.isoformat()
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items() if k != "_id"}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+
 def create_kitchen_print_routes(db, get_current_user, get_tenant_admin) -> dict:
     router = APIRouter(prefix="/kitchen-print", tags=["kitchen-print"])
 
@@ -80,7 +128,7 @@ def create_kitchen_print_routes(db, get_current_user, get_tenant_admin) -> dict:
     async def get_kp_settings(user: dict = Depends(get_current_user)):
         doc = await db.printer_settings.find_one({"id": "default"}, {"_id": 0}) or {}
         kp = {**_DEFAULT_KP, **(doc.get("kitchen_printer") or {})}
-        return {"kitchen_printer": kp}
+        return {"kitchen_printer": _safe_kp(kp)}  # p635
 
     @router.put("/settings")
     async def put_kp_settings(data: KitchenPrinterIn, admin: dict = Depends(get_tenant_admin)):
@@ -99,7 +147,7 @@ def create_kitchen_print_routes(db, get_current_user, get_tenant_admin) -> dict:
     @router.post("/test")
     async def test_kp(admin: dict = Depends(get_tenant_admin)):
         doc = await db.printer_settings.find_one({"id": "default"}, {"_id": 0}) or {}
-        kp = {**_DEFAULT_KP, **(doc.get("kitchen_printer") or {})}
+        kp = _safe_kp({**_DEFAULT_KP, **(doc.get("kitchen_printer") or {})})  # p635
         if not kp.get("host"):
             raise HTTPException(status_code=400, detail="عنوان الطابعة غير مضبوط")
         payload = build_test_escpos(kp.get("store_name", ""), kp["encoding"], kp["width"])
@@ -134,7 +182,7 @@ def create_kitchen_print_routes(db, get_current_user, get_tenant_admin) -> dict:
                  "$inc": {"attempts": 1}},
             )
             j["status"] = "delivered"
-            jobs.append(j)
+            jobs.append(_json_safe(j))  # p635
         # heartbeat — تعرضه الواجهة كـ«الوكيل متصل»
         await db.printer_settings.update_one(
             {"id": "default"},
@@ -177,6 +225,8 @@ def create_kitchen_print_routes(db, get_current_user, get_tenant_admin) -> dict:
         doc = await db.printer_settings.find_one({"id": "default"}, {"_id": 0}) or {}
         kp = {**_DEFAULT_KP, **(doc.get("kitchen_printer") or {})}
         last = kp.get("agent_last_seen")
+        if not isinstance(last, str):  # p635: سم مخزن لا يكسر strict-JSON
+            last = None
         online = False
         if last:
             try:
