@@ -79,7 +79,7 @@ def create_analytics_routes(db, get_current_user, require_tenant):
         cod_cancellation_rate = (cancelled_orders / total_orders * 100) if total_orders > 0 else 0
 
         # Leads
-        leads = [l async for l in db.leads.find(query, {"_id": 0})]  # p639
+        leads = [lead async for lead in db.leads.find(query, {"_id": 0})]  # p639
         leads_count = len(leads)
 
         # Leads to orders conversion
