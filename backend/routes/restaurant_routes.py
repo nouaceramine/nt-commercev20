@@ -2952,10 +2952,14 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                     or "أخرى"
                 )
                 a = agg.setdefault(fam, {"family": fam, "qty": 0.0, "amount": 0.0})
-                q = float(it.get("quantity") or 0)
+                # p634-001: قراءة مُصفّرة للسم المخزن (NaN/Inf/نص يُحسب 0 — عقيدة
+                # P577/P593-003) مع حفظ دلالة total الفارغ ⇒ الكمية × سعر الوحدة
+                q = finite_or_zero(it.get("quantity"))
                 a["qty"] += q
-                a["amount"] += float(
-                    it.get("total") or q * float(it.get("unit_price") or 0)
+                a["amount"] += (
+                    finite_or_zero(it.get("total"))
+                    if it.get("total")
+                    else q * finite_or_zero(it.get("unit_price"))
                 )
         out = sorted(agg.values(), key=lambda x: -x["amount"])
         # p602: Arabic family labels keyed by the French canonical name
@@ -4281,7 +4285,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
     # ---------- p621: إدارة الإضافات والمحذوفات — صفحة تحدد لكل منتج ما يمكن ----------
     # ---------- إضافته (إكسترا) وما يمكن حذفه بطلب الزبون («بدون جبن») ----------
     @router.get("/extras-manager")
-    async def extras_manager_list(user: dict = Depends(get_current_user)):
+    async def extras_manager_list(user: dict = Depends(get_tenant_admin)):  # p634-005: مواءمة التوائم (dietary/tables) — الصفحة مخفية عن الكاشير
         """المنتجات القابلة للبيع مع إضافاتها ومكوّناتها القابلة للحذف ومكوّنات وصفتها."""
         prods = await db.products.find(
             {"retail_price": {"$gt": 0}},
@@ -4302,12 +4306,29 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                  "quantity": c.get("quantity")}
                 for c in rmap.get(p["id"], [])
             ]
+        # p634-002: تعقيم قراءة — سم واحد مخزن (retail_price=Inf يجتاز $gt:0،
+        # price_delta=NaN، كمية وصفة NaN) كان يُسقط القائمة كلها بـstrict-JSON 500؛
+        # غير المنتهي يُعرض 0.0 (عقيدة P615-002) بلا تغيير للقيم السليمة
+        for p in prods:
+            p["retail_price"] = finite_or_zero(p.get("retail_price"))
+            for g in (p.get("modifier_groups") or []):
+                if not isinstance(g, dict):
+                    continue
+                g["max_select"] = int(finite_or_zero(g.get("max_select")))
+                for o in (g.get("options") or []):
+                    if not isinstance(o, dict):
+                        continue
+                    o["price_delta"] = finite_or_zero(o.get("price_delta"))
+                    if "qty" in o:
+                        o["qty"] = finite_or_zero(o.get("qty"))
+            for c in p["recipe_components"]:
+                c["quantity"] = finite_or_zero(c.get("quantity"))
         return {"items": prods}
 
     @router.put("/extras-manager/{product_id}")
     async def extras_manager_update(
         product_id: str, data: ExtrasManagerUpdate,
-        user: dict = Depends(get_current_user),
+        user: dict = Depends(get_tenant_admin),  # p634-004: كتابة modifier_groups — التوأم القديم يشترط get_tenant_admin
     ):
         prod = await db.products.find_one({"id": product_id}, {"_id": 0, "id": 1})
         if not prod:
@@ -4319,8 +4340,14 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 gname = str(g.get("name") or "").strip()[:60]
                 if not gname:
                     continue
+                # p634-003: جدار نوع — options نص/رقم/قاموس ⇒ 400 مغلق بدل 500 عارية
+                _raw_opts = g.get("options") or []
+                if not isinstance(_raw_opts, list):
+                    raise HTTPException(status_code=400, detail="صيغة خيارات الإضافة غير صالحة")
                 opts = []
-                for o in (g.get("options") or [])[:30]:
+                for o in _raw_opts[:30]:
+                    if not isinstance(o, dict):
+                        raise HTTPException(status_code=400, detail="صيغة خيار الإضافة غير صالحة")
                     oname = str(o.get("name") or "").strip()[:80]
                     if not oname:
                         continue
@@ -4344,10 +4371,17 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                         if _q > 0 and math.isfinite(_q):
                             opt["qty"] = _q
                     opts.append(opt)
+                # p634-003: جدار max_select — نص/NaN كان يرمي int() عارية 500 ⇒ 400 مغلق
+                try:
+                    _msf = float(g.get("max_select") or 0)
+                except (TypeError, ValueError):
+                    raise HTTPException(status_code=400, detail="قيمة حد الاختيار غير صالحة")
+                if not math.isfinite(_msf):
+                    raise HTTPException(status_code=400, detail="قيمة حد الاختيار غير صالحة")
                 groups.append({
                     "name": gname,
                     "required": bool(g.get("required")),
-                    "max_select": max(0, min(int(g.get("max_select") or 0), 30)),
+                    "max_select": max(0, min(int(_msf), 30)),
                     "options": opts,
                 })
             update["modifier_groups"] = groups
