@@ -11,6 +11,7 @@ Privacy: the payload carries NO personal data (no name/phone/address) —
 only order code, status timeline, courier, totals and the store name.
 """
 import logging
+import math
 import re
 import uuid
 from datetime import datetime, timezone
@@ -47,13 +48,68 @@ CHANNEL_AR = {
 }
 
 _CODE_RE = re.compile(r"^[A-Za-z0-9\-]{3,40}$")
-MAX_TENANTS_SCAN = 50
 
 
 def create_public_track_routes(main_db) -> dict:
     from config.database import get_tenant_db
 
     public = APIRouter(tags=["public-tracking"])
+
+    def _fnum(v, cap=1e12):
+        """p638-003 (عقيدة p599-001): إجمالي مخزن NaN/±Inf كان يكسر تسلسل
+        JSON (Starlette allow_nan=False) ⇒ 500 يعمي صفحة التتبع العامة —
+        غير المنتهي يُصفَّر والفائض عن السقف يُثبَّت عنده."""
+        try:
+            x = float(v)
+        except (TypeError, ValueError):
+            return 0.0
+        if math.isnan(x) or math.isinf(x):
+            return 0.0
+        return max(-cap, min(cap, x))
+
+    def _items_count(items) -> int:
+        """p638-001: عناصر مخزنة مسمومة (qty نص/None أو العنصر غير قاموس)
+        كانت ترمي ValueError/TypeError ⇒ 500 يعمي صفحة التتبع العامة —
+        القراءة لا تعمي السطح: المعطوب يُحسب 1 وغير القاموسي يُتخطى."""
+        if not isinstance(items, list):
+            return 0
+        n = 0
+        for i in items:
+            if not isinstance(i, dict):
+                continue
+            try:
+                n += int(i.get("qty", 1))
+            except (TypeError, ValueError):
+                n += 1
+        return n
+
+    def _fnum(v, cap=1e12):
+        """p638-003 (عقيدة p599-001): إجمالي مخزن NaN/±Inf كان يكسر تسلسل
+        JSON (Starlette allow_nan=False) ⇒ 500 يعمي صفحة التتبع العامة —
+        غير المنتهي يُصفَّر والفائض عن السقف يُثبَّت عنده."""
+        try:
+            x = float(v)
+        except (TypeError, ValueError):
+            return 0.0
+        if math.isnan(x) or math.isinf(x):
+            return 0.0
+        return max(-cap, min(cap, x))
+
+    def _items_count(items) -> int:
+        """p638-001: عناصر مخزنة مسمومة (qty نص/None أو العنصر غير قاموس)
+        كانت ترمي ValueError/TypeError ⇒ 500 يعمي صفحة التتبع العامة —
+        القراءة لا تعمي السطح: المعطوب يُحسب 1 وغير القاموسي يُتخطى."""
+        if not isinstance(items, list):
+            return 0
+        n = 0
+        for i in items:
+            if not isinstance(i, dict):
+                continue
+            try:
+                n += int(i.get("qty", 1))
+            except (TypeError, ValueError):
+                n += 1
+        return n
 
     async def _resolve_order(code: str):
         """(order, tenant) for an order code: stamped fast path → marketplace
@@ -92,12 +148,18 @@ def create_public_track_routes(main_db) -> dict:
         # have the same code, the most recently created order wins; permanent
         # test tenants are excluded so they never shadow a real customer order.
         if order is None:
-            tenants = await main_db.saas_tenants.find(
+            # p638-005: الغطاء .to_list(MAX_TENANTS_SCAN=50) كان يعمي كل
+            # مستأجر بعد الخمسين الأوائل بالترتيب الطبيعي — طلب موجود يظهر
+            # found=False والبلاغ عليه 404 (مقاس على staging: 94 مستأجرًا
+            # مطابقًا للمرشح والاستعلام يعيد 50 فقط، وطلب في مستأجر خارج
+            # الخمسين أعاد found=False وهو موجود). التدفق بالمؤشر بلا غطاء
+            # اصطناعي؛ المجموعة محدودة بطبيعتها بعدد المستأجرين الفعلي.
+            cursor = main_db.saas_tenants.find(
                 {"is_active": {"$ne": False}, "is_permanent_test": {"$ne": True}},
                 {"_id": 0, "id": 1, "name": 1},
-            ).to_list(MAX_TENANTS_SCAN)
+            ).batch_size(100)
             best_key = ""
-            for t in tenants:
+            async for t in cursor:
                 try:
                     cand = await get_tenant_db(t["id"]).ecom_orders.find_one(
                         {"$or": [{"order_code": code}, {"tracking_number": code}]},
@@ -126,7 +188,9 @@ def create_public_track_routes(main_db) -> dict:
                 "at": h.get("at"),
             }
             for h in (order.get("status_history") or [])
-            if h.get("status")
+            # p638-002: قيد مخزن غير قاموسي («GARBAGE») كان يرمي
+            # AttributeError ⇒ 500 يعمي الصفحة العامة — يُتخطى.
+            if isinstance(h, dict) and h.get("status")
         ]
         return {
             "ok": True,
@@ -138,9 +202,9 @@ def create_public_track_routes(main_db) -> dict:
                 "timeline": timeline,
                 "courier": order.get("courier"),
                 "tracking_number": order.get("tracking_number"),
-                "total": order.get("total"),
+                "total": _fnum(order.get("total")),  # p638-003
                 "currency": "دج",
-                "items_count": sum(int(i.get("qty", 1)) for i in (order.get("items") or [])),
+                "items_count": _items_count(order.get("items")),  # p638-001
                 "channel_ar": CHANNEL_AR.get(order.get("channel"), order.get("channel") or ""),
                 "store": (tenant or {}).get("name") or "",
                 "created_at": order.get("created_at"),
@@ -203,6 +267,20 @@ def create_public_track_routes(main_db) -> dict:
             "created_at": now,
         }
         await tdb.order_reports.insert_one(doc)
+        # p638-004: نمط «عُدَّ ثم أدخِل» سباق TOCTOU مثبت بقياسين متتاليين
+        # على staging: 8 بلاغات متوازية على نفس الطلب — الجولة الأولى 3 ناجحة
+        # (تسلسل محض) والثانية 7 ناجحة والحد 3 (نافذة بين count_documents
+        # وinsert_one بلا حارس ذرّي). «أدخِل ثم عُدَّ ثم تراجع» يغلق النافذة
+        # بفشلٍ مغلق: الفائض عن الحد يُحذف ويُرفض 429 — العدد المفتوح لا
+        # يتجاوز الحد أبدًا مهما تشابكت الطلبات (رابع المحتفَظ بهم عدًّا يرى
+        # ≥4 وثائق فيُحذف حتمًا).
+        open_now = await tdb.order_reports.count_documents(
+            {"order_code": code, "status": "new"})
+        if open_now > MAX_OPEN_REPORTS_PER_ORDER:
+            await tdb.order_reports.delete_one({"id": doc["id"]})
+            raise HTTPException(
+                status_code=429,
+                detail="تم استلام بلاغات كافية لهذا الطلب — سيتواصل معك المتجر")
         await tdb.ecom_orders.update_one(
             {"order_code": code},
             {"$inc": {"report_count": 1}, "$set": {"has_open_report": True}})

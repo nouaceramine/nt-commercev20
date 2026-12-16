@@ -237,12 +237,20 @@ async def resolve_order_report(report_id: str, user: dict = Depends(block_cashie
                   "resolved_at": datetime.now(timezone.utc).isoformat(),
                   "resolved_by": user.get("id", "")}})
     # clear the order flag when no open reports remain
-    remaining = await db.order_reports.count_documents(
-        {"order_code": rep.get("order_code"), "status": "new"})
-    if remaining == 0:
-        await db.ecom_orders.update_one(
-            {"order_code": rep.get("order_code")},
-            {"$set": {"has_open_report": False}})
+    # p638-007: بلاغ مخزن مشوَّه بلا order_code — الاستعلام
+    # {"order_code": None} يطابق القيم المعدومة والحقول الغائبة معًا، فكان
+    # الحل يمسح راية has_open_report عن طلب آخر لا علاقة له بالبلاغ (مقاس:
+    # الراية سُحبت من طلب مشوَّه بعد حل بلاغ بلا رمز). الوثيقة المشوهة تُحل
+    # دون لمس الطلبات، وremaining_open يكون null لهذه الحالة.
+    oc = rep.get("order_code")
+    remaining = None
+    if isinstance(oc, str) and oc:
+        remaining = await db.order_reports.count_documents(
+            {"order_code": oc, "status": "new"})
+        if remaining == 0:
+            await db.ecom_orders.update_one(
+                {"order_code": oc},
+                {"$set": {"has_open_report": False}})
     return {"ok": True, "remaining_open": remaining}
 
 
