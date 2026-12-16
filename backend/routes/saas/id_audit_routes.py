@@ -7,6 +7,7 @@ are missing it, and whether any duplicate codes exist (must always be 0).
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from config.database import db, get_tenant_db
+from core.db_naming import resolve_db_name
 from .helpers import get_super_admin
 
 router = APIRouter(tags=["ID Audit"])
@@ -30,9 +31,16 @@ _TENANT_SPECS = [
 
 async def _coll_report(coll, field: str) -> dict:
     total = await coll.count_documents({})
-    coded = await coll.count_documents({field: {"$gt": ""}})
+    # p636-001: {field: {"$gt": ""}} is type-bracketed to STRINGS — a stored
+    # numeric/wrong-type code was invisible twice: counted "missing" AND
+    # excluded from the duplicate detector (measured: two tenants sharing
+    # numeric short_id=77 raised duplicate_codes by +0 while the string
+    # control group was caught). "Carries a code" = field exists and is
+    # neither null nor empty string — any BSON type joins the dup audit.
+    carry = {field: {"$exists": True, "$nin": [None, ""]}}
+    coded = await coll.count_documents(carry)
     pipeline = [
-        {"$match": {field: {"$gt": ""}}},
+        {"$match": carry},
         {"$group": {"_id": f"${field}", "n": {"$sum": 1}}},
         {"$match": {"n": {"$gt": 1}}},
         {"$count": "dups"},
@@ -53,13 +61,21 @@ async def id_audit(_admin: dict = Depends(get_super_admin)):
         main[coll_name] = await _coll_report(db[coll_name], field)
 
     tenants = []
+    invalid_docs = 0
     async for t in db.saas_tenants.find({}, {"id": 1, "short_id": 1, "name": 1}):
-        tdb = get_tenant_db(t['id'])
+        # p636-002: a stored tenant doc WITHOUT the id field used to raise
+        # KeyError and 500 the WHOLE platform audit (measured) — one malformed
+        # doc blinded every tenant. Skip it and keep the count honest.
+        tid = t.get("id")
+        if not tid:
+            invalid_docs += 1
+            continue
+        tdb = get_tenant_db(tid)
         cols = {}
         for coll_name, field in _TENANT_SPECS:
             cols[coll_name] = await _coll_report(tdb[coll_name], field)
         tenants.append({
-            "tenant_id": t["id"],
+            "tenant_id": tid,
             "short_id": t.get("short_id"),
             "name": t.get("name"),
             "collections": cols,
@@ -74,7 +90,8 @@ async def id_audit(_admin: dict = Depends(get_super_admin)):
     return {
         "main": main,
         "tenants": tenants,
-        "summary": {"total_missing": total_missing, "total_duplicate_codes": total_dups},
+        "summary": {"total_missing": total_missing, "total_duplicate_codes": total_dups,
+                    "invalid_tenant_docs": invalid_docs},
     }
 
 
@@ -125,7 +142,14 @@ async def user_attribution(
         total = sum(r["n"] for r in rows)
         if total == 0:
             continue
-        missing = sum(r["n"] for r in rows if r["_id"] in (None, ""))
+        # p636-003: attribution used to bucket by str(ref) — int 424242 and
+        # string "424242" collapsed into ONE creator (measured: ghost ops
+        # absorbed by an innocent real user whose id string equals the numeric
+        # ghost), and numeric refs counted as "attributed", inflating
+        # coverage (measured 7/10=70% where honest is 5/10=50%). Only genuine
+        # non-empty string refs attribute; every other value is unattributed.
+        missing = sum(r["n"] for r in rows
+                      if not isinstance(r["_id"], str) or not r["_id"])
         attributed = total - missing
         grand_total += total
         grand_attributed += attributed
@@ -138,7 +162,7 @@ async def user_attribution(
         })
         for r in rows:
             ref = r["_id"]
-            if ref in (None, ""):
+            if not isinstance(ref, str) or not ref:
                 continue
             slot = per_user.setdefault(str(ref), {"total": 0, "by_collection": {}})
             slot["total"] += r["n"]
@@ -172,7 +196,10 @@ async def user_attribution(
         "tenant_id": tenant_id,
         "tenant_name": tenant.get("name"),
         "short_id": tenant.get("short_id"),
-        "db_name": tenant.get("db_name"),
+        # p636-004: report the DB actually audited (live resolution), not
+        # the stored field — a stale/poisoned db_name used to name a DIFFERENT
+        # DB in the audit report (measured).
+        "db_name": resolve_db_name(tenant_id),
         "collections": collections,
         "users": users,
         "unknown_creators": unknown,
