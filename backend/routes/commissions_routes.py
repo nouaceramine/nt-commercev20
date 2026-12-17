@@ -42,6 +42,12 @@ def create_commissions_routes(db, get_current_user) -> dict:
             raise HTTPException(status_code=400, detail="الحد الأدنى غير صالح")
         if r.rate_type == "percent" and r.value > 100:
             raise HTTPException(status_code=400, detail="النسبة لا تتجاوز 100%")
+        # p645-004: the percent wall never covered FIXED rules — 1e308 was
+        # measured stored verbatim (201). Central 1e12 ceiling (P592/P613).
+        if r.value > 1e12:
+            raise HTTPException(status_code=400, detail="القيمة تتجاوز السقف المالي المسموح")
+        if r.min_amount > 1e12:
+            raise HTTPException(status_code=400, detail="الحد الأدنى يتجاوز السقف المالي المسموح")
         if r.scope == "family" and not r.family_id:
             raise HTTPException(status_code=400, detail="حدد العائلة لنطاق العائلة")
 
@@ -157,9 +163,14 @@ def create_commissions_routes(db, get_current_user) -> dict:
             amount = float("nan")
         if not math.isfinite(amount) or amount <= 0:
             raise HTTPException(status_code=400, detail="مبلغ العمولة غير صالح")
-        box = await db.cash_boxes.find_one({"id": body.payment_method}, {"_id": 0, "id": 1, "balance": 1})
+        box = await db.cash_boxes.find_one({"id": body.payment_method}, {"_id": 0, "id": 1, "balance": 1, "type": 1})
         if not box:
             raise HTTPException(status_code=400, detail="صندوق غير موجود")
+        # p645-005: payroll/pay rejects courier boxes ("غير صناديق الناقلين")
+        # but this payout never even fetched `type` — courier money was
+        # measured debited for a commission (1000 -> 900). Same wall.
+        if box.get("type") == "ecom":
+            raise HTTPException(status_code=400, detail="اختر صندوق دفع حقيقياً (غير صناديق الناقلين)")
         from config.database import client as _client
         from pymongo.errors import OperationFailure
         now = _now()

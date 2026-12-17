@@ -98,6 +98,11 @@ def create_payroll_routes(db, get_current_user, get_tenant_admin, require_tenant
             {"employee_id": emp["id"], "created_at": {"$gte": start, "$lt": end},
              "settled_in_payslip": {"$exists": False}},
             {"_id": 0}).to_list(200)
+        # p645-003: a legacy advance WITHOUT id KeyError'd the advance_ids
+        # comprehension and 500'd generate mid-loop. It can never be marked
+        # settled (no id), so it is excluded from BOTH the deduction sum and
+        # the settlement list — never a double deduction next month.
+        advances = [a for a in advances if a.get("id")]
         # p578-001: legacy-poisoned numbers (pre-wall NaN) are sanitized at
         # compute time — an official payslip must never carry NaN.
         # p592-007: clamp each legacy advance — finite-but-absurd pre-ceiling
@@ -162,7 +167,9 @@ def create_payroll_routes(db, get_current_user, get_tenant_admin, require_tenant
     # ── Generate drafts for a month (idempotent per employee+month) ──
     @router.post("/generate", status_code=201)
     async def generate(body: GenerateIn, user: dict = Depends(get_tenant_admin)):
-        employees = await db.employees.find({}, {"_id": 0}).to_list(500)
+        # p645-001: cap 500 -> 5000 — employee 501+ never got a payslip
+        # and NOBODY was told (measured: 505 stored, 500 payslips).
+        employees = await db.employees.find({}, {"_id": 0}).to_list(5000)
         if not employees:
             raise HTTPException(status_code=404, detail="لا يوجد موظفون")
         # p544: one open payslip per employee+month enforced at the DATABASE
@@ -175,11 +182,17 @@ def create_payroll_routes(db, get_current_user, get_tenant_admin, require_tenant
             pass
         existing = await db.payslips.find(
             {"month": body.month, "status": {"$ne": "cancelled"}},
-            {"employee_id": 1}).to_list(500)
+            {"employee_id": 1}).to_list(5000)  # p645-001
         have = {p["employee_id"] for p in existing}
         now = _now()
         created, skipped = [], []
         for emp in employees:
+            # p645-002: an id-less legacy doc used to 500 the generation
+            # MID-LOOP — after earlier payslips were already written (the
+            # P591-001 partial-write class). Skip-counted, never fatal.
+            if not emp.get("id"):
+                skipped.append("<سجل تالف>")
+                continue
             if emp["id"] in have:
                 skipped.append(emp.get("name", emp["id"]))
                 continue

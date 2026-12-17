@@ -23,7 +23,7 @@ import logging
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from config.database import main_db
 from utils.auth import get_current_user, require_tenant, get_super_admin
@@ -39,14 +39,16 @@ CATEGORY_AR = {"technical": "تقني", "billing": "فوترة", "feature": "ا�
 
 
 class TicketIn(BaseModel):
-    subject: str
-    message: str
+    # p645-006: no payload ceilings — a 100KB subject was measured stored
+    # verbatim (the P578-007/p613-006 class).
+    subject: str = Field(max_length=300)
+    message: str = Field(max_length=5000)
     category: str = "other"
     priority: str = "normal"
 
 
 class ReplyIn(BaseModel):
-    message: str
+    message: str = Field(max_length=5000)  # p645-006
 
 
 class AdminUpdate(BaseModel):

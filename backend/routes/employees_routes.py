@@ -176,7 +176,9 @@ def create_employees_routes(db, get_current_user, get_tenant_admin, require_tena
 
     @router.get("")
     async def get_employees(admin: dict = Depends(require_permission("employees.edit"))):
-        return [_sanitize_emp(e) for e in await db.employees.find({}, {"_id": 0}).to_list(1000)]
+        # p645-001: cap 1000 -> 5000 (the P644-007 doctrine) — 1006 sound
+        # employees were measured silently served as 1000.
+        return [_sanitize_emp(e) for e in await db.employees.find({}, {"_id": 0}).to_list(5000)]
 
     @router.get("/paginated")
     async def get_employees_paginated(
@@ -206,9 +208,18 @@ def create_employees_routes(db, get_current_user, get_tenant_admin, require_tena
             end_date = datetime(year + 1, 1, 1, tzinfo=timezone.utc) if month_num == 12 else datetime(year, month_num + 1, 1, tzinfo=timezone.utc)
         except ValueError:
             raise HTTPException(status_code=400, detail="صيغة الشهر غير صالحة (YYYY-MM)")
-        employees = await db.employees.find({}, {"_id": 0}).to_list(100)
+        # p645-001: cap 100 -> 5000 — employee 101+ used to vanish from
+        # the salary report silently (measured: 105 stored, 100 served).
+        employees = await db.employees.find({}, {"_id": 0}).to_list(5000)
         report = []
+        skipped_malformed = 0
         for emp in employees:
+            # p645-002: one id-less legacy doc KeyError'd emp["id"] and
+            # blinded the WHOLE report with a 500 (the P637-004 class on the
+            # core HR surface). Skip-counted, never fatal.
+            if not emp.get("id"):
+                skipped_malformed += 1
+                continue
             # p521-007: read the WRITE-side collections that record_attendance /
             # create_advance actually populate — the legacy employee_attendance /
             # employee_advances collections stay empty, so the report used to
@@ -242,7 +253,8 @@ def create_employees_routes(db, get_current_user, get_tenant_admin, require_tena
             if not math.isfinite(_net):
                 _net = 0.0
             report.append({
-                "employee_id": emp["id"], "employee_name": emp["name"], "position": emp.get("position", ""),
+                "employee_id": emp["id"], "employee_name": emp.get("name", ""),  # p645-002
+                "position": emp.get("position", ""),
                 "base_salary": _base, "commission_rate": _rate,
                 "total_sales": total_sales, "commission": round(commission, 2), "advances": total_advances,
                 "net_salary": round(_net, 2),
@@ -253,7 +265,7 @@ def create_employees_routes(db, get_current_user, get_tenant_admin, require_tena
     @router.get("/alerts/active")
     async def get_active_alerts(admin: dict = Depends(require_permission("employees.edit"))):
         alerts = []
-        employees = await db.employees.find({"$or": [{"max_discount_percent": {"$gt": 0}}, {"max_debt_amount": {"$gt": 0}}]}, {"_id": 0}).to_list(100)
+        employees = await db.employees.find({"$or": [{"max_discount_percent": {"$gt": 0}}, {"max_debt_amount": {"$gt": 0}}]}, {"_id": 0}).to_list(5000)  # p645-001
         today = datetime.now(timezone.utc).date()
         month_start = datetime(today.year, today.month, 1, tzinfo=timezone.utc)
         for emp in employees:
