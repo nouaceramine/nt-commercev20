@@ -200,7 +200,7 @@ def create_gift_cards_routes(db, get_current_user, get_tenant_admin, require_ten
     @router.get("/{card_id}/transactions")
     async def card_transactions(card_id: str, user: dict = Depends(require_tenant)):
         txs = await db.gift_card_transactions.find({"card_id": card_id}, {"_id": 0}) \
-            .sort("created_at", -1).to_list(200)
+            .sort("created_at", -1).to_list(5000)  # p647-011
         # p600-010: clamp legacy non-finite amounts on the read surface too
         return {"items": [sanitize_finite_tree(t) for t in txs]}
 

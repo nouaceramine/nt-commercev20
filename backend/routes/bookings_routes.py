@@ -141,8 +141,8 @@ def create_bookings_routes(db, get_current_user, get_tenant_admin, require_tenan
 
     # ── Resources CRUD ──
     @router.get("/resources")
-    async def list_resources(user: dict = Depends(require_tenant)):
-        items = await db.booking_resources.find({}, {"_id": 0}).sort("name", 1).to_list(500)
+    async def list_resources(user: dict = Depends(get_tenant_admin)):  # p647-008
+        items = await db.booking_resources.find({}, {"_id": 0}).sort("name", 1).to_list(5000)  # p647-011
         return {"items": items, "count": len(items)}
 
     @router.post("/resources", status_code=201)
@@ -202,7 +202,7 @@ def create_bookings_routes(db, get_current_user, get_tenant_admin, require_tenan
     @router.get("")
     async def list_bookings(resource_id: Optional[str] = None, status: Optional[str] = None,
                             date_from: Optional[str] = None, date_to: Optional[str] = None,
-                            user: dict = Depends(require_tenant)):
+                            user: dict = Depends(get_tenant_admin)):  # p647-008
         q: dict = {}
         if resource_id:
             q["resource_id"] = resource_id
@@ -215,7 +215,7 @@ def create_bookings_routes(db, get_current_user, get_tenant_admin, require_tenan
             if date_to:
                 rng["$lte"] = date_to + "T23:59:59.999999Z"
             q["start"] = rng
-        items = await db.bookings.find(q, {"_id": 0}).sort("start", 1).to_list(1000)
+        items = await db.bookings.find(q, {"_id": 0}).sort("start", 1).to_list(5000)  # p647-011
         return {"items": items, "count": len(items)}
 
     async def _check_clash(resource_id: str, start: str, end: str, exclude_id: str = ""):
@@ -227,7 +227,10 @@ def create_bookings_routes(db, get_current_user, get_tenant_admin, require_tenan
                                               "start": 1, "end": 1})
 
     @router.post("", status_code=201)
-    async def create_booking(body: BookingIn, user: dict = Depends(get_current_user)):
+    # p647-008: the module is hidden from cashiers in the UI yet they could
+    # book WITH A DEPOSIT — the deposit journal posted and the box moved
+    # (measured: 201, box +150) under get_current_user
+    async def create_booking(body: BookingIn, user: dict = Depends(get_tenant_admin)):
         res = await db.booking_resources.find_one({"id": body.resource_id})
         if not res:
             raise HTTPException(status_code=404, detail="المورد غير موجود")
@@ -405,29 +408,38 @@ def create_bookings_routes(db, get_current_user, get_tenant_admin, require_tenan
 
     # ── Utilization stats ──
     @router.get("/stats")
-    async def stats(days: int = 30, user: dict = Depends(require_tenant)):
+    async def stats(days: int = 30, user: dict = Depends(get_tenant_admin)):  # p647-008
         days = min(max(days, 1), 365)
         horizon = _now_dt().timestamp() + days * 86400
         from datetime import datetime as _dt
         horizon_iso = _dt.fromtimestamp(horizon, tz=timezone.utc).isoformat().replace("+00:00", "Z")
         now_iso = _now().replace("+00:00", "Z")
-        resources = await db.booking_resources.find({}, {"_id": 0}).to_list(500)
+        resources = await db.booking_resources.find({}, {"_id": 0}).to_list(5000)  # p647-011
         out = []
+        skipped = 0  # p647-009
         for r in resources:
             bookings = await db.bookings.find(
                 {"resource_id": r["id"], "status": {"$in": list(ACTIVE_STATUSES)},
                  "start": {"$gte": now_iso, "$lte": horizon_iso}},
-                {"_id": 0, "start": 1, "end": 1}).to_list(1000)
+                {"_id": 0, "start": 1, "end": 1}).to_list(5000)  # p647-011
             hours = 0.0
             for bk in bookings:
-                s = _dt.fromisoformat(bk["start"].replace("Z", "+00:00"))
-                e = _dt.fromisoformat(bk["end"].replace("Z", "+00:00"))
+                # p647-009: one malformed stored interval used to blind the
+                # whole stats (ValueError 500 measured) — skip it, counted
+                s_iso = _parse_iso(bk.get("start"))
+                e_iso = _parse_iso(bk.get("end"))
+                if not s_iso or not e_iso:
+                    skipped += 1
+                    continue
+                s = _dt.fromisoformat(s_iso.replace("Z", "+00:00"))
+                e = _dt.fromisoformat(e_iso.replace("Z", "+00:00"))
                 hours += max((e - s).total_seconds() / 3600, 0)
             out.append({"resource_id": r["id"], "name": r["name"],
                         "type": r.get("type", "other"),
                         "upcoming_bookings": len(bookings),
                         "booked_hours": round(hours, 1),
                         "utilization_pct": round(min(hours / (days * 24) * 100, 100), 1)})
-        return {"days": days, "resources": out}
+        return {"days": days, "resources": out,
+                "skipped_malformed": skipped}  # p647-009
 
     return {"router": router}

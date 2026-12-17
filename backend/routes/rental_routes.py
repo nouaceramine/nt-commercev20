@@ -13,6 +13,16 @@ import uuid
 from pymongo.errors import PyMongoError
 
 
+def _fnum(value, default=0.0):
+    """p647: finite-safe numeric read for STORED values — legacy text and
+    non-finite numbers (NaN/±inf) collapse to `default` (P635 doctrine)."""
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return default
+    return f if math.isfinite(f) else default
+
+
 def _is_transient(exc: Exception) -> bool:
     return isinstance(exc, PyMongoError) and exc.has_error_label(
         "TransientTransactionError")
@@ -51,9 +61,19 @@ def create_rental_routes(db, get_current_user, get_tenant_admin, require_tenant)
         today = datetime.now(timezone.utc).strftime("%Y%m%d")
         return await next_code(db, "rental_contracts", f"RNT-{today}-", 4, False)
 
+    def _parse_day_safe(s):
+        # p647-006: one malformed stored end_date used to blind the whole
+        # contracts list (400 measured) and stats — tolerate it and keep the
+        # stored status instead of raising through a READ surface
+        try:
+            return date.fromisoformat((s or "")[:10])
+        except Exception:
+            return None
+
     def _with_virtual_status(c: dict) -> dict:
         if c.get("status") == "active" and c.get("end_date"):
-            if _parse_day(c["end_date"]) < datetime.now(timezone.utc).date():
+            day = _parse_day_safe(c["end_date"])
+            if day and day < datetime.now(timezone.utc).date():
                 c["status"] = "overdue"
         return c
 
@@ -79,13 +99,13 @@ def create_rental_routes(db, get_current_user, get_tenant_admin, require_tenant)
 
     @router.get("/assets")
     async def list_assets(type: Optional[str] = None, status: Optional[str] = None,
-                          user: dict = Depends(require_tenant)):
+                          user: dict = Depends(get_tenant_admin)):  # p647-007
         query = {}
         if type:
             query["type"] = type
         if status:
             query["status"] = status
-        return await db.rental_assets.find(query, {"_id": 0}).sort("created_at", -1).to_list(1000)
+        return await db.rental_assets.find(query, {"_id": 0}).sort("created_at", -1).to_list(5000)  # p647-011
 
     @router.post("/assets", status_code=201)
     async def create_asset(body: AssetCreate, admin: dict = Depends(get_tenant_admin)):
@@ -94,6 +114,12 @@ def create_rental_routes(db, get_current_user, get_tenant_admin, require_tenant)
         if not body.name.strip():
             raise HTTPException(status_code=400, detail="اسم الأصل مطلوب")
         # p494d: no negative rate/deposit may be stored
+        # p647-014: NaN slips every ordering comparison and was STORED
+        # (write-then-500 measured on the response)
+        for _m in (body.daily_rate, body.monthly_rate, body.deposit_default):
+            if not math.isfinite(_m):
+                raise HTTPException(status_code=400,
+                                    detail="قيمة مالية غير صالحة")
         if body.daily_rate < 0 or body.monthly_rate < 0 or body.deposit_default < 0:
             raise HTTPException(status_code=400, detail="الأسعار والوديعة لا يمكن أن تكون سالبة")
         if body.daily_rate <= 0 and body.monthly_rate <= 0:
@@ -128,6 +154,9 @@ def create_rental_routes(db, get_current_user, get_tenant_admin, require_tenant)
         if "name" in updates:
             updates["name"] = str(updates["name"]).strip()
         for money_key in ("daily_rate", "monthly_rate", "deposit_default"):
+            # p647-014: NaN slips the <0 check and was stored
+            if money_key in updates and not math.isfinite(float(updates[money_key])):
+                raise HTTPException(status_code=400, detail="قيمة مالية غير صالحة")
             if money_key in updates and float(updates[money_key]) < 0:
                 raise HTTPException(status_code=400, detail="الأسعار والوديعة لا يمكن أن تكون سالبة")
         if "status" in updates and updates["status"] not in ("available", "maintenance"):
@@ -185,6 +214,12 @@ def create_rental_routes(db, get_current_user, get_tenant_admin, require_tenant)
         box = await db.cash_boxes.find_one({"id": cash_box_id})
         if not box:
             raise HTTPException(status_code=404, detail="الصندوق غير موجود")
+        # p647-013: parity with the bookings/P645-004 doctrine — store-wallet
+        # (ecom) boxes are settlement surfaces, never rental tills (measured:
+        # a payment landed in the ecom wallet, box +25)
+        if box.get("type") == "ecom":
+            raise HTTPException(status_code=400,
+                                detail="صندوق غير صالح لحركات الكراء")
         await db.cash_boxes.update_one(
             {"id": cash_box_id},
             {"$inc": {"balance": amount}, "$set": {"updated_at": _now()}},
@@ -204,18 +239,25 @@ def create_rental_routes(db, get_current_user, get_tenant_admin, require_tenant)
 
     @router.get("/contracts")
     async def list_contracts(status: Optional[str] = None, asset_id: Optional[str] = None,
-                             user: dict = Depends(require_tenant)):
+                             user: dict = Depends(get_tenant_admin)):  # p647-007
         query = {}
         if asset_id:
             query["asset_id"] = asset_id
-        contracts = await db.rental_contracts.find(query, {"_id": 0}).sort("created_at", -1).to_list(1000)
+        contracts = await db.rental_contracts.find(query, {"_id": 0}).sort("created_at", -1).to_list(5000)  # p647-011
         contracts = [_with_virtual_status(c) for c in contracts]
         if status:
-            contracts = [c for c in contracts if c["status"] == status]
-        return contracts
+            contracts = [c for c in contracts if c.get("status") == status]  # p647-006
+        # p647-006: one stored non-finite number anywhere in a contract doc
+        # (e.g. a NaN payment amount) used to blind the whole list via a
+        # strict-JSON 500 on the response — clamp on output (p580-001)
+        from utils.money import sanitize_finite_tree
+        return [sanitize_finite_tree(c) for c in contracts]
 
     @router.post("/contracts", status_code=201)
-    async def create_contract(body: ContractCreate, user: dict = Depends(require_tenant)):
+    # p647-007: the module is hidden from cashiers in the UI yet they
+    # could create a contract and move initial+deposit money (measured: 201,
+    # box +150) — write parity with the admin-only assets CRUD
+    async def create_contract(body: ContractCreate, user: dict = Depends(get_tenant_admin)):
         asset = await db.rental_assets.find_one({"id": body.asset_id})
         if not asset:
             raise HTTPException(status_code=404, detail="الأصل غير موجود")
@@ -227,8 +269,12 @@ def create_rental_routes(db, get_current_user, get_tenant_admin, require_tenant)
         start = _parse_day(body.start_date)
         end = _parse_day(body.end_date)
         periods = _periods(start, end, body.rate_type)
-        rate = float(body.rate) if body.rate else float(asset.get(f"{body.rate_type}_rate") or 0)
-        if rate <= 0:
+        # p647-014: a NaN body rate is truthy and slips rate<=0 — it was
+        # stored as a NaN expected_total AFTER the committed claim left the
+        # asset "rented" (write-then-500 measured)
+        rate = float(body.rate) if body.rate \
+            else _fnum(asset.get(f"{body.rate_type}_rate"))
+        if not math.isfinite(rate) or rate <= 0:
             raise HTTPException(status_code=400, detail="السعر غير محدد — حدده في العقد أو في الأصل")
         expected_total = round(rate * periods, 2)
 
@@ -243,6 +289,9 @@ def create_rental_routes(db, get_current_user, get_tenant_admin, require_tenant)
         # p494d: money inputs validated before any write
         initial = round(float(body.initial_payment or 0), 2)
         deposit = round(float(body.deposit_amount or 0), 2)
+        # p647-014: NaN is truthy and slips every ordering check below
+        if not math.isfinite(initial) or not math.isfinite(deposit):
+            raise HTTPException(status_code=400, detail="قيمة مالية غير صالحة")
         if initial < 0 or deposit < 0:
             raise HTTPException(status_code=400, detail="الدفعة والوديعة لا يمكن أن تكون سالبة")
         if initial > expected_total:
@@ -253,8 +302,8 @@ def create_rental_routes(db, get_current_user, get_tenant_admin, require_tenant)
             "id": _rid("rnt"),
             "code": await _next_code(),
             "asset_id": asset["id"],
-            "asset_name": asset["name"],
-            "asset_type": asset["type"],
+            "asset_name": asset.get("name", ""),  # p647-006: orphan asset doc
+            "asset_type": asset.get("type", "other"),
             "asset_reference": asset.get("reference", ""),
             "customer_id": body.customer_id or None,
             "customer_name": customer_name or "زبون نقدي",
@@ -338,7 +387,7 @@ def create_rental_routes(db, get_current_user, get_tenant_admin, require_tenant)
         return contract
 
     @router.post("/contracts/{contract_id}/extend")
-    async def extend_contract(contract_id: str, body: ContractExtend, user: dict = Depends(require_tenant)):
+    async def extend_contract(contract_id: str, body: ContractExtend, user: dict = Depends(get_tenant_admin)):  # p647-007
         c = await db.rental_contracts.find_one({"id": contract_id})
         if not c:
             raise HTTPException(status_code=404, detail="العقد غير موجود")
@@ -348,16 +397,18 @@ def create_rental_routes(db, get_current_user, get_tenant_admin, require_tenant)
         old_end = _parse_day(c["end_date"])
         if new_end <= old_end:
             raise HTTPException(status_code=400, detail="تاريخ التمديد يجب أن يكون بعد نهاية العقد الحالية")
-        extra_periods = _periods(old_end, new_end, c["rate_type"])
-        extra = round(extra_periods * float(c["rate"]), 2)
-        new_expected = round(float(c["expected_total"]) + extra, 2)
+        extra_periods = _periods(old_end, new_end, c.get("rate_type", "daily"))
+        # p647-006: stored-poison numerics collapse to 0 instead of a bare
+        # ValueError 500 (measured on a text rate)
+        extra = round(extra_periods * _fnum(c.get("rate")), 2)
+        new_expected = round(_fnum(c.get("expected_total")) + extra, 2)
         res = await db.rental_contracts.update_one(
             {"id": contract_id, "status": "active"},
             {"$set": {
                 "end_date": new_end.isoformat(),
                 "periods": c.get("periods", 0) + extra_periods,
                 "expected_total": new_expected,
-                "total_due": round(new_expected + float(c.get("late_fee", 0)), 2),
+                "total_due": round(new_expected + _fnum(c.get("late_fee")), 2),  # p647-006
                 "updated_at": _now(),
             }},
         )
@@ -366,7 +417,7 @@ def create_rental_routes(db, get_current_user, get_tenant_admin, require_tenant)
         return {"success": True, "extra_periods": extra_periods, "extra_amount": extra, "expected_total": new_expected}
 
     @router.post("/contracts/{contract_id}/payment")
-    async def contract_payment(contract_id: str, body: ContractPayment, user: dict = Depends(require_tenant)):
+    async def contract_payment(contract_id: str, body: ContractPayment, user: dict = Depends(get_tenant_admin)):  # p647-007
         c = await db.rental_contracts.find_one({"id": contract_id})
         if not c:
             raise HTTPException(status_code=404, detail="العقد غير موجود")
@@ -397,7 +448,9 @@ def create_rental_routes(db, get_current_user, get_tenant_admin, require_tenant)
                             raise HTTPException(status_code=404, detail="العقد غير موجود")
                         if fresh.get("status") != "active":
                             raise HTTPException(status_code=400, detail="العقد مغلق")
-                        remaining = round(float(fresh["total_due"]) - float(fresh["paid_amount"]), 2)
+                        # p647-006: a legacy contract WITHOUT paid_amount
+                        # used to die KeyError here (500 measured, tx aborted)
+                        remaining = round(_fnum(fresh.get("total_due")) - _fnum(fresh.get("paid_amount")), 2)
                         if amount > remaining:
                             raise HTTPException(status_code=400, detail="الدفعة تتجاوز المتبقي من العقد")
                         await db.rental_contracts.update_one(
@@ -427,10 +480,16 @@ def create_rental_routes(db, get_current_user, get_tenant_admin, require_tenant)
                 if _attempt == 4 or not _is_transient(exc):
                     raise
                 await asyncio.sleep(0.02 * (2 ** _attempt))
-        return {"success": True, "paid_amount": round(float(c["paid_amount"]) + amount, 2)}
+        # p647-006: read back the COMMITTED value — the old response
+        # indexed the pre-transaction doc (write-then-crash class on legacy
+        # contracts)
+        after = await db.rental_contracts.find_one(
+            {"id": contract_id}, {"_id": 0, "paid_amount": 1})
+        return {"success": True,
+                "paid_amount": round(_fnum((after or {}).get("paid_amount")), 2)}
 
     @router.post("/contracts/{contract_id}/close")
-    async def close_contract(contract_id: str, body: ContractClose, user: dict = Depends(require_tenant)):
+    async def close_contract(contract_id: str, body: ContractClose, user: dict = Depends(get_tenant_admin)):  # p647-007
         c = await db.rental_contracts.find_one({"id": contract_id})
         if not c:
             raise HTTPException(status_code=404, detail="العقد غير موجود")
@@ -447,6 +506,19 @@ def create_rental_routes(db, get_current_user, get_tenant_admin, require_tenant)
             raise HTTPException(status_code=400, detail="الوديعة محجوزة — قرر: returned أو kept")
 
         now = _now()
+        # p647-005: compute BEFORE the claim — the old order claimed
+        # "closing" first and THEN read stored values, so a poisoned
+        # contract (text rate -> 500, malformed end_date -> 400 — both
+        # measured) stayed stuck in "closing" forever (p494c claim class)
+        end = _parse_day(c["end_date"])
+        late_days = max(0, (ret - end).days)
+        # p647-006: stored-poison numerics collapse to 0 instead of crashing
+        daily_equiv = _fnum(c.get("rate")) if c.get("rate_type", "daily") == "daily" \
+            else _fnum(c.get("rate")) / 30.0
+        late_fee = round(late_days * daily_equiv, 2)
+        total_due = round(_fnum(c.get("expected_total")) + late_fee, 2)
+        paid = _fnum(c.get("paid_amount"))
+        remaining = round(total_due - paid, 2)
         # p494d: atomic close claim — exactly one winner under concurrency
         # (pattern: daily-sessions close claim); losers get a clean 400.
         claimed = await db.rental_contracts.find_one_and_update(
@@ -456,14 +528,6 @@ def create_rental_routes(db, get_current_user, get_tenant_admin, require_tenant)
         )
         if not claimed:
             raise HTTPException(status_code=400, detail="العقد مغلق")
-
-        end = _parse_day(c["end_date"])
-        late_days = max(0, (ret - end).days)
-        daily_equiv = float(c["rate"]) if c["rate_type"] == "daily" else float(c["rate"]) / 30.0
-        late_fee = round(late_days * daily_equiv, 2)
-        total_due = round(float(c["expected_total"]) + late_fee, 2)
-        paid = float(c["paid_amount"])
-        remaining = round(total_due - paid, 2)
 
         # p206: atomic close — deposit resolution + remainder debt + contract +
         # asset + outbox events commit or abort together (pattern p195)
@@ -558,15 +622,17 @@ def create_rental_routes(db, get_current_user, get_tenant_admin, require_tenant)
     # ================= Stats =================
 
     @router.get("/stats")
-    async def rental_stats(user: dict = Depends(require_tenant)):
-        assets = await db.rental_assets.find({}, {"_id": 0, "status": 1, "type": 1}).to_list(1000)
-        contracts = await db.rental_contracts.find({}, {"_id": 0}).to_list(1000)
+    async def rental_stats(user: dict = Depends(get_tenant_admin)):  # p647-007
+        assets = await db.rental_assets.find({}, {"_id": 0, "status": 1, "type": 1}).to_list(5000)  # p647-011
+        contracts = await db.rental_contracts.find({}, {"_id": 0}).to_list(5000)  # p647-011
         contracts = [_with_virtual_status(c) for c in contracts]
-        active = [c for c in contracts if c["status"] == "active"]
-        overdue = [c for c in contracts if c["status"] == "overdue"]
+        active = [c for c in contracts if c.get("status") == "active"]  # p647-006
+        overdue = [c for c in contracts if c.get("status") == "overdue"]  # p647-006
         month_start = datetime.now(timezone.utc).date().replace(day=1).isoformat()
+        # p647-006: a payment WITHOUT amount (KeyError) or with a non-finite
+        # amount (strict-JSON 500) used to blind the whole stats
         month_revenue = sum(
-            p["amount"] for c in contracts for p in c.get("payments", [])
+            _fnum(p.get("amount")) for c in contracts for p in c.get("payments", [])
             if p.get("created_at", "") >= month_start
         )
         return {
@@ -576,7 +642,7 @@ def create_rental_routes(db, get_current_user, get_tenant_admin, require_tenant)
             "assets_maintenance": len([a for a in assets if a.get("status") == "maintenance"]),
             "contracts_active": len(active),
             "contracts_overdue": len(overdue),
-            "contracts_closed": len([c for c in contracts if c["status"] == "closed"]),
+            "contracts_closed": len([c for c in contracts if c.get("status") == "closed"]),  # p647-006
             "month_revenue": round(month_revenue, 2),
         }
 

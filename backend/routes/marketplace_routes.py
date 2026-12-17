@@ -6,12 +6,25 @@ The tenant picks which products to show and with what margin; the consumer
 upserts main_db.marketplace_catalog. Order routing & COD flow come in a later
 phase (report §3.5).
 """
+import math
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+
+
+def _fnum(value, default=0.0):
+    """p647: finite-safe numeric read for STORED values — legacy text and
+    non-finite numbers (NaN/±inf) collapse to `default` instead of crashing
+    the surface or poisoning downstream writes (P635/p605-001 doctrines)."""
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return default
+    return f if math.isfinite(f) else default
 
 
 def create_marketplace_routes(db, main_db, get_current_user) -> dict:
@@ -36,13 +49,18 @@ def create_marketplace_routes(db, main_db, get_current_user) -> dict:
 
     @router.post("/publish")
     async def publish_product(data: PublishIn, user: dict = Depends(require_permission("products.edit"))):
-        if data.margin_pct < 0 or data.margin_pct > 200:
+        # p647-002: NaN slips every ordering comparison (NaN<x is False)
+        # and was STORED as a NaN marketplace_price (write-then-500 measured)
+        if not math.isfinite(data.margin_pct) \
+                or data.margin_pct < 0 or data.margin_pct > 200:
             raise HTTPException(status_code=400, detail="الهامش بين 0 و 200%")
         product = await db.products.find_one({"id": data.product_id}, {"_id": 0})
         if not product:
             raise HTTPException(status_code=404, detail="المنتج غير موجود")
         tenant = await _tenant_info(user)
-        retail = float(product.get("retail_price") or 0)
+        # p647-002: finite-safe — a legacy TEXT retail_price used to
+        # crash publish with a bare ValueError 500 (measured)
+        retail = _fnum(product.get("retail_price"))
         if retail <= 0:
             raise HTTPException(status_code=400, detail="المنتج بلا سعر تجزئة — حدّد السعر أولاً")
         price = round(retail * (1 + data.margin_pct / 100), 2)
@@ -102,14 +120,21 @@ def create_marketplace_routes(db, main_db, get_current_user) -> dict:
     @router.get("/my")
     async def my_listings(user: dict = Depends(require_permission("products.view"))):
         listings = await db.marketplace_listings.find(
-            {"active": True}, {"_id": 0}).sort("published_at", -1).to_list(500)
+            {"active": True}, {"_id": 0}).sort("published_at", -1).to_list(5000)  # p647-011
+        # p647-003: one orphan listing without product_id used to blind the
+        # whole list (KeyError 500 measured) — skip it, counted
+        total_found = len(listings)
+        listings = [listing for listing in listings
+                    if listing.get("product_id")]
+        skipped = total_found - len(listings)
         pids = [listing["product_id"] for listing in listings]
         products = {p["id"]: p async for p in db.products.find(
             {"id": {"$in": pids}},
             {"_id": 0, "id": 1, "name_ar": 1, "name_en": 1, "retail_price": 1, "quantity": 1, "image_url": 1})}
         for listing in listings:
             listing["product"] = products.get(listing["product_id"], {})
-        return {"total": len(listings), "listings": listings}
+        return {"total": len(listings), "listings": listings,
+                "skipped_malformed": skipped}
 
     # ── public side (no auth — feeds the future mall frontend) ─────────────
 
@@ -122,9 +147,12 @@ def create_marketplace_routes(db, main_db, get_current_user) -> dict:
         if category:
             query["category"] = category
         if q:
+            # p647-001: escape the needle — a raw "[" crashed the driver on
+            # this PUBLIC surface (p580-003/P646-004 doctrine)
+            safe_q = re.escape(q)
             query["$or"] = [
-                {"name_ar": {"$regex": q, "$options": "i"}},
-                {"name_en": {"$regex": q, "$options": "i"}},
+                {"name_ar": {"$regex": safe_q, "$options": "i"}},
+                {"name_en": {"$regex": safe_q, "$options": "i"}},
             ]
         total = await main_db.marketplace_catalog.count_documents(query)
         items = await main_db.marketplace_catalog.find(
@@ -181,7 +209,11 @@ def create_marketplace_routes(db, main_db, get_current_user) -> dict:
             raise HTTPException(status_code=404, detail="المنتج غير متوفر في السوق")
         data.product_id = row["product_id"]
         tenant_id = row["tenant_id"]
-        unit_price = float(row.get("price") or 0)
+        # p647-004: finite-safe stored price — a stored NaN passed the
+        # old <=0 guard, deducted stock and wrote a NaN-total order before
+        # the response died (write-then-500 measured); a stored text price
+        # crashed with a bare ValueError 500
+        unit_price = _fnum(row.get("price"))
         if unit_price <= 0:
             raise HTTPException(status_code=400, detail="سعر المنتج غير صالح")
 
@@ -246,7 +278,7 @@ def create_marketplace_routes(db, main_db, get_current_user) -> dict:
                 order_doc["referral_id"] = ref["id"]
                 order_doc["referral_code"] = ref["code"]
                 order_doc["referral_reward_type"] = ref.get("reward_type", "fixed")
-                order_doc["referral_reward_value"] = float(ref.get("reward_value") or 0)
+                order_doc["referral_reward_value"] = _fnum(ref.get("reward_value"))  # p647-004
 
             await tdb.ecom_orders.insert_one(order_doc)
             # p280: realtime event — other open sessions refresh instantly

@@ -130,7 +130,7 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
         query = {}
         if not all_users or user.get("role") != "admin":
             query["user_id"] = user["id"]
-        sessions = await db.daily_sessions.find(query, {"_id": 0}).sort("opened_at", -1).to_list(100)
+        sessions = await db.daily_sessions.find(query, {"_id": 0}).sort("opened_at", -1).to_list(5000)  # p647-011
         for s in sessions:
             _fix_session_fields(s)
         return [DailySessionResponse(**s) for s in sessions]
@@ -148,7 +148,7 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
     # 200, indistinguishable from "no sessions"
     async def get_sessions_summary(days: int = Query(7, ge=1, le=366), admin: dict = Depends(require_permission("daily_sessions.edit"))):
         start_date = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
-        sessions = await db.daily_sessions.find({"status": "closed", "closed_at": {"$gte": start_date}}, {"_id": 0}).to_list(500)
+        sessions = await db.daily_sessions.find({"status": "closed", "closed_at": {"$gte": start_date}}, {"_id": 0}).to_list(5000)  # p647-011
         user_stats = {}
         for session in sessions:
             uid = session.get("user_id", "unknown")
@@ -209,7 +209,7 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
                  "$or": [{"employee_id": session_user_id},
                          {"employee_id": {"$in": [None, ""]},
                           "created_by": session_user_name}]},
-                {"_id": 0}).to_list(1000)
+                {"_id": 0}).to_list(5000)  # p647-010
             # p582-001/p624: one legacy-poisoned or absurd sale doc must not
             # poison the close totals nor the session document itself — clamp
             # every read operand to the central money ceiling (1e12).
@@ -234,7 +234,7 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
             debt_txs = await db.transactions.find(
                 {"reference_type": "debt_payment", "cash_box_id": "cash",
                  "created_by": session_user_name,
-                 "created_at": {"$gte": opened_at, "$lte": closed_at}}, {"_id": 0}).to_list(1000)
+                 "created_at": {"$gte": opened_at, "$lte": closed_at}}, {"_id": 0}).to_list(5000)  # p647-010
             debt_collections = sum(_fc(t.get("amount")) for t in debt_txs if t.get("type") == "income")
             debt_payouts = sum(_fc(t.get("amount")) for t in debt_txs if t.get("type") == "expense")
 

@@ -5,7 +5,7 @@ p494i: writes are admin-only and payload-sanitised — previously any
 authenticated role (e.g. agent) could POST/PATCH/DELETE arbitrary docs,
 including overwriting `_id`/`tenant_id`.
 """
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query  # p647-012
 from repositories.base_repository import BaseRepository
 import logging
 
@@ -24,7 +24,11 @@ def create_orders_routes(db, get_current_user, get_tenant_admin):
     router = APIRouter(prefix="/orders", tags=["Orders"])
 
     @router.get("")
-    async def list_orders(skip: int = 0, limit: int = 100, status: str = None, user=Depends(get_current_user)):
+    # p647-012: bound the window params — skip=-1 used to die ValueError 500
+    # and limit had no ceiling at all (limit=10000 accepted)
+    async def list_orders(skip: int = Query(0, ge=0),
+                          limit: int = Query(100, ge=1, le=5000),
+                          status: str = None, user=Depends(get_current_user)):
         query = {}
         if status:
             query["status"] = status
