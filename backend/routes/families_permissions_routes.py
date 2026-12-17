@@ -507,7 +507,7 @@ async def create_product_family(family: ProductFamilyCreate, admin: dict = Depen
 
 @router.get("/product-families", response_model=List[ProductFamilyResponse])
 async def get_product_families(user: dict = Depends(require_tenant)):
-    families = await db.product_families.find({}, {"_id": 0}).to_list(1000)
+    families = await db.product_families.find({}, {"_id": 0}).to_list(5000)  # p646-002
     # Skip malformed docs (e.g. bad CSV import artifacts with no id) instead of 500
     families = [fam for fam in families if fam.get("id")]
 
@@ -532,7 +532,7 @@ class ProductBrandCreate(BaseModel):
 @router.get("/product-brands")
 async def get_product_brands(user: dict = Depends(require_tenant)):
     """p217: list brands with live product counts."""
-    brands = await db.product_brands.find({}, {"_id": 0}).sort("name_ar", 1).to_list(1000)
+    brands = await db.product_brands.find({}, {"_id": 0}).sort("name_ar", 1).to_list(5000)  # p646-002
     brands = [b for b in brands if b.get("id")]
     # p530-E1: one $group aggregation instead of N count_documents round-trips
     _bcounts = await db.products.aggregate([
@@ -708,7 +708,7 @@ async def delete_product_family(family_id: str, admin: dict = Depends(get_tenant
 @router.get("/product-families/{family_id}/products", response_model=List[ProductResponse])
 async def get_family_products(family_id: str, user: dict = Depends(require_tenant)):
     """Get all products in a specific family"""
-    products = await db.products.find({"family_id": family_id}, {"_id": 0}).to_list(1000)
+    products = await db.products.find({"family_id": family_id}, {"_id": 0}).to_list(5000)  # p646-002
 
     # Add family names
     for product in products:
@@ -813,7 +813,12 @@ async def create_customer_family(family: CustomerFamilyCreate, admin: dict = Dep
 
 @router.get("/customer-families", response_model=List[CustomerFamilyResponse])
 async def get_customer_families(user: dict = Depends(require_tenant)):
-    families = await db.customer_families.find({}, {"_id": 0}).to_list(100)
+    # p646-002: cap 100 -> 5000 (105 sound families measured served as 100).
+    families = await db.customer_families.find({}, {"_id": 0}).to_list(5000)
+    # p646-003: one id-less / name-less legacy doc KeyError'd family["id"]
+    # (or failed response validation) and blinded the WHOLE list with a 500 —
+    # the product-families/brands lists already skip these (P637-004 class).
+    families = [f for f in families if f.get("id") and f.get("name")]
 
     # p530-E1: one $group aggregation instead of N count_documents round-trips
     _ccounts = await db.customers.aggregate([
@@ -883,7 +888,11 @@ async def create_supplier_family(family: SupplierFamilyCreate, admin: dict = Dep
 
 @router.get("/supplier-families", response_model=List[SupplierFamilyResponse])
 async def get_supplier_families(user: dict = Depends(require_tenant)):
-    families = await db.supplier_families.find({}, {"_id": 0}).to_list(100)
+    # p646-002: cap 100 -> 5000.
+    families = await db.supplier_families.find({}, {"_id": 0}).to_list(5000)
+    # p646-003: same orphan skip as customer-families (KeyError family["id"]
+    # blinded the whole list with a 500).
+    families = [f for f in families if f.get("id") and f.get("name")]
 
     # Update supplier counts
     for family in families:
@@ -1113,11 +1122,15 @@ async def get_spare_parts(
     """Get all spare parts"""
     query = {}
     if search:
+        # p646-004: escape the raw $regex — an invalid pattern ("[") crashed
+        # the driver with a 500 (p580-003 doctrine; defective got it in
+        # p601-005, this surface never did).
+        esc = re.escape(search)
         query["$or"] = [
-            {"name": {"$regex": search, "$options": "i"}},
-            {"reference": {"$regex": search, "$options": "i"}}
+            {"name": {"$regex": esc, "$options": "i"}},
+            {"reference": {"$regex": esc, "$options": "i"}}
         ]
-    parts = await db.spare_parts.find(query, {"_id": 0}).to_list(1000)
+    parts = await db.spare_parts.find(query, {"_id": 0}).to_list(5000)  # p646-002
     return parts
 
 @router.get("/spare-parts/stats")
@@ -1364,10 +1377,17 @@ async def sync_spare_parts_with_products(user: dict = Depends(_require_perm("rep
     linked_parts = await db.spare_parts.find(
         {"linked_product_id": {"$exists": True, "$nin": ["", None]}},
         {"_id": 0}
-    ).to_list(1000)
+    ).to_list(5000)  # p646-002
 
     synced = 0
+    skipped_malformed = 0
     for part in linked_parts:
+        # p646-008: an orphan linked part WITHOUT id KeyError'd part["id"]
+        # MID-LOOP — after earlier parts were already synced (the P591-001
+        # partial-write class, measured: sound part synced then 500).
+        if not part.get("id"):
+            skipped_malformed += 1
+            continue
         product = await db.products.find_one(
             {"id": part["linked_product_id"]},
             {"_id": 0, "quantity": 1}
@@ -1380,4 +1400,5 @@ async def sync_spare_parts_with_products(user: dict = Depends(_require_perm("rep
             )
             synced += 1
 
-    return {"success": True, "synced_count": synced}
+    return {"success": True, "synced_count": synced,
+            "skipped_malformed": skipped_malformed}

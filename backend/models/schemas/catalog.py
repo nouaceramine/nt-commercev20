@@ -296,7 +296,9 @@ class ProductUpdate(BaseModel):
 class ProductResponse(BaseModel):
     model_config = ConfigDict(extra="ignore")
     id: str
-    name_en: str
+    # p646-009: optional-with-default — legacy docs may predate the required
+    # name_en; must not blind the whole family-products list.
+    name_en: str = ""
     name_ar: str = ""
     description_en: str = ""
     description_ar: str = ""
@@ -304,7 +306,7 @@ class ProductResponse(BaseModel):
     wholesale_price: float = 0
     retail_price: float = 0
     super_wholesale_price: float = 0
-    quantity: int
+    quantity: float = 0  # p646-009: officially fractional (weighted stock)
     image_url: str = ""
     compatible_models: List[str] = []
     low_stock_threshold: int = 10

@@ -73,7 +73,7 @@ def create_warehouse_routes(db, get_current_user, get_tenant_admin, require_tena
 
     @router.get("/warehouses")
     async def get_warehouses(user: dict = Depends(require_permission("warehouses.view"))):
-        return await db.warehouses.find({}, {"_id": 0}).to_list(100)
+        return await db.warehouses.find({}, {"_id": 0}).to_list(5000)  # p646-002
 
     @router.put("/warehouses/{warehouse_id}")
     async def update_warehouse(warehouse_id: str, updates: dict, admin: dict = Depends(require_permission("warehouses.edit"))):
@@ -214,7 +214,7 @@ def create_warehouse_routes(db, get_current_user, get_tenant_admin, require_tena
 
     @router.get("/stock-transfers")
     async def get_stock_transfers(user: dict = Depends(require_permission("warehouses.view"))):
-        _docs = await db.stock_transfers.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
+        _docs = await db.stock_transfers.find({}, {"_id": 0}).sort("created_at", -1).to_list(5000)  # p646-002
         # P604: legacy NaN/inf/TEXT quantities in transfer docs strict-JSON
         # 500'd the whole list — sanitize the three numeric fields.
         for _t in _docs:
@@ -258,7 +258,7 @@ def create_warehouse_routes(db, get_current_user, get_tenant_admin, require_tena
 
     @router.get("/inventory-sessions")
     async def get_inventory_sessions(user: dict = Depends(require_permission("warehouses.view"))):
-        _docs = await db.inventory_sessions.find({}, {"_id": 0}).sort("started_at", -1).to_list(100)
+        _docs = await db.inventory_sessions.find({}, {"_id": 0}).sort("started_at", -1).to_list(5000)  # p646-002
         # P604: legacy NaN counted_items/adjustments strict-JSON 500'd the
         # sessions list — sanitize the whole doc tree.
         return [_sft(_d) for _d in _docs]

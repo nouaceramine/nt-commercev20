@@ -116,7 +116,7 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
     # ---------- Recipes ----------
     @router.get("/recipes")
     async def list_recipes(user: dict = Depends(get_current_user)):
-        cursor = _recipes().find({}).sort("created_at", -1).limit(500)
+        cursor = _recipes().find({}).sort("created_at", -1).limit(5000)  # p646-002
         out = []
         async for r in cursor:
             r = _out(r)
@@ -220,11 +220,11 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
     # ---------- Production runs ----------
     @router.get("/orders")
     async def list_orders(user: dict = Depends(get_current_user)):
-        cursor = _orders().find({}).sort("created_at", -1).limit(200)
+        cursor = _orders().find({}).sort("created_at", -1).limit(5000)  # p646-002
         return [_sft(_out(o)) async for o in cursor]
 
     @router.post("/run")
-    async def run_production(data: RunCreate, user: dict = Depends(get_current_user)):
+    async def run_production(data: RunCreate, admin: dict = Depends(get_tenant_admin)):  # p646-006
         r = await _recipes().find_one({"id": data.recipe_id})
         if not r:
             raise HTTPException(status_code=404, detail="الوصفة غير موجودة")
@@ -293,7 +293,7 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
                            for c in comp_snap],
             "total_cost": round(total_cost, 2),
             "unit_cost": unit_cost,
-            "created_by": user.get("name") or user.get("username"),
+            "created_by": admin.get("name") or admin.get("username"),  # p646-006
             "created_at": _now(),
         }
         # p492: the whole run (component claims + output + order + recipe cost)
@@ -559,7 +559,7 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
     @router.get("/waste")
     async def list_waste(days: int = 30, user: dict = Depends(get_current_user)):
         since = (datetime.now(timezone.utc) - timedelta(days=max(1, min(days, 365)))).isoformat()
-        rows = await db.waste_log.find({"created_at": {"$gte": since}}, {"_id": 0}).sort("created_at", -1).to_list(500)
+        rows = await db.waste_log.find({"created_at": {"$gte": since}}, {"_id": 0}).sort("created_at", -1).to_list(5000)  # p646-002
         for _w in rows:
             for _f in ("quantity", "unit_cost", "total_cost"):
                 _w[_f] = _fz(_w.get(_f))

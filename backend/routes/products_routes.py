@@ -507,7 +507,7 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
             sanitize_product_numbers(product)  # P576
         families_list = None
         if include_families:
-            families_list = await db.product_families.find({}, {"_id": 0, "id": 1, "name_ar": 1, "name_en": 1}).to_list(100)
+            families_list = await db.product_families.find({}, {"_id": 0, "id": 1, "name_ar": 1, "name_en": 1}).to_list(5000)  # p646-002
 
         return {"results": products, "total": total, "families": families_list}
 
@@ -553,9 +553,18 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
     async def generate_sku(family_id: Optional[str] = None, admin: dict = Depends(get_current_user)):
         prefix = "SG"
         if family_id:
-            family = await db.product_families.find_one({"id": family_id}, {"_id": 0, "name_en": 1})
+            # p646-005: project the fallback names too — a legacy family with
+            # a stored NULL name_en crashed on None[:2] with a bare 500
+            # (a doc MISSING the field projects to {}, falsy — safe).
+            family = await db.product_families.find_one(
+                {"id": family_id},
+                {"_id": 0, "name_en": 1, "name": 1, "name_ar": 1})
             if family:
-                prefix = family["name_en"][:2].upper()
+                _raw = (family.get("name_en") or family.get("name")
+                        or family.get("name_ar") or "")
+                _cand = _raw[:2].upper()
+                if _cand and _cand.isascii() and _cand.strip():
+                    prefix = _cand
         # p257: atomic per-prefix counter (was count+1 — collides after deletions)
         from services.code_generator import next_code
         return {"sku": await next_code(db, "products", f"{prefix}-", 5, False, field="sku")}
@@ -974,7 +983,7 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
     @router.get("/{product_id}/lots")
     async def get_product_lots(product_id: str, user: dict = Depends(require_tenant)):
         from datetime import date as date_class
-        lots = await db.product_lots.find({"product_id": product_id}, {"_id": 0}).to_list(1000)
+        lots = await db.product_lots.find({"product_id": product_id}, {"_id": 0}).to_list(5000)  # p646-002
         # P576/P595: legacy poisoned lot quantities must not 500 the read —
         # NaN/+inf and non-numeric TEXT all display as 0.
         for _lot in lots:
@@ -1077,7 +1086,7 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
         product = await db.products.find_one({"id": product_id}, {"_id": 1})
         if not product:
             raise HTTPException(status_code=404, detail="المنتج غير موجود")
-        links = await db.product_supplier_links.find({"product_id": product_id}, {"_id": 0}).to_list(100)
+        links = await db.product_supplier_links.find({"product_id": product_id}, {"_id": 0}).to_list(5000)  # p646-002
         # P604: read surfaces sanitize legacy poison — a stored NaN
         # purchase_price strict-JSON 500'd the whole list.
         for _link in links:

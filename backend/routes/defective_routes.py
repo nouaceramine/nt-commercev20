@@ -124,8 +124,8 @@ def create_defective_routes(db, get_current_user, get_tenant_admin) -> dict:
 
     # ── Defect Categories ──
     @router.get("/categories")
-    async def get_defect_categories(user: dict = Depends(get_current_user)):
-        cats = await db.defect_categories.find({}, {"_id": 0}).to_list(100)
+    async def get_defect_categories(user: dict = Depends(get_tenant_admin)):  # p646-007
+        cats = await db.defect_categories.find({}, {"_id": 0}).to_list(5000)  # p646-002
         if not cats:
             defaults = [
                 {"id": str(uuid.uuid4()), "code": "MFG", "name_ar": "عيب تصنيع", "name_fr": "Défaut de fabrication", "severity": "high"},
@@ -223,6 +223,13 @@ def create_defective_routes(db, get_current_user, get_tenant_admin) -> dict:
                             # expense, then 500 the response (write-then-500).
                             raise HTTPException(status_code=422,
                                                 detail="تكلفة المنتج الموروثة غير صالحة — يلزم إصلاح البيانات")
+                        if product:
+                            # p646-001: the p601-006 guard above stranded this
+                            # mirror AFTER a raise (dead code) — creating a
+                            # defective record deducted products.quantity but
+                            # never moved the main location row, so
+                            # sum(warehouse_stock) drifted above reality
+                            # (measured: product 97 vs main row 100).
                             await _mirror_main_location(product, data.product_id,
                                                         -data.quantity, tx_session)
                         await db.defective_goods.insert_one(item, session=tx_session)
@@ -259,7 +266,7 @@ def create_defective_routes(db, get_current_user, get_tenant_admin) -> dict:
         status: Optional[str] = None,
         severity: Optional[str] = None,
         search: Optional[str] = None,
-        user: dict = Depends(get_current_user)
+        user: dict = Depends(get_tenant_admin)  # p646-007
     ):
         query = {}
         if status:
@@ -274,15 +281,15 @@ def create_defective_routes(db, get_current_user, get_tenant_admin) -> dict:
                 {"defective_number": {"$regex": esc, "$options": "i"}},
                 {"product_name": {"$regex": esc, "$options": "i"}},
             ]
-        rows = await db.defective_goods.find(query, {"_id": 0}).sort("created_at", -1).to_list(500)
+        rows = await db.defective_goods.find(query, {"_id": 0}).sort("created_at", -1).to_list(5000)  # p646-002
         return sanitize_finite_tree(rows)  # p601-005: p580-001 read doctrine
 
     @router.get("/goods/{item_id}")
-    async def get_defective_item(item_id: str, user: dict = Depends(get_current_user)):
+    async def get_defective_item(item_id: str, user: dict = Depends(get_tenant_admin)):  # p646-007
         item = await db.defective_goods.find_one({"id": item_id}, {"_id": 0})
         if not item:
             raise HTTPException(status_code=404, detail="العنصر غير موجود")
-        inspections = await db.defective_inspections.find({"defective_goods_id": item_id}, {"_id": 0}).to_list(20)
+        inspections = await db.defective_inspections.find({"defective_goods_id": item_id}, {"_id": 0}).to_list(5000)  # p646-002
         item["inspections"] = inspections
         return sanitize_finite_tree(item)  # p601-005
 
@@ -438,9 +445,9 @@ def create_defective_routes(db, get_current_user, get_tenant_admin) -> dict:
         return ret
 
     @router.get("/returns")
-    async def get_returns(status: Optional[str] = None, user: dict = Depends(get_current_user)):
+    async def get_returns(status: Optional[str] = None, user: dict = Depends(get_tenant_admin)):  # p646-007
         query = {"status": status} if status else {}
-        rows = await db.supplier_returns.find(query, {"_id": 0}).sort("created_at", -1).to_list(200)
+        rows = await db.supplier_returns.find(query, {"_id": 0}).sort("created_at", -1).to_list(5000)  # p646-002
         return sanitize_finite_tree(rows)  # p601-005
 
     @router.put("/returns/{return_id}")
@@ -483,8 +490,8 @@ def create_defective_routes(db, get_current_user, get_tenant_admin) -> dict:
         return await db.supplier_returns.find_one({"id": return_id}, {"_id": 0})
 
     @router.get("/returns/{return_id}/tracking")
-    async def get_return_tracking(return_id: str, user: dict = Depends(get_current_user)):
-        return sanitize_finite_tree(await db.return_tracking.find({"return_request_id": return_id}, {"_id": 0}).sort("event_date", -1).to_list(50))  # p601-005
+    async def get_return_tracking(return_id: str, user: dict = Depends(get_tenant_admin)):  # p646-007
+        return sanitize_finite_tree(await db.return_tracking.find({"return_request_id": return_id}, {"_id": 0}).sort("event_date", -1).to_list(5000))  # p601-005 / p646-002
 
     # ── Disposals ──
     @router.post("/disposals")
@@ -510,12 +517,12 @@ def create_defective_routes(db, get_current_user, get_tenant_admin) -> dict:
         return disp
 
     @router.get("/disposals")
-    async def get_disposals(user: dict = Depends(get_current_user)):
-        return sanitize_finite_tree(await db.disposal_records.find({}, {"_id": 0}).sort("created_at", -1).to_list(200))  # p601-005
+    async def get_disposals(user: dict = Depends(get_tenant_admin)):  # p646-007
+        return sanitize_finite_tree(await db.disposal_records.find({}, {"_id": 0}).sort("created_at", -1).to_list(5000))  # p601-005 / p646-002
 
     # ── Stats ──
     @router.get("/stats")
-    async def get_defective_stats(user: dict = Depends(get_current_user)):
+    async def get_defective_stats(user: dict = Depends(get_tenant_admin)):  # p646-007
         total = await db.defective_goods.count_documents({})
         pending = await db.defective_goods.count_documents({"status": "pending_inspection"})
         confirmed = await db.defective_goods.count_documents({"status": "confirmed_defective"})
