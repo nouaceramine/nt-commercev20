@@ -31,10 +31,13 @@ async def get_tenant_business_profile(tenant_id: str, _admin: dict = Depends(get
     if not tenant:
         raise HTTPException(status_code=404, detail="المشترك غير موجود")
     profile = get_profile(tenant.get("business_type") or "retail")
+    from utils.money import sanitize_finite_tree  # p644
+    _ovr = tenant.get("features_override")  # p644: dict-guard + finite-sanitize
+    _ovr = _ovr if isinstance(_ovr, dict) else {}
     return {
         "business_type": tenant.get("business_type") or "retail",
         "profile": profile,
-        "features_override": tenant.get("features_override") or {},
+        "features_override": sanitize_finite_tree(_ovr),
     }
 
 
@@ -73,7 +76,8 @@ async def audit_business_profiles(_admin: dict = Depends(get_super_admin)):
         missing_type = not btype
         effective_type = btype or "retail"
         profile_feats = profile_features(effective_type)
-        override = dict(t.get("features_override") or {})
+        _raw_override = t.get("features_override")  # p644: poisoned non-dict must not blind the audit
+        override = dict(_raw_override) if isinstance(_raw_override, dict) else {}
         drift = {k: {"profile": v, "current": override[k]}
                  for k, v in profile_feats.items() if k in override and override[k] != v}
         missing_profile_keys = [k for k, v in profile_feats.items() if k not in override]

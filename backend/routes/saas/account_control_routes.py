@@ -79,13 +79,14 @@ async def impersonate_agent(agent_id: str, request: Request, admin: dict = Depen
         "status": "active",
     })
 
+    from utils.money import sanitize_finite_tree  # p644: NaN-poisoned agent fields 500'd the response
     return {
         "access_token": access_token,
         "token_type": "bearer",
         "user_type": "agent",
         "redirect_to": "/agent/dashboard",
         "impersonation_session_id": session_id,
-        "user": {k: v for k, v in agent.items() if k not in ["_id", "password"]},
+        "user": sanitize_finite_tree({k: v for k, v in agent.items() if k not in ["_id", "password"]}),
     }
 
 

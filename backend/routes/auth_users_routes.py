@@ -22,6 +22,11 @@ from pymongo import ReturnDocument
 logger = logging.getLogger(__name__)
 
 
+def _odict(v):
+    # p644: a legacy-poisoned non-dict (string/list) features/limits map used
+    # to crash the {**...} login merge — read it as empty instead.
+    return v if isinstance(v, dict) else {}
+
 
 # ── p53: login-package request models ────────────────────────────────────────
 class TwoFALoginVerifyRequest(BaseModel):
@@ -354,8 +359,8 @@ def create_auth_users_routes(db, main_db, get_current_user, get_admin_user, get_
                         # the tenant owner (canon: get_effective_features); previously
                         # absent → opt-in UI gates stayed shut until a /me refresh.
                         _plan = await db.saas_plans.find_one({"id": tenant.get("plan_id")}, {"_id": 0})
-                        _feats = {**((_plan or {}).get("features") or {}), **(tenant.get("features_override") or {})}
-                        _lims = {**((_plan or {}).get("limits") or {}), **(tenant.get("limits_override") or {})}
+                        _feats = {**_odict((_plan or {}).get("features")), **_odict(tenant.get("features_override"))}  # p644
+                        _lims = {**_odict((_plan or {}).get("limits")), **_odict(tenant.get("limits_override"))}  # p644
                         emp_user["_tid"] = directory["tenant_id"]  # p560: backup-code lookup
                         # p583: restaurant/pizzeria tenants — POS roles land on the
                         # restaurant POS, and business_type rides along so the
@@ -496,8 +501,8 @@ def create_auth_users_routes(db, main_db, get_current_user, get_admin_user, get_
                     # p513: plan-less tenants keep their explicit overrides (canon:
                     # core.business_profiles.get_effective_features merges regardless of plan)
                     plan = await db.saas_plans.find_one({"id": tenant.get("plan_id")}, {"_id": 0})
-                    features = {**((plan or {}).get("features") or {}), **(tenant.get("features_override") or {})}
-                    limits = {**((plan or {}).get("limits") or {}), **(tenant.get("limits_override") or {})}
+                    features = {**_odict((plan or {}).get("features")), **_odict(tenant.get("features_override"))}  # p644
+                    limits = {**_odict((plan or {}).get("limits")), **_odict(tenant.get("limits_override"))}  # p644
 
                     # 2FA is enrolled on the tenant DB user, not on saas_tenants.
                     # Preserve legacy tenant-level flags only when the user has none.
@@ -554,7 +559,13 @@ def create_auth_users_routes(db, main_db, get_current_user, get_admin_user, get_
             import secrets as _sec3
             _ok = _sec3.compare_digest(code, doc["email_code"])
         else:
-            _ok = pyotp.TOTP(doc["secret"]).verify(code, valid_window=1)
+            _secret = doc.get("secret")
+            try:
+                # p644: a corrupted legacy base32 secret raised binascii.Error
+                # and 500'd the second step — fail closed as a bad code.
+                _ok = bool(_secret) and pyotp.TOTP(_secret).verify(code, valid_window=1)
+            except ValueError:
+                _ok = False
         if not _ok and doc.get("uid"):
             # p560: backup codes shown at setup are real — sha256 at rest,
             # single-use via an atomic $pull claim on the user record.
@@ -731,7 +742,10 @@ def create_auth_users_routes(db, main_db, get_current_user, get_admin_user, get_
         now_iso = datetime.now(timezone.utc).isoformat()
         items = []
         async for r in main_db.password_reset_requests.find({}, {"_id": 0}).sort("created_at", -1).limit(50):
-            expired = r.get("expires_at", "") < now_iso
+            _exp = r.get("expires_at")  # p644: legacy docs may carry BSON datetime
+            if hasattr(_exp, "isoformat"):
+                _exp = _exp.isoformat()
+            expired = str(_exp or "") < now_iso
             r["expired"] = expired
             if r.get("used") or expired:
                 r.pop("code", None)
@@ -812,8 +826,11 @@ def create_auth_users_routes(db, main_db, get_current_user, get_admin_user, get_
         _lock = await tfa_locked_minutes(current_user["id"])
         if _lock:
             raise HTTPException(status_code=429, detail=f"محاولات كثيرة خاطئة — حاول بعد {_lock} دقيقة")
-        totp = pyotp.TOTP(secret)
-        if totp.verify(code):
+        try:
+            _ok2fa = pyotp.TOTP(secret).verify(code)  # p644: corrupted legacy secret fails closed
+        except ValueError:
+            _ok2fa = False
+        if _ok2fa:
             await tfa_clear(current_user["id"])
             await user_coll.update_one(
                 {"id": current_user["id"]},
@@ -836,8 +853,11 @@ def create_auth_users_routes(db, main_db, get_current_user, get_admin_user, get_
         _lock = await tfa_locked_minutes(current_user["id"])
         if _lock:
             raise HTTPException(status_code=429, detail=f"محاولات كثيرة خاطئة — حاول بعد {_lock} دقيقة")
-        totp = pyotp.TOTP(user["two_fa_secret"])
-        if totp.verify(code):
+        try:
+            _ok2fa = pyotp.TOTP(user["two_fa_secret"]).verify(code)  # p644: fail closed
+        except ValueError:
+            _ok2fa = False
+        if _ok2fa:
             await tfa_clear(current_user["id"])
             await user_coll.update_one(
                 {"id": current_user["id"]},
@@ -864,10 +884,22 @@ def create_auth_users_routes(db, main_db, get_current_user, get_admin_user, get_
         query = {"role": {"$ne": "super_admin"}, "user_type": {"$ne": "super_admin"}}
         if admin.get("role") == "super_admin" or admin.get("user_type") == "super_admin":
             query = {}
-        users = await db.users.find(query, {"_id": 0, "password": 0}).to_list(1000)
+        users = await db.users.find(query, {"_id": 0, "password": 0}).to_list(5000)  # p644: cap x5 (p643-014 family)
         # Legacy accounts may only have full_name; normalize the response
         # without rewriting or reactivating any existing account.
-        return [UserResponse(**{**u, "name": u.get("name") or u.get("full_name") or ""}) for u in users]
+        # p644: one legacy-poisoned doc (role=None, non-dict permissions...)
+        # failed UserResponse validation and blinded the WHOLE list (P636-002
+        # class) — skip the broken row, keep serving the sound ones.
+        out = []
+        skipped = 0
+        for u in users:
+            try:
+                out.append(UserResponse(**{**u, "name": u.get("name") or u.get("full_name") or ""}))
+            except Exception:  # noqa: BLE001
+                skipped += 1
+        if skipped:
+            logger.warning("/users: skipped %d legacy-poisoned user docs", skipped)
+        return out
 
     class UserCreateLocal(BaseModel):
         name: str
