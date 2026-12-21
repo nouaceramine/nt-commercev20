@@ -18,6 +18,7 @@ import {
   AlertCircle,
   ScanLine,
   Loader2,
+  CalendarClock,
 } from 'lucide-react';
 import { ExportPrintButtons } from '../components/ExportPrintButtons';
 import PurchaseDialogs from './purchases/PurchaseDialogs';
@@ -106,6 +107,25 @@ export default function PurchasesPage() {
   useEffect(() => {
     fetchData();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // p630: مشتريات اليوم الحالي — فلتر سريع يتحدث تلقائيًا كل 24 ساعة (عند منتصف الليل)
+  const _dayKey = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const [todayOnly, setTodayOnly] = useState(false);
+  const [todayStr, setTodayStr] = useState(() => _dayKey(new Date()));
+  useEffect(() => {
+    const iv = setInterval(() => {
+      const k = _dayKey(new Date());
+      if (k !== todayStr) { setTodayStr(k); fetchData(); }  // تجاوز اليوم = تحديث تلقائي
+    }, 60000);
+    return () => clearInterval(iv);
+  }, [todayStr]); // eslint-disable-line react-hooks/exhaustive-deps
+  const isPurchaseToday = (p) => {
+    try { return _dayKey(new Date(p.created_at)) === todayStr; } catch (_e) { return false; }
+  };
+  const todayCount = (Array.isArray(purchases) ? purchases : []).filter(isPurchaseToday).length;
+  const displayPurchases = todayOnly
+    ? (Array.isArray(purchases) ? purchases : []).filter(isPurchaseToday)
+    : purchases;
 
   const fetchData = async () => {
     try {
@@ -755,8 +775,20 @@ export default function PurchasesPage() {
             </p>
           </div>
           <div className="flex gap-2 items-center">
+            {/* p630: مشتريات اليوم الحالي — تحديث تلقائي كل 24 ساعة */}
+            <Button
+              variant={todayOnly ? 'default' : 'outline'}
+              onClick={() => setTodayOnly(v => !v)}
+              className="gap-2"
+              data-testid="today-purchases-btn"
+              title={language === 'ar' ? 'مشتريات اليوم الحالي — تحديث تلقائي كل 24 ساعة' : "Achats d'aujourd'hui — actualisation auto toutes les 24h"}
+            >
+              <CalendarClock className="h-5 w-5" />
+              {language === 'ar' ? 'مشتريات اليوم' : "Aujourd'hui"}
+              <Badge variant={todayOnly ? 'secondary' : 'outline'} className="ms-1" data-testid="today-purchases-count">{todayCount}</Badge>
+            </Button>
             <ExportPrintButtons
-              data={purchases.map(p => ({
+              data={displayPurchases.map(p => ({
                 code: p.code || '-',
                 supplier: p.supplier_name || '-',
                 total: p.total?.toFixed(2) || '0',
@@ -837,7 +869,7 @@ export default function PurchasesPage() {
           {/* Purchases History Tab */}
           <TabsContent value="purchases">
             <PurchaseHistoryTab
-              purchases={purchases}
+              purchases={displayPurchases}
               formatDate={formatDate}
               getStatusBadge={getStatusBadge}
               viewPurchaseDetails={viewPurchaseDetails}

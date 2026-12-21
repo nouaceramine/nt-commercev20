@@ -1,7 +1,7 @@
 {
   "files": {
     "main.css": "/static/css/main.efcfa9b6.css",
-    "main.js": "/static/js/main.51a6f271.js",
+    "main.js": "/static/js/main.63708dd3.js",
     "static/js/3801.184d8d96.chunk.js": "/static/js/3801.184d8d96.chunk.js",
     "static/js/5811.0d59442b.chunk.js": "/static/js/5811.0d59442b.chunk.js",
     "static/js/3257.6f07c876.chunk.js": "/static/js/3257.6f07c876.chunk.js",
@@ -39,7 +39,7 @@
     "static/js/5473.0db0b22d.chunk.js": "/static/js/5473.0db0b22d.chunk.js",
     "static/js/6970.a5cae8de.chunk.js": "/static/js/6970.a5cae8de.chunk.js",
     "static/js/180.c1f12afa.chunk.js": "/static/js/180.c1f12afa.chunk.js",
-    "static/js/1893.eb3ffb36.chunk.js": "/static/js/1893.eb3ffb36.chunk.js",
+    "static/js/1893.134df1e3.chunk.js": "/static/js/1893.134df1e3.chunk.js",
     "static/js/4892.6d026967.chunk.js": "/static/js/4892.6d026967.chunk.js",
     "static/js/1822.2566dc5a.chunk.js": "/static/js/1822.2566dc5a.chunk.js",
     "static/js/6323.865bf61c.chunk.js": "/static/js/6323.865bf61c.chunk.js",
@@ -317,7 +317,7 @@
     "static/media/manrope-cyrillic-ext-500-normal.woff2": "/static/media/manrope-cyrillic-ext-500-normal.c803169a005534ccd3ce.woff2",
     "static/media/manrope-cyrillic-ext-700-normal.woff2": "/static/media/manrope-cyrillic-ext-700-normal.4ee2708831b279ef20f1.woff2",
     "main.efcfa9b6.css.map": "/static/css/main.efcfa9b6.css.map",
-    "main.51a6f271.js.map": "/static/js/main.51a6f271.js.map",
+    "main.63708dd3.js.map": "/static/js/main.63708dd3.js.map",
     "3801.184d8d96.chunk.js.map": "/static/js/3801.184d8d96.chunk.js.map",
     "5811.0d59442b.chunk.js.map": "/static/js/5811.0d59442b.chunk.js.map",
     "3257.6f07c876.chunk.js.map": "/static/js/3257.6f07c876.chunk.js.map",
@@ -355,7 +355,7 @@
     "5473.0db0b22d.chunk.js.map": "/static/js/5473.0db0b22d.chunk.js.map",
     "6970.a5cae8de.chunk.js.map": "/static/js/6970.a5cae8de.chunk.js.map",
     "180.c1f12afa.chunk.js.map": "/static/js/180.c1f12afa.chunk.js.map",
-    "1893.eb3ffb36.chunk.js.map": "/static/js/1893.eb3ffb36.chunk.js.map",
+    "1893.134df1e3.chunk.js.map": "/static/js/1893.134df1e3.chunk.js.map",
     "4892.6d026967.chunk.js.map": "/static/js/4892.6d026967.chunk.js.map",
     "1822.2566dc5a.chunk.js.map": "/static/js/1822.2566dc5a.chunk.js.map",
     "6323.865bf61c.chunk.js.map": "/static/js/6323.865bf61c.chunk.js.map",
@@ -554,6 +554,6 @@
   },
   "entrypoints": [
     "static/css/main.efcfa9b6.css",
-    "static/js/main.51a6f271.js"
+    "static/js/main.63708dd3.js"
   ]
 }
