@@ -1,5 +1,6 @@
 // p339: نقطة بيع مخصصة للمطاعم — وضع طاولات / وضع سريع، شبكة مصورة بأهداف لمس كبيرة، الأكثر مبيعًا أولًا
 import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useNavigate } from 'react-router-dom';  // p625
 import apiClient from '../lib/apiClient';
 import { errText } from '../lib/errorText';
 import { useLanguage } from '../contexts/LanguageContext';
@@ -9,11 +10,14 @@ import { Badge } from '../components/ui/badge';
 import { Input } from '../components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../components/ui/select';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '../components/ui/dialog';
-import { UtensilsCrossed, Plus, Minus, Send, Trash2, RefreshCw, Search, Banknote, Zap, Percent, ReceiptText, Flame, Wallet, TrendingUp, TrendingDown, Scale, Pencil, Truck } from 'lucide-react';
+import { UtensilsCrossed, Plus, Minus, Send, Trash2, RefreshCw, Search, Banknote, Zap, Percent, ReceiptText, Flame, Wallet, TrendingUp, TrendingDown, Scale, Pencil, Truck, Monitor, Eraser, ShoppingCart, Users, ListPlus, SlidersHorizontal, Ban } from 'lucide-react';  // p625
 import { toast } from 'sonner';
 import { startRealtime, onEvent, stopRealtime } from '../lib/realtime';
 
 const fmt = (n) => new Intl.NumberFormat('fr-DZ', { maximumFractionDigits: 2 }).format(n || 0);
+// p625: لون ثابت لكل عائلة في شريط العائلات
+const FAM_COLORS = ['#f97316', '#0ea5e9', '#22c55e', '#e11d48', '#8b5cf6', '#eab308', '#14b8a6', '#ec4899', '#6366f1', '#84cc16'];
+const famColor = (f) => { let h = 0; for (const ch of String(f)) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return FAM_COLORS[h % FAM_COLORS.length]; };
 
 export default function RestaurantPOSPage() {
   const { language } = useLanguage();
@@ -29,6 +33,12 @@ export default function RestaurantPOSPage() {
   const [delivFee, setDelivFee] = useState('');
   const [selLine, setSelLine] = useState(null);   // p624: السطر المحدد في السلة
   const [dlgFocus, setDlgFocus] = useState(null); // p624: تركيز حوار الصنف 'mods' | 'without'
+  // p625: ساعة حية بجانب العنوان + تنقّل + شاشة الزبون الخلفية
+  const navigate = useNavigate();
+  const [now, setNow] = useState(() => new Date());
+  const [cdOpen, setCdOpen] = useState(false);
+  const [cdEnabled, setCdEnabled] = useState(() => { try { return localStorage.getItem('nt_cd_enabled') !== '0'; } catch (_e) { return true; } });
+  const [cdLines, setCdLines] = useState(() => { try { return localStorage.getItem('nt_cd_lines') !== '0'; } catch (_e) { return true; } });
   const [tables, setTables] = useState([]);
   const [orders, setOrders] = useState([]);
   const [products, setProducts] = useState([]);
@@ -376,6 +386,48 @@ export default function RestaurantPOSPage() {
   const total = cart.reduce((s, o) => s + o.price * o.qty, 0);
   const count = cart.reduce((s, o) => s + o.qty, 0);
 
+  // p625: ساعة حية — تحديث كل ثانية مثل ساعة شريط مهام ويندوز
+  useEffect(() => { const t = setInterval(() => setNow(new Date()), 1000); return () => clearInterval(t); }, []);
+
+  // p625: حجم تلقائي — توافق الواجهة مع كل مقاسات الشاشات عبر تحجيم وحدة rem الجذرية
+  useEffect(() => {
+    const apply = () => {
+      const sc = Math.min(Math.max(window.innerWidth / 1600, 0.78), 1.2);
+      document.documentElement.style.fontSize = (16 * sc).toFixed(2) + 'px';
+    };
+    apply();
+    window.addEventListener('resize', apply);
+    return () => { window.removeEventListener('resize', apply); document.documentElement.style.fontSize = ''; };
+  }, []);
+
+  // p625: بث السلة لحظيًا لشاشة الزبون الخلفية (نفس الجهاز والمتصفح) — BroadcastChannel + localStorage احتياطي
+  useEffect(() => {
+    if (!cdEnabled) return;
+    const snap = {
+      total, count,
+      lines: cdLines ? cart.map(o => ({
+        name: (prodById.get(o.product_id) ? dn(prodById.get(o.product_id)) : o.name),
+        qty: o.qty, price: o.price,
+        mods: (o.mods || []).map(m => (m.product_id && prodById.get(m.product_id)) ? dn(prodById.get(m.product_id)) : m.option),
+        removed: (o.removed || []).map(x => (x.product_id && prodById.get(x.product_id)) ? dn(prodById.get(x.product_id)) : x.name),
+      })) : [],
+      ts: Date.now(),
+    };
+    try {
+      if ('BroadcastChannel' in window) {
+        if (!window.__ntcd) window.__ntcd = new BroadcastChannel('nt-customer-display');
+        window.__ntcd.postMessage(snap);
+      }
+      localStorage.setItem('nt_cust_display', JSON.stringify(snap));
+    } catch (_e) { /* بث صامت */ }
+  }, [cart, total, count, cdEnabled, cdLines]);  // eslint-disable-line react-hooks/exhaustive-deps
+
+  // p625: فتح نافذة شاشة الزبون — تُسحب إلى الشاشة الخلفية ثم F11
+  const openCustDisplay = () => {
+    const w = window.open('/customer-display', 'nt_cust_display', 'popup=yes,width=900,height=650');
+    if (!w) toast.error(isAr ? 'اسمح بالنوافذ المنبثقة ثم أعد المحاولة' : 'Autorisez les popups');
+  };
+
   const payload = () => ({
     table_id: mode === 'tables' ? selTable?.id : null,
     items: cart.map(o => ({
@@ -449,9 +501,9 @@ export default function RestaurantPOSPage() {
   const billOrder = bill ? (orders.find(o => o.id === bill.id) || bill) : null;
 
   // p624: فتح حوار الصنف على قسم الإضافات أو «بدون» لسطر محدد من السلة
-  const openOpts = (kind, focus) => {
-    // p624: بلا تحديد صريح نأخذ آخر سطر — الأحدث غالبًا هو المقصود
-    const target = cart.find(o => o.key === selLine) || (cart.length ? cart[cart.length - 1] : null);
+  const openOpts = (kind, focus, explicit) => {
+    // p624: بلا تحديد صريح نأخذ آخر سطر — الأحدث غالبًا هو المقصود؛ p625: أو سطر ممرر مباشرة من أيقونته
+    const target = explicit || cart.find(o => o.key === selLine) || (cart.length ? cart[cart.length - 1] : null);
     if (!target) { toast.error(isAr ? 'السلة فارغة — أضف صنفًا أولًا' : "Panier vide"); return; }
     const prod = prodById.get(target.product_id) || {};
     if (focus === 'without' && !(prod.removable_ingredients || []).length) {
@@ -489,9 +541,13 @@ export default function RestaurantPOSPage() {
   // p588b: جسم سلة الطلب — مشترك بين شريط الموبايل السفلي ولوحة الديسكتوب اليسرى
   const renderCartBody = (listMaxH) => (
     <>
-      {/* p624: المجموع الكلي للطلب — شريط بارز أعلى السلة */}
-      <div className="rounded-xl bg-primary text-primary-foreground text-center py-2 mb-1" data-testid="resto-grand-total">
-        <div className="text-[11px] opacity-85">{isAr ? 'المجموع الكلي للطلب' : 'Total de la commande'}</div>
+      {/* p624: المجموع الكلي للطلب — شريط بارز أعلى السلة؛ p625: الضغط يفتح إعدادات شاشة الزبون */}
+      <div role="button" tabIndex={0}
+        onClick={() => setCdOpen(true)}
+        onKeyDown={(e) => { if (e.key === 'Enter') setCdOpen(true); }}
+        title={isAr ? 'إعدادات شاشة الزبون الخلفية — اضغط' : 'Ecran client — cliquer'}
+        className="rounded-xl bg-primary text-primary-foreground text-center py-2 mb-1 cursor-pointer select-none hover:brightness-110 transition" data-testid="resto-grand-total">
+        <div className="text-[11px] opacity-85 flex items-center justify-center gap-1"><Monitor className="h-3 w-3" />{isAr ? 'المجموع الكلي للطلب' : 'Total de la commande'}</div>
         <div className="text-2xl font-extrabold leading-7" dir="ltr">{fmt(total)} {isAr ? 'دج' : 'DA'}</div>
       </div>
       <div className={`${listMaxH} overflow-y-auto divide-y`}>
@@ -508,6 +564,15 @@ export default function RestaurantPOSPage() {
             <Button size="sm" variant="ghost" className="h-8 w-8 p-0 shrink-0" onClick={(e) => { e.stopPropagation(); setDlgFocus(null); openEditLine(o); }} data-testid={`resto-edit-${o.product_id}`}
               title={isAr ? 'تعديل الإضافات والحجم' : 'Modifier les options'}>
               <Pencil className="h-4 w-4" />
+            </Button>
+            {/* p625: أيقونتا تعديل سريع — إضافات / بدون لهذا السطر مباشرة */}
+            <Button size="sm" variant="ghost" className="h-8 w-8 p-0 shrink-0 text-primary" onClick={(e) => { e.stopPropagation(); openOpts('mods', 'mods', o); }} data-testid={`resto-linemods-${o.product_id}`}
+              title={isAr ? 'تعديل الإضافات' : 'Modifier les options'}>
+              <SlidersHorizontal className="h-4 w-4" />
+            </Button>
+            <Button size="sm" variant="ghost" className="h-8 w-8 p-0 shrink-0 text-red-600" onClick={(e) => { e.stopPropagation(); openOpts('without', 'without', o); }} data-testid={`resto-linewout-${o.product_id}`}
+              title={isAr ? 'تعديل بدون (حذف مكونات)' : 'Retirer des ingredients'}>
+              <Ban className="h-4 w-4" />
             </Button>
             <Input
               key={o.key + '|' + o.price}
@@ -591,6 +656,10 @@ export default function RestaurantPOSPage() {
         <div className="flex items-center justify-between flex-wrap gap-2">
           <h1 className="text-xl font-bold flex items-center gap-2">
             <UtensilsCrossed className="h-6 w-6" />{isAr ? 'POS المطعم' : 'POS Restaurant'}
+            {/* p625: التاريخ والوقت مثل شريط مهام ويندوز */}
+            <span className="text-xs font-bold text-muted-foreground border rounded-lg px-2 py-1 bg-card" dir="ltr" data-testid="pos-clock">
+              {String(now.getHours()).padStart(2, '0')}:{String(now.getMinutes()).padStart(2, '0')}:{String(now.getSeconds()).padStart(2, '0')} · {now.toLocaleDateString('fr-DZ')}
+            </span>
           </h1>
           {/* p478: أدوات الموبايل فقط — شريط الديسكتوب الأصلي محفوظ تحت lg */}
           <div className="lg:hidden flex items-center gap-2 relative">
@@ -686,6 +755,30 @@ export default function RestaurantPOSPage() {
               <Wallet className="h-4 w-4 ml-1" />{isAr ? 'اليومية' : 'Journal'}
             </Button>
             <Button variant="outline" size="sm" onClick={fetchAll} data-testid="resto-refresh"><RefreshCw className="h-4 w-4" /></Button>
+            {/* p625: أزرار وصول سريع جديدة */}
+            <Button variant="outline" size="sm" onClick={() => navigate('/extras-manager')} data-testid="pos-extras-btn"
+              title={isAr ? 'الإضافات والمحذوفات' : 'Extras'}>
+              <ListPlus className="h-4 w-4" />
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => navigate('/purchases')} data-testid="pos-purchase-btn"
+              title={isAr ? 'شراء جديد' : 'Nouvel achat'}>
+              <ShoppingCart className="h-4 w-4" />
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => navigate('/workers')} data-testid="pos-workers-btn"
+              title={isAr ? 'العمال والأجور اليومية' : 'Employes et salaires'}>
+              <Users className="h-4 w-4" />
+            </Button>
+            <Button variant="outline" size="sm" className="text-red-600 border-red-300 hover:bg-red-50" data-testid="pos-clear-cart"
+              title={isAr ? 'مسح الفاتورة الحالية' : 'Effacer la facture'}
+              onClick={() => {
+                if (!cart.length) { toast(isAr ? 'السلة فارغة أصلًا' : 'Panier deja vide'); return; }
+                if (window.confirm(isAr ? 'مسح كل أصناف الفاتورة الحالية؟' : 'Vider toute la facture ?')) {
+                  setCart([]); setSelLine(null); setCustPhone('');
+                  toast.success(isAr ? 'مُسحت الفاتورة' : 'Facture videe');
+                }
+              }}>
+              <Eraser className="h-4 w-4" />
+            </Button>
           </div>
         </div>
 
@@ -882,13 +975,16 @@ export default function RestaurantPOSPage() {
         )}
         <div className="flex gap-2 overflow-x-auto pb-1" data-testid="resto-families">
           <button onClick={() => setFam('')} data-testid="resto-fam-all"
-            className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-semibold border ${!fam ? 'bg-primary text-primary-foreground' : ''}`}>
+            className={`shrink-0 px-3 py-1.5 rounded-full text-sm font-extrabold border-2 ${!fam ? 'bg-primary text-primary-foreground border-primary' : 'border-slate-400'}`}>
             {isAr ? 'الكل' : 'Tout'}
           </button>
           {families.map(f => (
             <button key={f} onClick={() => setFam(fam === f ? '' : f)} data-testid={`resto-fam-${f}`}
-              className={`shrink-0 flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-semibold border ${fam === f ? 'bg-primary text-primary-foreground' : ''}`}>
-              {familyImgs[f] && <img src={familyImgs[f]} alt="" className="h-7 w-7 rounded-full object-cover border" loading="lazy" />}
+              style={fam === f ? {} : { borderColor: famColor(f), color: famColor(f) }}  // p625: لون مميز لكل عائلة
+              className={`shrink-0 flex items-center gap-2 px-3 py-1.5 rounded-full text-sm font-extrabold border-2 ${fam === f ? 'bg-primary text-primary-foreground border-primary' : ''}`}>
+              {familyImgs[f]
+                ? <img src={familyImgs[f]} alt="" className="h-7 w-7 rounded-full object-cover border" loading="lazy" />
+                : <span className="h-4 w-4 rounded-full inline-block shrink-0" style={{ background: famColor(f) }} />}  {/* p625: نقطة ملونة عند غياب الصورة */}
               {(isAr && familyAr[f]) ? familyAr[f] : f}
             </button>
           ))}
@@ -925,8 +1021,8 @@ export default function RestaurantPOSPage() {
                 </span>
               )}
               <div className="p-1.5 flex-1 flex flex-col justify-between">
-                <div className="text-xs font-bold leading-tight line-clamp-2">{g.base}</div>
-                <div className="text-primary font-bold text-sm">
+                <div className="text-sm font-extrabold leading-tight line-clamp-2">{g.base}</div>  {/* p625: خط أخشن */}
+                <div className="text-primary font-extrabold text-base">
                   {g.variants.length > 1
                     ? `${fmt(g.variants[0].retail_price)}+`
                     : fmt(g.variants[0].retail_price)}
@@ -1087,6 +1183,32 @@ export default function RestaurantPOSPage() {
         )}
 
         {/* p624: حوار طلب التوصيل */}
+      {/* p625: حوار إعدادات شاشة الزبون الخلفية */}
+      <Dialog open={cdOpen} onOpenChange={setCdOpen}>
+        <DialogContent dir="rtl" className="max-w-md" data-testid="cust-display-dialog">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2"><Monitor className="h-5 w-5" />{isAr ? 'شاشة الزبون الخلفية' : 'Ecran client arriere'}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3">
+            <p className="text-sm text-muted-foreground">{isAr ? 'شاشة ثانية موجهة للزبون تعرض المجموع الكلي لحظيًا أثناء إعداد الطلب.' : 'Un second ecran oriente client affiche le total en direct.'}</p>
+            <label className="flex items-center justify-between border rounded-lg px-3 py-2">
+              <span className="font-bold text-sm">{isAr ? 'تفعيل البث للشاشة' : 'Activer la diffusion'}</span>
+              <input type="checkbox" checked={cdEnabled} data-testid="cd-enabled" className="h-5 w-5"
+                onChange={(e) => { setCdEnabled(e.target.checked); try { localStorage.setItem('nt_cd_enabled', e.target.checked ? '1' : '0'); } catch (_e2) { /* تجاهل */ } }} />
+            </label>
+            <label className="flex items-center justify-between border rounded-lg px-3 py-2">
+              <span className="font-bold text-sm">{isAr ? 'عرض تفاصيل الأصناف' : 'Afficher les articles'}</span>
+              <input type="checkbox" checked={cdLines} data-testid="cd-lines" className="h-5 w-5"
+                onChange={(e) => { setCdLines(e.target.checked); try { localStorage.setItem('nt_cd_lines', e.target.checked ? '1' : '0'); } catch (_e2) { /* تجاهل */ } }} />
+            </label>
+            <Button className="w-full min-h-[48px] text-base" onClick={openCustDisplay} data-testid="cd-open-window">
+              <Monitor className="h-5 w-5 ml-2" />{isAr ? 'فتح شاشة الزبون' : "Ouvrir l'ecran client"}
+            </Button>
+            <p className="text-[11px] text-muted-foreground text-center leading-relaxed">{isAr ? 'افتح النافذة ثم اسحبها إلى الشاشة المقابلة للزبون واضغط F11 لملء الشاشة — تعمل على نفس الجهاز والمتصفح.' : 'Glissez la fenetre sur l ecran client puis F11 — meme appareil et navigateur.'}</p>
+          </div>
+        </DialogContent>
+      </Dialog>
+
         <Dialog open={delivOpen} onOpenChange={setDelivOpen}>
           <DialogContent className="max-w-sm" dir="rtl" data-testid="resto-delivery-dialog">
             <DialogHeader>

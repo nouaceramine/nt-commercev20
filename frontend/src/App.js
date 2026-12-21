@@ -109,6 +109,7 @@ const TablesMapPage = lazy(() => import("./pages/TablesMapPage"));  // p310
 const QrMenuPage = lazy(() => import("./pages/QrMenuPage"));  // p311
 const OrderBoardPage = lazy(() => import("./pages/OrderBoardPage"));  // p314
 const TvMenuPage = lazy(() => import("./pages/TvMenuPage"));  // p320
+const CustomerDisplayPage = lazy(() => import("./pages/CustomerDisplayPage"));  // p625
 const TvHubPage = lazy(() => import("./pages/TvHubPage"));  // p322
 const NeighborsPage = lazy(() => import("./pages/NeighborsPage"));  // p335
 const NeighborOrderPage = lazy(() => import("./pages/NeighborOrderPage"));  // p335
@@ -402,6 +403,7 @@ function AppRoutes() {
       <Route path="/kiosk/:tenantId" element={<KioskPage />} />  {/* p360: كشك الطلب الذاتي داخل المحل */}
       <Route path="/board/:tenantId" element={<OrderBoardPage />} />  {/* p314: public order status board */}
       <Route path="/tv/menu/:tenantId" element={<TvMenuPage />} />  {/* p320: public TV menu board (live stock) */}
+      <Route path="/customer-display" element={<CustomerDisplayPage />} />  {/* p625: شاشة الزبون الخلفية — عامة */}
       <Route path="/tv/catalog/:tenantId" element={<TvCatalogPage />} />  {/* p329: public catalog board — أي نشاط */}
       <Route path="/tv" element={<TvHubPage />} />  {/* p322: TV hub — pair once, controlled centrally */}
       <Route path="/driver/:token" element={<DriverPage />} />

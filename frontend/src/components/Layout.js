@@ -293,6 +293,21 @@ export const Layout = ({ children }) => {
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleInstallClick = async () => {
+    // p625: مع تثبيت التطبيق ننزّل أيضًا مثبّت وكيل طابعة المطبخ — يعمل مخفيًا مع أيقونة بجانب الساعة
+    try {
+      const ar = await apiClient.get('/kitchen-print/agent/installer', { responseType: 'blob' });
+      const aurl = URL.createObjectURL(ar.data);
+      const a = document.createElement('a');
+      a.href = aurl;
+      a.download = 'agent-installer.bat';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(aurl), 8000);
+      toast.info(language === 'ar'
+        ? 'نزّلنا أيضًا مثبّت وكيل الطابعة — شغّله مرة واحدة فيعمل مخفيًا وتظهر أيقونته بجانب الساعة'
+        : 'Assistant imprimante telecharge — lancez-le une fois');
+    } catch (_e) { /* لا وكيل مهيأ لهذا الحساب — تجاهل بصمت */ }
     if (deferredPrompt) {
       // If we have native prompt, use it
       deferredPrompt.prompt();

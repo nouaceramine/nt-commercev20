@@ -245,6 +245,87 @@ def create_kitchen_print_routes(db, get_current_user, get_tenant_admin) -> dict:
         )
         return {"requeued": r.modified_count}
 
+    # ── p625: تنزيل وكيل طابعة المطبخ من زر «تثبيت» في الواجهة ──
+    def _tenant_from_query_token(t: str) -> str:
+        import jwt as _jwt
+        from utils.jwt_config import SECRET_KEY, ALGORITHM
+        try:
+            payload = _jwt.decode(t or "", SECRET_KEY, algorithms=[ALGORITHM])
+        except Exception:  # noqa: BLE001
+            raise HTTPException(status_code=401, detail="invalid token")
+        tid = payload.get("tenant_id") or payload.get("sub")
+        if not tid or payload.get("type") not in (None, "tenant"):
+            raise HTTPException(status_code=401, detail="invalid token")
+        return tid
+
+    @router.get("/agent/download-exe")
+    async def agent_download_exe(t: str = ""):
+        """يبث ملف الوكيل التنفيذي — محمي برمز مستأجر صالح (30 يومًا) في الاستعلام."""
+        _tenant_from_query_token(t)
+        import os as _os
+        from fastapi.responses import FileResponse
+        path = "/app/downloads/NT-Kitchen-Agent.exe"
+        if not _os.path.exists(path):
+            raise HTTPException(status_code=404, detail="agent build not available")
+        return FileResponse(path, media_type="application/octet-stream",
+                            filename="NT-Kitchen-Agent.exe")
+
+    @router.get("/agent/download-config")
+    async def agent_download_config(t: str = ""):
+        """يولّد config.json للوكيل من إعدادات طابعة المستأجر صاحب الرمز."""
+        tid = _tenant_from_query_token(t)
+        from config.database import get_tenant_db
+        tdb = get_tenant_db(tid)
+        doc = await tdb.printer_settings.find_one({"id": "default"}, {"_id": 0}) or {}
+        kp = {**_DEFAULT_KP, **(doc.get("kitchen_printer") or {})}
+        return {
+            "server": "https://nt-commerce.net",
+            "email": "",
+            "password": "",
+            "token": t,
+            "printer_host": kp.get("host") or "",
+            "printer_port": int(kp.get("port") or 9100),
+            "paper_width_dots": 576 if int(kp.get("width") or 42) >= 42 else 384,
+            "copies": int(kp.get("copies") or 1),
+            "poll_seconds": 2.5,
+            "render_mode": "raster",
+            "debug_dir": "debug",
+            "store_name": kp.get("store_name") or "",
+        }
+
+    @router.get("/agent/installer")
+    async def agent_installer(user: dict = Depends(get_current_user)):
+        """يولّد مثبّت .bat يحوي رمز خدمة جديدًا (30 يومًا) — ينزّل الوكيل
+        وإعداداته ويثبّت التشغيل التلقائي المخفي بأيقونة صينية."""
+        tid = user.get("tenant_id") or user.get("sub")
+        from routes.saas.helpers import create_access_token
+        from fastapi.responses import Response
+        tok = create_access_token({"sub": tid, "tenant_id": tid,
+                                   "type": "tenant", "role": "admin"})
+        base = "https://nt-commerce.net/api/kitchen-print/agent"
+        bat = (
+            "@echo off\r\n"
+            "chcp 65001 >nul\r\n"
+            "title NT Kitchen Agent Installer\r\n"
+            'set "DIR=%LOCALAPPDATA%\\NT-Kitchen-Agent"\r\n'
+            'if not exist "%DIR%" mkdir "%DIR%"\r\n'
+            "echo [1/3] Telechargement de l'agent...\r\n"
+            f"powershell -NoProfile -ExecutionPolicy Bypass -Command \"Invoke-WebRequest -UseBasicParsing -Uri '{base}/download-exe?t={tok}' -OutFile '%DIR%\\\\NT-Kitchen-Agent.exe'\"\r\n"
+            'if not exist "%DIR%\\NT-Kitchen-Agent.exe" ( echo ECHEC telechargement ^& pause ^& exit /b 1 )\r\n'
+            "echo [2/3] Configuration...\r\n"
+            f"powershell -NoProfile -ExecutionPolicy Bypass -Command \"Invoke-WebRequest -UseBasicParsing -Uri '{base}/download-config?t={tok}' -OutFile '%DIR%\\\\config.json'\"\r\n"
+            "echo [3/3] Demarrage automatique...\r\n"
+            'start "" "%DIR%\\NT-Kitchen-Agent.exe" --install\r\n'
+            "echo Termine - l'agent tournera en arriere-plan a chaque demarrage.\r\n"
+            "timeout /t 5 >nul\r\n"
+        )
+        return Response(
+            content=bat.encode("utf-8"),
+            media_type="application/octet-stream",
+            headers={"Content-Disposition":
+                     "attachment; filename=nt-kitchen-agent-installer.bat"},
+        )
+
     @router.post("/ticket/{order_id}")
     async def fire_ticket(order_id: str, user: dict = Depends(get_current_user)):
         order = await db.kitchen_orders.find_one({"id": order_id}, {"_id": 0})

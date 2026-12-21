@@ -5,6 +5,7 @@ import { Input } from "../components/ui/input";
 import { Badge } from "../components/ui/badge";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "../components/ui/dialog";
 import { Bike, Plus, Trash2, RefreshCw, MapPin, Phone, User, FileDown } from "lucide-react";
+import { Layout } from "../components/Layout";  // p625: إعادة الشريط الجانبي — الصفحة كانت بلا إطار
 import apiClient from "../lib/apiClient";
 import { startRealtime, onEvent, stopRealtime } from "../lib/realtime";
 import { toast } from "sonner";
@@ -272,6 +273,7 @@ export default function DeliveryPage() {
   };
 
   return (
+    <Layout>
     <div className="p-4 space-y-4" dir="rtl" data-testid="delivery-page">
       <div className="flex items-center justify-between flex-wrap gap-2">
         <h1 className="text-2xl font-bold flex items-center gap-2"><Bike className="h-7 w-7" /> طلبات التوصيل</h1>
@@ -436,5 +438,6 @@ export default function DeliveryPage() {
         </DialogContent>
       </Dialog>
     </div>
+    </Layout>
   );
 }
