@@ -85,7 +85,7 @@ import {
   ArrowRight,
   KeyRound, Factory, Percent, LifeBuoy, Cctv, ChefHat, UtensilsCrossed, Bike, Cpu, Network,
   PackagePlus,
-  CalendarCheck, ShieldCheck, Fingerprint } from 'lucide-react';
+  CalendarCheck, ShieldCheck, Fingerprint, Printer } from 'lucide-react';
 import { UnifiedSearch } from './UnifiedSearch';
 import { GlobalSearchModal } from './GlobalSearchModal';
 import { defaultMenuSections } from '../config/sidebarMenu';
@@ -291,6 +291,26 @@ export const Layout = ({ children }) => {
     
     return () => window.removeEventListener('sidebarOrderChanged', handleSidebarOrderChange);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // p628: أيقونة تحميل برنامج الطابعة (وكيل المطبخ) في الشريط العلوي — تحميل مباشر دون تثبيت التطبيق
+  const handleAgentDownload = async () => {
+    try {
+      const ar = await apiClient.get('/kitchen-print/agent/installer', { responseType: 'blob' });
+      const aurl = URL.createObjectURL(ar.data);
+      const a = document.createElement('a');
+      a.href = aurl;
+      a.download = 'agent-installer.bat';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(aurl), 8000);
+      toast.success(language === 'ar'
+        ? 'تم تحميل مثبّت وكيل الطابعة — شغّله مرة واحدة فيعمل مخفيًا'
+        : 'Assistant imprimante telecharge');
+    } catch (_e) {
+      toast.error(language === 'ar' ? 'لا يوجد وكيل طابعة مهيأ لهذا الحساب' : 'Aucun agent imprimante configure');
+    }
+  };
 
   const handleInstallClick = async () => {
     // p625: مع تثبيت التطبيق ننزّل أيضًا مثبّت وكيل طابعة المطبخ — يعمل مخفيًا مع أيقونة بجانب الساعة
@@ -1378,6 +1398,16 @@ export const Layout = ({ children }) => {
               <span className="hidden lg:inline text-sm font-medium">
                 {language === 'ar' ? 'تثبيت' : 'Installer'}
               </span>
+            </button>
+
+            {/* p628: تحميل برنامج الطابعة (وكيل المطبخ) */}
+            <button
+              onClick={handleAgentDownload}
+              className="p-2 hover:bg-muted rounded-lg transition-colors text-emerald-600"
+              data-testid="agent-download-btn"
+              title={language === 'ar' ? 'تحميل برنامج الطابعة' : 'Telecharger l\'agent imprimante'}
+            >
+              <Printer className="h-5 w-5" />
             </button>
           </div>
         </header>

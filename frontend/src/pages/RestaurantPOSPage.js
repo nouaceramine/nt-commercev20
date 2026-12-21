@@ -673,6 +673,12 @@ export default function RestaurantPOSPage() {
               {String(now.getHours()).padStart(2, '0')}:{String(now.getMinutes()).padStart(2, '0')}:{String(now.getSeconds()).padStart(2, '0')} · {now.toLocaleDateString('fr-DZ')}
             </span>
           </h1>
+          {/* p628: البحث الفوري مضغوط بجانب العنوان */}
+          <div className="relative w-44 md:w-56">
+            <Search className="absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
+            <Input value={search} onChange={e => setSearch(e.target.value)} className="pr-8 h-9 text-sm"
+              placeholder={isAr ? 'بحث فوري عن صنف...' : 'Recherche...'} data-testid="resto-search" />
+          </div>
           {/* p478: أدوات الموبايل فقط — شريط الديسكتوب الأصلي محفوظ تحت lg */}
           <div className="lg:hidden flex items-center gap-2 relative">
             <div className="flex border rounded-lg overflow-hidden" data-testid="pos-mobile-mode">
@@ -927,10 +933,10 @@ export default function RestaurantPOSPage() {
               return (
                 <button key={t.id} data-testid={`resto-table-${t.id}`}
                   onClick={() => setSelTable(sel ? null : t)}
-                  className={`shrink-0 min-w-[96px] min-h-[64px] rounded-xl border-2 px-3 py-1.5 text-center transition-all ${
+                  className={`shrink-0 min-w-[72px] min-h-[46px] rounded-lg border-2 px-2 py-1 text-center transition-all ${  /* p628: طاولات مضغوطة */
                     sel ? 'border-primary bg-primary/10' : occ ? 'border-amber-500 bg-amber-50/60' : 'border-emerald-500/50'}`}>
-                  <div className="font-bold">{t.name}</div>
-                  <div className={`text-sm ${occ ? 'text-amber-700' : 'text-emerald-700'}`}>
+                  <div className="font-bold text-sm">{t.name}</div>
+                  <div className={`text-xs ${occ ? 'text-amber-700' : 'text-emerald-700'}`}>
                     {occ ? (isAr ? 'مشغولة' : 'Occ.') : (isAr ? 'فارغة' : 'Libre')}
                   </div>
                 </button>
@@ -946,14 +952,7 @@ export default function RestaurantPOSPage() {
           </Button>
         )}
 
-        {/* search + families */}
-        <div className="flex gap-2">
-          <div className="relative flex-1">
-            <Search className="absolute right-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-            <Input value={search} onChange={e => setSearch(e.target.value)} className="pr-9 min-h-[44px]"
-              placeholder={isAr ? 'بحث فوري عن صنف...' : 'Recherche...'} data-testid="resto-search" />
-          </div>
-        </div>
+        {/* p628: البحث الفوري انتقل إلى الشريط العلوي بجانب العنوان */}
         {/* p591: أيقونات الأكثر مبيعًا — إضافة سريعة للسلة تحت البحث الفوري */}
         {topQuick.length > 0 && !search.trim() && (
           <div className="flex gap-2 overflow-x-auto pb-1" data-testid="resto-top-quick">
@@ -1014,12 +1013,12 @@ export default function RestaurantPOSPage() {
                 if (needDlg) { setModFor(g); setSelVar(g.variants[0]); setModSel({}); setCustPrice(''); setRemSel([]); }  // p621
                 else addDish(g.variants[0]);
               }}
-              className="relative rounded-xl border bg-card overflow-hidden text-right active:scale-95 transition-transform min-h-[100px] flex flex-col">
+              className="relative rounded-xl border bg-card overflow-hidden text-right active:scale-95 transition-transform min-h-[78px] flex flex-col">  {/* p628: بطاقات أصغر */}
               {g.image_url ? (
-                <img src={g.image_url} alt="" className="w-full h-14 object-cover" loading="lazy" />
+                <img src={g.image_url} alt="" className="w-full h-10 object-cover" loading="lazy" />
               ) : (
-                <div className="w-full h-14 bg-muted flex items-center justify-center">
-                  <UtensilsCrossed className="h-5 w-5 text-muted-foreground/40" />
+                <div className="w-full h-10 bg-muted flex items-center justify-center">
+                  <UtensilsCrossed className="h-4 w-4 text-muted-foreground/40" />
                 </div>
               )}
               {g.top && (
@@ -1032,9 +1031,9 @@ export default function RestaurantPOSPage() {
                   {g.variants.map(v => { const m = (dn(v)).match(SIZE_RE);  /* p602 */ return m && (m[1] || m[2] || m[3]); }).filter(Boolean).join('/')}
                 </span>
               )}
-              <div className="p-1.5 flex-1 flex flex-col justify-between">
-                <div className="text-sm font-extrabold leading-tight line-clamp-2">{g.base}</div>  {/* p625: خط أخشن */}
-                <div className="text-primary font-extrabold text-base">
+              <div className="p-1 flex-1 flex flex-col justify-between">  {/* p628: مضغوط */}
+                <div className="text-xs font-extrabold leading-tight line-clamp-2">{g.base}</div>  {/* p625: خط أخشن */}
+                <div className="text-primary font-extrabold text-sm">
                   {g.variants.length > 1
                     ? `${fmt(g.variants[0].retail_price)}+`
                     : fmt(g.variants[0].retail_price)}
@@ -1049,7 +1048,7 @@ export default function RestaurantPOSPage() {
         </div>
 
         {/* p588b: لوحة الطلب الحالي — دائمة على يسار الديسكتوب */}
-        <div className="hidden lg:block w-[26rem] xl:w-[30rem] shrink-0 sticky top-2" data-testid="resto-cart-panel">  {/* p627: توسيع اللوحة كي تظهر تسمية المنتجات */}
+        <div className="hidden lg:block w-[30rem] xl:w-[36rem] shrink-0 sticky top-2" data-testid="resto-cart-panel">  {/* p628: توسيع أكثر بطلب المالك */}
           <div className="bg-card border rounded-2xl shadow-sm p-3 space-y-2">
             <div className="flex items-center justify-between">
               <h2 className="font-bold text-sm flex items-center gap-1.5"><ReceiptText className="h-4 w-4" />{isAr ? 'الطلب الحالي' : 'Commande'}</h2>
