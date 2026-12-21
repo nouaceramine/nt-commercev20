@@ -291,7 +291,54 @@ def create_kitchen_print_routes(db, get_current_user, get_tenant_admin) -> dict:
             "render_mode": "raster",
             "debug_dir": "debug",
             "store_name": kp.get("store_name") or "",
+            # p626: شاشة الزبون VFD المدمجة — كشف تلقائي لأول منفذ COM، جسر محلي 18661
+            "vfd": {"enabled": True, "port": "", "baudrate": 9600,
+                    "protocol": "clr", "http_port": 18661},
         }
+
+    # ── p626: شاشة الزبون VFD — المنصة وسيط بين صفحة POS والوكيل ──
+    # (المتصفحات الحديثة تمنع fetch من صفحة https إلى جسر محلي على 127.0.0.1)
+    _VFD_STALE_SECONDS = 45
+
+    @router.put("/display-total")
+    async def display_total_push(body: dict, user: dict = Depends(get_current_user)):
+        """صفحة POS تدفع المجموع الحالي للسلة (قيمة رقمية فقط، لكل مستأجر)."""
+        from datetime import datetime, timezone
+        tid = user.get("tenant_id") or user.get("sub")
+        try:
+            total = float(body.get("total") or 0)
+        except (TypeError, ValueError):
+            total = 0.0
+        if not math.isfinite(total) or total < 0:
+            total = 0.0
+        from config.database import get_tenant_db
+        tdb = get_tenant_db(tid)
+        await tdb.vfd_state.update_one(
+            {"id": "display_total"},
+            {"$set": {"id": "display_total", "total": total,
+                      "at": datetime.now(timezone.utc).isoformat()}},
+            upsert=True,
+        )
+        return {"ok": True}
+
+    @router.get("/agent/display-total")
+    async def agent_display_total(t: str = ""):
+        """الوكيل يستطلع آخر مجموع مدفوع — 0 بعد انتهاء الصلاحية (شاشة ترحيب)."""
+        from datetime import datetime, timezone
+        tid = _tenant_from_query_token(t)
+        from config.database import get_tenant_db
+        tdb = get_tenant_db(tid)
+        doc = await tdb.vfd_state.find_one({"id": "display_total"}, {"_id": 0}) or {}
+        total = float(doc.get("total") or 0)
+        at = doc.get("at") or ""
+        try:
+            age = (datetime.now(timezone.utc) - datetime.fromisoformat(
+                at.replace("Z", "+00:00"))).total_seconds()
+            if age > _VFD_STALE_SECONDS:
+                total = 0.0
+        except Exception:  # noqa: BLE001
+            total = 0.0
+        return {"total": total}
 
     @router.get("/agent/installer")
     async def agent_installer(user: dict = Depends(get_current_user)):

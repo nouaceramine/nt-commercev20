@@ -39,6 +39,8 @@ export default function RestaurantPOSPage() {
   const [cdOpen, setCdOpen] = useState(false);
   const [cdEnabled, setCdEnabled] = useState(() => { try { return localStorage.getItem('nt_cd_enabled') !== '0'; } catch (_e) { return true; } });
   const [cdLines, setCdLines] = useState(() => { try { return localStorage.getItem('nt_cd_lines') !== '0'; } catch (_e) { return true; } });
+  // p626: شاشة الزبون VFD المدمجة في جهاز الكاشير (عبر وكيل المطبخ على 127.0.0.1:18661)
+  const [vfdEnabled, setVfdEnabled] = useState(() => { try { return localStorage.getItem('nt_vfd_enabled') !== '0'; } catch (_e) { return true; } });
   const [tables, setTables] = useState([]);
   const [orders, setOrders] = useState([]);
   const [products, setProducts] = useState([]);
@@ -421,6 +423,16 @@ export default function RestaurantPOSPage() {
       localStorage.setItem('nt_cust_display', JSON.stringify(snap));
     } catch (_e) { /* بث صامت */ }
   }, [cart, total, count, cdEnabled, cdLines]);  // eslint-disable-line react-hooks/exhaustive-deps
+
+  // p626: دفع المجموع لشاشة VFD المدمجة — عبر المنصة (المتصفحات تمنع الاتصال المحلي المباشر من صفحة https)
+  // الوكيل على جهاز الكاشير يستطلع المنصة كل ~2.5ث ويعرض المجموع على الشاشة الزرقاء
+  useEffect(() => {
+    if (!vfdEnabled) return;
+    const t = setTimeout(() => {
+      apiClient.put('/kitchen-print/display-total', { total }).catch(() => { /* إرسال صامت */ });
+    }, 400);
+    return () => clearTimeout(t);
+  }, [total, vfdEnabled]);  // eslint-disable-line react-hooks/exhaustive-deps
 
   // p625: فتح نافذة شاشة الزبون — تُسحب إلى الشاشة الخلفية ثم F11
   const openCustDisplay = () => {
@@ -1201,6 +1213,13 @@ export default function RestaurantPOSPage() {
               <input type="checkbox" checked={cdLines} data-testid="cd-lines" className="h-5 w-5"
                 onChange={(e) => { setCdLines(e.target.checked); try { localStorage.setItem('nt_cd_lines', e.target.checked ? '1' : '0'); } catch (_e2) { /* تجاهل */ } }} />
             </label>
+            {/* p626: الشاشة الصغيرة VFD المدمجة في جهاز الكاشير */}
+            <label className="flex items-center justify-between border rounded-lg px-3 py-2">
+              <span className="font-bold text-sm">{isAr ? 'شاشة العرض الصغيرة VFD (المدمجة في الجهاز)' : 'Afficheur VFD integre'}</span>
+              <input type="checkbox" checked={vfdEnabled} data-testid="vfd-enabled" className="h-5 w-5"
+                onChange={(e) => { setVfdEnabled(e.target.checked); try { localStorage.setItem('nt_vfd_enabled', e.target.checked ? '1' : '0'); } catch (_e2) { /* تجاهل */ } }} />
+            </label>
+            <p className="text-[11px] text-muted-foreground leading-relaxed -mt-1">{isAr ? 'تعرض المجموع على شاشة الزبون الزرقاء الصغيرة — تتطلب تشغيل وكيل الطابعة على جهاز الكاشير.' : 'Affiche le total sur le petit ecran bleu — necessite l agent d impression.'}</p>
             <Button className="w-full min-h-[48px] text-base" onClick={openCustDisplay} data-testid="cd-open-window">
               <Monitor className="h-5 w-5 ml-2" />{isAr ? 'فتح شاشة الزبون' : "Ouvrir l'ecran client"}
             </Button>
