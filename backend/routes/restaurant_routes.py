@@ -8451,6 +8451,12 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         }
         await _orders().insert_one(kdoc)
         await _publish("kitchen_order.created", kdoc, user)
+        try:  # p624: طلبات التوصيل تُطبع على طابعة المطبخ مثل بقية الطلبات
+            from services.escpos import maybe_auto_fire_kitchen_ticket
+
+            asyncio.create_task(maybe_auto_fire_kitchen_ticket(db, kdoc))
+        except Exception:
+            pass
         doc = {
             "id": f"dlv_{uuid.uuid4().hex[:12]}",
             "code": await _delivery_code(),

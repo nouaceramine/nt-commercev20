@@ -9,7 +9,7 @@ import { Badge } from '../components/ui/badge';
 import { Input } from '../components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../components/ui/select';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '../components/ui/dialog';
-import { UtensilsCrossed, Plus, Minus, Send, Trash2, RefreshCw, Search, Banknote, Zap, Percent, ReceiptText, Flame, Wallet, TrendingUp, TrendingDown, Scale, Pencil } from 'lucide-react';
+import { UtensilsCrossed, Plus, Minus, Send, Trash2, RefreshCw, Search, Banknote, Zap, Percent, ReceiptText, Flame, Wallet, TrendingUp, TrendingDown, Scale, Pencil, Truck } from 'lucide-react';
 import { toast } from 'sonner';
 import { startRealtime, onEvent, stopRealtime } from '../lib/realtime';
 
@@ -20,7 +20,15 @@ export default function RestaurantPOSPage() {
   const isAr = language === 'ar';
   // p602: اسم العرض حسب لغة الواجهة — name_ar للعربية و name_en/name للفرنسية
   const dn = (p) => ((isAr ? (p?.name_ar || p?.name || p?.name_en) : (p?.name_en || p?.name || p?.name_ar)) || '');
-  const [mode, setMode] = useState('tables'); // tables | fast
+  const [mode, setMode] = useState('tables'); // tables | fast | delivery (p624)
+  // p624: طلب توصيل من الـ POS
+  const [delivOpen, setDelivOpen] = useState(false);
+  const [delivName, setDelivName] = useState('');
+  const [delivPhone, setDelivPhone] = useState('');
+  const [delivAddress, setDelivAddress] = useState('');
+  const [delivFee, setDelivFee] = useState('');
+  const [selLine, setSelLine] = useState(null);   // p624: السطر المحدد في السلة
+  const [dlgFocus, setDlgFocus] = useState(null); // p624: تركيز حوار الصنف 'mods' | 'without'
   const [tables, setTables] = useState([]);
   const [orders, setOrders] = useState([]);
   const [products, setProducts] = useState([]);
@@ -440,18 +448,64 @@ export default function RestaurantPOSPage() {
 
   const billOrder = bill ? (orders.find(o => o.id === bill.id) || bill) : null;
 
+  // p624: فتح حوار الصنف على قسم الإضافات أو «بدون» لسطر محدد من السلة
+  const openOpts = (kind, focus) => {
+    // p624: بلا تحديد صريح نأخذ آخر سطر — الأحدث غالبًا هو المقصود
+    const target = cart.find(o => o.key === selLine) || (cart.length ? cart[cart.length - 1] : null);
+    if (!target) { toast.error(isAr ? 'السلة فارغة — أضف صنفًا أولًا' : "Panier vide"); return; }
+    const prod = prodById.get(target.product_id) || {};
+    if (focus === 'without' && !(prod.removable_ingredients || []).length) {
+      toast(isAr ? 'لا توجد مكوّنات قابلة للحذف في هذا الصنف' : "Rien a retirer pour cet article"); return;
+    }
+    if (focus === 'mods' && !(prod.modifier_groups || []).length) {
+      toast(isAr ? 'لا توجد إضافات لهذا الصنف' : "Aucune option pour cet article"); return;
+    }
+    setDlgFocus(focus);
+    openEditLine(target);
+  };
+
+  // p624: إرسال طلب توصيل — يولّد طلب مطبخ مرافقًا (source=delivery) في الخادم
+  const sendDelivery = async () => {
+    if (!cart.length || sending) return;
+    if (!delivName.trim()) { toast.error(isAr ? 'اسم الزبون مطلوب' : 'Nom du client requis'); return; }
+    setSending(true);
+    try {
+      const r = await apiClient.post('/restaurant/delivery-orders', {
+        customer_name: delivName.trim(),
+        customer_phone: delivPhone.trim() || null,
+        address: delivAddress.trim() || null,
+        delivery_fee: Number(String(delivFee).replace(',', '.')) || 0,
+        notes: null,
+        items: payload().items,
+      });
+      toast.success((isAr ? 'سُجّل طلب التوصيل ' : 'Livraison enregistree ') + (r.data.code || ''));
+      setCart([]); setSelLine(null); setCustPhone('');
+      setDelivOpen(false); setDelivName(''); setDelivPhone(''); setDelivAddress(''); setDelivFee('');
+      fetchAll();
+    } catch (e) { toast.error(errText(e)); }
+    finally { setSending(false); }
+  };
+
   // p588b: جسم سلة الطلب — مشترك بين شريط الموبايل السفلي ولوحة الديسكتوب اليسرى
   const renderCartBody = (listMaxH) => (
     <>
+      {/* p624: المجموع الكلي للطلب — شريط بارز أعلى السلة */}
+      <div className="rounded-xl bg-primary text-primary-foreground text-center py-2 mb-1" data-testid="resto-grand-total">
+        <div className="text-[11px] opacity-85">{isAr ? 'المجموع الكلي للطلب' : 'Total de la commande'}</div>
+        <div className="text-2xl font-extrabold leading-7" dir="ltr">{fmt(total)} {isAr ? 'دج' : 'DA'}</div>
+      </div>
       <div className={`${listMaxH} overflow-y-auto divide-y`}>
         {cart.map(o => (
-          <div key={o.key} className="flex items-center gap-1.5 py-1.5">
+          <div key={o.key}
+            className={`flex items-center gap-1.5 py-1.5 rounded-lg px-1 cursor-pointer ${selLine === o.key ? 'bg-primary/10 ring-1 ring-primary' : ''}`}  // p624: تحديد السطر
+            onClick={() => setSelLine(selLine === o.key ? null : o.key)}
+            data-testid={`resto-line-${o.product_id}`}>
             <div className="flex-1 min-w-0">
               <p className="font-semibold text-sm truncate">{prodById.get(o.product_id) ? dn(prodById.get(o.product_id)) : o.name}</p>
               {o.mods.length > 0 && <p className="text-sm text-muted-foreground truncate">{o.mods.map(m => (m.product_id && prodById.get(m.product_id)) ? dn(prodById.get(m.product_id)) : m.option).join(' + ')}</p>}
               {(o.removed || []).length > 0 && <p className="text-xs text-red-600 font-semibold truncate" data-testid={`resto-removed-${o.product_id}`}>{isAr ? 'بدون: ' : 'Sans: '}{o.removed.map(x => (x.product_id && prodById.get(x.product_id)) ? dn(prodById.get(x.product_id)) : x.name).join('، ')}</p>}{/* p621 */}
             </div>
-            <Button size="sm" variant="ghost" className="h-8 w-8 p-0 shrink-0" onClick={() => openEditLine(o)} data-testid={`resto-edit-${o.product_id}`}
+            <Button size="sm" variant="ghost" className="h-8 w-8 p-0 shrink-0" onClick={(e) => { e.stopPropagation(); setDlgFocus(null); openEditLine(o); }} data-testid={`resto-edit-${o.product_id}`}
               title={isAr ? 'تعديل الإضافات والحجم' : 'Modifier les options'}>
               <Pencil className="h-4 w-4" />
             </Button>
@@ -463,6 +517,7 @@ export default function RestaurantPOSPage() {
               className="w-[72px] h-8 px-1 text-center font-bold text-sm shrink-0"
               data-testid={`resto-price-${o.product_id}`}
               title={isAr ? 'سعر الوحدة — عدّل ثم Enter' : 'Prix unitaire'}
+              onClick={e => e.stopPropagation()}
               onBlur={e => {
                 const v = Number(String(e.target.value).replace(',', '.'));
                 if (!isNaN(v) && v >= 0 && v !== o.price) setPrice(o.key, v);
@@ -470,16 +525,27 @@ export default function RestaurantPOSPage() {
               }}
               onKeyDown={e => { if (e.key === 'Enter') e.target.blur(); }}
             />
-            <Button size="sm" variant="outline" className="h-9 w-9 p-0" onClick={() => setQty(o.key, o.qty - 1)} data-testid={`resto-minus-${o.product_id}`}>
+            <Button size="sm" variant="outline" className="h-9 w-9 p-0" onClick={(e) => { e.stopPropagation(); setQty(o.key, o.qty - 1); }} data-testid={`resto-minus-${o.product_id}`}>
               {o.qty === 1 ? <Trash2 className="h-4 w-4" /> : <Minus className="h-4 w-4" />}
             </Button>
             <span className="w-6 text-center font-bold">{o.qty}</span>
-            <Button size="sm" variant="outline" className="h-9 w-9 p-0" onClick={() => setQty(o.key, o.qty + 1)} data-testid={`resto-plus-${o.product_id}`}>
+            <Button size="sm" variant="outline" className="h-9 w-9 p-0" onClick={(e) => { e.stopPropagation(); setQty(o.key, o.qty + 1); }} data-testid={`resto-plus-${o.product_id}`}>
               <Plus className="h-4 w-4" />
             </Button>
           </div>
         ))}
       </div>
+      {/* p624: وصول سريع — إضافات / بدون للسطر المحدد */}
+      {cart.length > 0 && (
+        <div className="grid grid-cols-2 gap-2">
+          <Button variant="outline" className="min-h-[44px]" onClick={() => openOpts('mods', 'mods')} data-testid="resto-quick-mods">
+            {isAr ? 'إضافات' : 'Options'}
+          </Button>
+          <Button variant="outline" className="min-h-[44px] border-red-300 text-red-600 hover:bg-red-50" onClick={() => openOpts('without', 'without')} data-testid="resto-quick-without">
+            {isAr ? 'بدون (حذف مكونات)' : 'Sans (retirer)'}
+          </Button>
+        </div>
+      )}
       <Input
         value={custPhone}
         onChange={e => setCustPhone(e.target.value)}
@@ -489,7 +555,12 @@ export default function RestaurantPOSPage() {
         inputMode="tel"
       />
       <div className="flex gap-2">
-        {mode === 'fast' ? (
+        {mode === 'delivery' ? (
+          <Button className="w-full min-h-[52px] text-base bg-orange-600 hover:bg-orange-700 text-white" disabled={sending}
+            onClick={() => setDelivOpen(true)} data-testid="resto-send-delivery">
+            <Truck className="h-5 w-5 ml-1" />{isAr ? `إرسال طلب التوصيل — ${count} صنف — ${fmt(total)} دج` : `Livraison — ${fmt(total)}`}
+          </Button>
+        ) : mode === 'fast' ? (
           <>
             <Button className="flex-1 min-h-[52px] text-base" disabled={sending} onClick={sendAndPay} data-testid="resto-send-pay">
               <Banknote className="h-5 w-5 ml-1" />{isAr ? `دفع كاش — ${fmt(total)} دج` : `Cash — ${fmt(total)}`}
@@ -532,6 +603,10 @@ export default function RestaurantPOSPage() {
                 className={`px-3 py-2 text-xs font-semibold min-h-[44px] ${mode === 'fast' ? 'bg-primary text-primary-foreground' : 'bg-background'}`}>
                 {isAr ? 'سريع' : 'Rapide'}
               </button>
+              <button onClick={() => { setMode('delivery'); setSelTable(null); }} data-testid="pos-mobile-mode-delivery"
+                className={`px-3 py-2 text-xs font-semibold min-h-[44px] ${mode === 'delivery' ? 'bg-orange-600 text-white' : 'bg-background'}`}>
+                {isAr ? 'توصيل' : 'Livr.'}
+              </button>
             </div>
             <Button variant="outline" size="sm" className="min-h-[44px]" onClick={() => { setOpsOpen(true); fetchOps(); }} data-testid="pos-mobile-daily-ops-btn">
               <Wallet className="h-4 w-4" />
@@ -565,6 +640,10 @@ export default function RestaurantPOSPage() {
               <button onClick={() => { setMode('fast'); setSelTable(null); }} data-testid="resto-mode-fast"
                 className={`px-4 py-2 text-sm font-semibold min-h-[44px] flex items-center gap-1 ${mode === 'fast' ? 'bg-primary text-primary-foreground' : 'bg-background'}`}>
                 <Zap className="h-4 w-4" />{isAr ? 'سريع' : 'Rapide'}
+              </button>
+              <button onClick={() => { setMode('delivery'); setSelTable(null); }} data-testid="resto-mode-delivery"
+                className={`px-4 py-2 text-sm font-semibold min-h-[44px] flex items-center gap-1 ${mode === 'delivery' ? 'bg-orange-600 text-white' : 'bg-background hover:bg-accent'}`}>
+                <Truck className="h-4 w-4" />{isAr ? 'توصيل' : 'Livraison'}
               </button>
             </div>
             <Button variant="outline" size="sm" className="px-2 text-[10px]" onClick={downloadTopCustPdf} data-testid="pos-topcust-pdf-btn"
@@ -884,7 +963,7 @@ export default function RestaurantPOSPage() {
 
         {/* p561: حوار الصنف الموحّد — حجم + إضافات + سعر مخصص */}
         {modFor && selVar && (
-          <div className="fixed inset-0 z-30 bg-black/50 flex items-end md:items-center md:justify-center" onClick={() => { setModFor(null); setEditKey(null); }}>
+          <div className="fixed inset-0 z-30 bg-black/50 flex items-end md:items-center md:justify-center" onClick={() => { setModFor(null); setEditKey(null); setDlgFocus(null); }}>
             <div className="bg-background w-full md:max-w-lg rounded-t-2xl md:rounded-2xl p-4 space-y-4 max-h-[80vh] overflow-y-auto" onClick={e => e.stopPropagation()} data-testid="resto-mod-dialog">
               <div className="flex items-center gap-3">
                 {modFor.image_url && <img src={modFor.image_url} alt="" className="h-14 w-14 rounded-xl object-cover border" />}
@@ -911,7 +990,7 @@ export default function RestaurantPOSPage() {
               )}
 
               {(selVar.modifier_groups || []).map(g => (
-                <div key={g.name}>
+                <div key={g.name} className={dlgFocus === 'mods' ? 'ring-2 ring-primary rounded-lg p-1.5' : ''}>  {/* p624 */}
                   <p className="font-semibold text-sm mb-1">{(isAr ? (GRP_AR[g.name] || g.name) : g.name)}{g.required ? ' *' : ''}</p>
                   <div className="flex flex-wrap gap-2">
                     {(g.options || []).map(op => {
@@ -935,7 +1014,7 @@ export default function RestaurantPOSPage() {
 
               {/* p621: «بدون» — حذف مكوّنات بطلب الزبون (بدون جبن…) */}
               {(selVar.removable_ingredients || []).length > 0 && (
-                <div>
+                <div className={dlgFocus === 'without' ? 'ring-2 ring-red-500 rounded-lg p-1.5' : ''}>  {/* p624 */}
                   <p className="font-semibold text-sm mb-1 text-red-600">{isAr ? 'بدون (حذف مكوّنات)' : 'Sans (retirer)'}</p>
                   <div className="flex flex-wrap gap-2" data-testid="resto-without-group">
                     {(selVar.removable_ingredients || []).map(ri => {
@@ -999,13 +1078,39 @@ export default function RestaurantPOSPage() {
                   } else {
                     addDish(selVar, mods, custPrice.trim() || null, removed);  // p621
                   }
-                  setModFor(null); setSelVar(null); setModSel({}); setCustPrice(''); setEditKey(null); setRemSel([]);  // p621
+                  setModFor(null); setSelVar(null); setModSel({}); setCustPrice(''); setEditKey(null); setRemSel([]); setDlgFocus(null);  // p621+p624
                 }}>
                 {editKey ? (isAr ? 'تحديث السطر' : 'Mettre a jour') : (isAr ? 'إضافة للطلب' : 'Ajouter')}
               </Button>
             </div>
           </div>
         )}
+
+        {/* p624: حوار طلب التوصيل */}
+        <Dialog open={delivOpen} onOpenChange={setDelivOpen}>
+          <DialogContent className="max-w-sm" dir="rtl" data-testid="resto-delivery-dialog">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2"><Truck className="h-5 w-5" />{isAr ? 'طلب توصيل جديد' : 'Nouvelle livraison'}</DialogTitle>
+            </DialogHeader>
+            <div className="space-y-3">
+              <div className="rounded-lg bg-orange-50 border border-orange-200 text-center py-1.5 font-extrabold text-orange-700" dir="ltr">
+                {fmt(total)} {isAr ? 'دج' : 'DA'} · {count} {isAr ? 'صنف' : 'articles'}
+              </div>
+              <Input value={delivName} onChange={e => setDelivName(e.target.value)}
+                placeholder={isAr ? 'اسم الزبون *' : 'Nom du client *'} data-testid="resto-delivery-name" />
+              <Input value={delivPhone} onChange={e => setDelivPhone(e.target.value)}
+                placeholder={isAr ? 'هاتف الزبون' : 'Telephone'} inputMode="tel" dir="ltr" className="text-center" data-testid="resto-delivery-phone" />
+              <Input value={delivAddress} onChange={e => setDelivAddress(e.target.value)}
+                placeholder={isAr ? 'العنوان (الحي، الشارع…)' : 'Adresse'} data-testid="resto-delivery-address" />
+              <Input value={delivFee} onChange={e => setDelivFee(e.target.value.replace(/[^0-9.]/g, ''))}
+                placeholder={isAr ? 'رسوم التوصيل (دج)' : 'Frais de livraison'} inputMode="decimal" dir="ltr" className="text-center" data-testid="resto-delivery-fee" />
+              <Button className="w-full min-h-[48px] bg-orange-600 hover:bg-orange-700 text-white" disabled={sending}
+                onClick={sendDelivery} data-testid="resto-delivery-confirm">
+                <Truck className="h-5 w-5 ml-1" />{isAr ? 'تأكيد وإرسال للمطبخ' : 'Confirmer'}
+              </Button>
+            </div>
+          </DialogContent>
+        </Dialog>
 
         {/* table bill dialog: pay + discount + checkout */}
         <Dialog open={!!billOrder} onOpenChange={(o) => !o && setBill(null)}>
