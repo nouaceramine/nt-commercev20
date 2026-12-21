@@ -1006,7 +1006,7 @@ export default function RestaurantPOSPage() {
         <div className="lg:flex lg:items-start gap-3">
         <div className="flex-1 min-w-0">
         {/* products grid — p561: بطاقة واحدة لكل منتج (الأحجام تُدمج)، أيقونات أصغر وخط أكبر */}
-        <div className="grid grid-cols-4 sm:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 gap-2" data-testid="resto-grid">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2" data-testid="resto-grid">  {/* p627: 4 أصناف أفقيًا بطلب المالك */}
           {dishGroups.map((g) => (
             <button key={g.base} data-testid={`resto-item-${g.variants[0].id}`}
               onClick={() => {
@@ -1049,7 +1049,7 @@ export default function RestaurantPOSPage() {
         </div>
 
         {/* p588b: لوحة الطلب الحالي — دائمة على يسار الديسكتوب */}
-        <div className="hidden lg:block w-80 xl:w-96 shrink-0 sticky top-2" data-testid="resto-cart-panel">
+        <div className="hidden lg:block w-[26rem] xl:w-[30rem] shrink-0 sticky top-2" data-testid="resto-cart-panel">  {/* p627: توسيع اللوحة كي تظهر تسمية المنتجات */}
           <div className="bg-card border rounded-2xl shadow-sm p-3 space-y-2">
             <div className="flex items-center justify-between">
               <h2 className="font-bold text-sm flex items-center gap-1.5"><ReceiptText className="h-4 w-4" />{isAr ? 'الطلب الحالي' : 'Commande'}</h2>
