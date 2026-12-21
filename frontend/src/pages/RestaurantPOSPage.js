@@ -19,6 +19,37 @@ const fmt = (n) => new Intl.NumberFormat('fr-DZ', { maximumFractionDigits: 2 }).
 const FAM_COLORS = ['#f97316', '#0ea5e9', '#22c55e', '#e11d48', '#8b5cf6', '#eab308', '#14b8a6', '#ec4899', '#6366f1', '#84cc16'];
 const famColor = (f) => { let h = 0; for (const ch of String(f)) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return FAM_COLORS[h % FAM_COLORS.length]; };
 
+// p629: أصوات الكاشير — WebAudio مولّدة محليًا (لا ملفات خارجية)
+let __ac = null;
+const _actx = () => {
+  try {
+    if (!__ac) __ac = new (window.AudioContext || window.webkitAudioContext)();
+    if (__ac.state === 'suspended') __ac.resume().catch(() => { /* تجاهل */ });
+    return __ac;
+  } catch (_e) { return null; }
+};
+const _tone = (freq, delay, dur, type = 'sine', vol = 0.22) => {
+  const ac = _actx();
+  if (!ac) return;
+  try {
+    const t0 = ac.currentTime + delay;
+    const o = ac.createOscillator();
+    const g = ac.createGain();
+    o.type = type;
+    o.frequency.value = freq;
+    g.gain.setValueAtTime(vol, t0);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+    o.connect(g);
+    g.connect(ac.destination);
+    o.start(t0);
+    o.stop(t0 + dur + 0.03);
+  } catch (_e) { /* صوت صامت عند الفشل */ }
+};
+// «بيب» قصير عند إضافة صنف للطلب الحالي
+const playAddSound = () => { _tone(880, 0, 0.09, 'sine', 0.22); _tone(1318, 0.06, 0.08, 'sine', 0.12); };
+// رنّة علبة النقود «تشا-تشينغ» عند الدفع كاش
+const playCashSound = () => { _tone(1568, 0, 0.30, 'sine', 0.26); _tone(2093, 0.08, 0.45, 'sine', 0.20); _tone(2637, 0.08, 0.35, 'triangle', 0.08); };
+
 export default function RestaurantPOSPage() {
   const { language } = useLanguage();
   const isAr = language === 'ar';
@@ -346,6 +377,7 @@ export default function RestaurantPOSPage() {
   }, [orders, tables]);
 
   const addDish = (p, mods = [], customPrice = null, removed = []) => {  // p561: customPrice = تجاوز سعر الوحدة; p621: removed = «بدون»
+    playAddSound();  // p629: صوت عند إضافة منتج للطلب الحالي
     const delta = mods.reduce((a, m) => a + (Number(m.price_delta) || 0), 0);
     const base = customPrice != null && customPrice !== '' && !isNaN(Number(customPrice)) ? Number(customPrice) : (Number(p.retail_price) || 0);
     const key = p.id + '|' + mods.map(m => m.option).join('+') + '|' + base + '|' + (removed || []).map(x => x.product_id).sort().join('+');  // p621
@@ -470,6 +502,7 @@ export default function RestaurantPOSPage() {
   };
 
   const sendAndPay = async () => {
+    playCashSound();  // p629: صوت علبة النقود عند الضغط على دفع كاش
     const ord = await sendToKitchen();
     if (!ord) return;
     try {
@@ -481,6 +514,7 @@ export default function RestaurantPOSPage() {
   };
 
   const payOrder = async (oid) => {
+    playCashSound();  // p629: صوت علبة النقود — تأكيد دفع كاش من الفاتورة
     try {
       const _pr = await apiClient.post(`/restaurant/kitchen-orders/${oid}/pay`, { method: 'cash' });
       toast.success(isAr ? 'أُكّد الدفع' : 'Paiement confirme');
@@ -963,23 +997,13 @@ export default function RestaurantPOSPage() {
                   if (needDlg) { setModFor(g); setSelVar(g.variants[0]); setModSel({}); setCustPrice(''); setRemSel([]); }  // p621
                   else addDish(g.variants[0]);
                 }}
-                className="shrink-0 relative w-24 flex flex-col items-center gap-1 text-center active:scale-95 transition-transform">
-                {/* p591b: أيقونة دائرية واضحة */}
-                <span className="relative block w-20 h-20 rounded-full ring-2 ring-orange-500/60 overflow-hidden bg-muted shadow-sm">
-                  {g.image_url ? (
-                    <img src={g.image_url} alt="" className="w-full h-full object-cover" loading="lazy" />
-                  ) : (
-                    <span className="w-full h-full flex items-center justify-center">
-                      <Flame className="h-6 w-6 text-orange-500" />
-                    </span>
-                  )}
-                </span>
-                <span className="absolute top-0 right-1 bg-orange-500 text-white rounded-full p-1 shadow" title={isAr ? 'الأكثر مبيعًا' : 'Top'}>
+                className="shrink-0 relative w-24 min-h-[54px] rounded-lg border-2 border-orange-500/40 bg-card flex flex-col items-center justify-center gap-0.5 px-1.5 py-1 text-center active:scale-95 transition-transform">  {/* p629: مستطيلة صغيرة بدون صور */}
+                <span className="absolute top-0.5 right-1 text-orange-500" title={isAr ? 'الأكثر مبيعًا' : 'Top'}>
                   <Flame className="h-3 w-3" />
                 </span>
-                <span className="absolute top-0 left-1 bg-black/70 text-white rounded-md px-1 py-0.5 text-[9px] font-bold" dir="ltr">×{g.qty}</span>
-                <span className="text-[10px] font-bold leading-tight line-clamp-2 w-full">{g.base}</span>
-                <span className="text-primary font-bold text-[11px]">{fmt(g.variants[0].retail_price)}{g.variants.length > 1 ? '+' : ''}</span>
+                <span className="absolute top-0.5 left-1 text-[9px] font-bold text-muted-foreground" dir="ltr">×{g.qty}</span>
+                <span className="text-[10px] font-extrabold leading-tight line-clamp-2 w-full mt-1.5">{g.base}</span>
+                <span className="text-primary font-extrabold text-[11px]">{fmt(g.variants[0].retail_price)}{g.variants.length > 1 ? '+' : ''}</span>
               </button>
             ))}
           </div>
