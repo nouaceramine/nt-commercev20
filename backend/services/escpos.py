@@ -127,18 +127,32 @@ def _jsonable(obj):
     return obj
 
 
-async def enqueue_kitchen_ticket(db, order: dict, trigger: str = "auto") -> dict:
-    """p623: queue a KOT for the LAN print agent (cloud server cannot reach
-    the restaurant's private 192.168.x.x printer). The agent polls
-    /kitchen-print/agent/jobs, prints, and ACKs."""
+async def _insert_job(db, order: dict, payload: dict, trigger: str,
+                      role: str, kind: str, printer: dict = None,
+                      part: tuple = None) -> dict:
+    """Insert one print job. `printer` (p640) targets a specific printer by
+    host/port — the agent falls back to its own configured printer when null."""
     import uuid as _uuid
+    if part:
+        payload = dict(payload)
+        payload["part_index"], payload["part_total"] = part
     job = {
         "id": "pj_" + _uuid.uuid4().hex[:16],
-        "role": "kitchen",
-        "kind": "kot",
+        "role": role,
+        "kind": kind,
         "order_id": order.get("id"),
         "order_code": order.get("code"),
-        "payload": _jsonable(order),
+        "payload": _jsonable(payload),
+        "printer": (  # p640: وجهة محددة — الوكيل يطبع عليها بدل طابعته الافتراضية
+            {
+                "host": printer.get("host"),
+                "port": int(printer.get("port") or DEFAULT_PORT),
+                "name": printer.get("name") or "",
+                "copies": max(1, min(int(printer.get("copies") or 1), 3)),
+            }
+            if printer
+            else None
+        ),
         "status": "pending",          # pending → delivered → printed | failed
         "trigger": trigger,
         "attempts": 0,
@@ -148,7 +162,111 @@ async def enqueue_kitchen_ticket(db, order: dict, trigger: str = "auto") -> dict
         "error": None,
     }
     await db.print_jobs.insert_one(job)
+    return job
+
+
+async def enqueue_kitchen_ticket(db, order: dict, trigger: str = "auto") -> dict:
+    """p623: queue a KOT for the LAN print agent (cloud server cannot reach
+    the restaurant's private 192.168.x.x printer). The agent polls
+    /kitchen-print/agent/jobs, prints, and ACKs."""
+    job = await _insert_job(db, order, order, trigger, role="kitchen", kind="kot")
     return {"ok": True, "error": None, "sent": True, "queued": True, "job_id": job["id"]}
+
+
+async def enqueue_routed_tickets(db, order: dict, trigger: str = "auto") -> dict:
+    """p640: multi-printer routing — يُقسَّم وصل المطبخ حسب عائلات المنتجات على
+    الطابعات المضبوطة في الإعدادات. كل قسم يستلم أصنافه فقط مع ترويسة
+    «جزء X من Y»؛ ما لا يطابق أي طابعة يذهب للطابعة الافتراضية (الوكيل).
+    بدون طابعات أقسام مضبوطة → السلوك القديم (وصل واحد)."""
+    settings = await db.printer_settings.find_one({"id": "default"}, {"_id": 0}) or {}
+    printers = [
+        p for p in (settings.get("printers") or [])
+        if p.get("enabled") and p.get("role") == "section" and p.get("host")
+    ]
+    if not printers:
+        return await enqueue_kitchen_ticket(db, order, trigger=trigger)
+    # عائلة كل صنف من كتالوج المنتجات
+    pids = [
+        it.get("product_id")
+        for it in (order.get("items") or [])
+        if it.get("product_id")
+    ]
+    fam_of = {}
+    if pids:
+        async for p in db.products.find(
+            {"id": {"$in": pids}}, {"_id": 0, "id": 1, "family_id": 1}
+        ):
+            fam_of[p["id"]] = p.get("family_id")
+    buckets = {}   # printer_id -> (printer, items)
+    fallback = []
+    for it in order.get("items") or []:
+        fid = fam_of.get(it.get("product_id"))
+        target = None
+        if fid:
+            for pr in printers:
+                if fid in (pr.get("families") or []):
+                    target = pr
+                    break
+        if target:
+            buckets.setdefault(target["id"], (target, []))[1].append(it)
+        else:
+            fallback.append(it)
+    total_parts = len(buckets) + (1 if fallback else 0)
+    job_ids, idx = [], 0
+    for pr, items in buckets.values():
+        idx += 1
+        payload = dict(order)
+        payload["items"] = items
+        payload["section_printer"] = pr.get("name") or ""
+        job = await _insert_job(
+            db, order, payload, trigger, role="kitchen", kind="kot",
+            printer=pr, part=(idx, total_parts),
+        )
+        job_ids.append(job["id"])
+    if fallback:
+        idx += 1
+        payload = dict(order)
+        payload["items"] = fallback
+        payload["section_printer"] = ""  # الطابعة الافتراضية (إعدادات الوكيل)
+        job = await _insert_job(
+            db, order, payload, trigger, role="kitchen", kind="kot",
+            printer=None, part=(idx, total_parts),
+        )
+        job_ids.append(job["id"])
+    return {
+        "ok": True, "error": None, "sent": True, "queued": True,
+        "job_id": job_ids[0] if job_ids else None, "jobs": job_ids,
+        "parts": total_parts,
+    }
+
+
+async def enqueue_receipt_tickets(db, order: dict, payment: dict,
+                                  sale: dict = None, trigger: str = "receipt") -> dict:
+    """p640: وصل الزبون على طابعات الكاشير (role=receipt) بعد كل دفعة نقدية/بطاقة —
+    الأصناف + المجموع + رقم الفاتورة. بلا طابعة كاشير مضبوطة → تخطٍّ صامت."""
+    settings = await db.printer_settings.find_one({"id": "default"}, {"_id": 0}) or {}
+    printers = [
+        p for p in (settings.get("printers") or [])
+        if p.get("enabled") and p.get("role") == "receipt" and p.get("host")
+    ]
+    if not printers:
+        return {"ok": True, "skipped": True, "jobs": []}
+    payload = dict(order)
+    payload["receipt"] = {
+        "invoice_number": (sale or {}).get("invoice_number") or payment.get("invoice_number"),
+        "method": payment.get("method"),
+        "amount": payment.get("amount"),
+        "paid_at": payment.get("paid_at"),
+        "paid_by": payment.get("paid_by"),
+    }
+    job_ids = []
+    for pr in printers:
+        job = await _insert_job(
+            db, order, payload, trigger, role="receipt", kind="receipt",
+            printer=pr,
+        )
+        job_ids.append(job["id"])
+    return {"ok": True, "jobs": job_ids}
 
 
 async def fire_kitchen_ticket(db, order: dict, trigger: str = "auto") -> dict:
@@ -165,7 +283,7 @@ async def fire_kitchen_ticket(db, order: dict, trigger: str = "auto") -> dict:
         # p623: agent mode — the printer sits on the restaurant LAN; queue the
         # ticket for the local print agent instead of dialing it from here.
         if (kp.get("mode") or "direct") == "agent":
-            result = await enqueue_kitchen_ticket(db, order, trigger=trigger)
+            result = await enqueue_routed_tickets(db, order, trigger=trigger)  # p640
             try:
                 await db.print_logs.insert_one({
                     "type": "kitchen_ticket",

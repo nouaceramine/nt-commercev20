@@ -6,6 +6,7 @@ Configuration lives under printer_settings (id "default").kitchen_printer:
 """
 import math
 from datetime import datetime
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException  # p635
 from pydantic import BaseModel, Field
@@ -76,6 +77,33 @@ class KitchenPrinterIn(BaseModel):
     mode: str = "direct"  # p623: direct (server→printer) | agent (LAN agent polls)
 
 
+class PrinterIn(BaseModel):
+    """p640: طابعة إضافية — قسم (تُوجَّه إليها أصناف عائلات محددة) أو كاشير (وصل الزبون)."""
+    id: Optional[str] = None
+    name: str = ""
+    role: str = "section"  # section | receipt
+    host: str = ""
+    port: int = DEFAULT_PORT
+    families: list = []    # معرّفات عائلات المنتجات (لدور section)
+    copies: int = Field(default=1, ge=1, le=3)
+    enabled: bool = True
+
+
+def _sanitize_printer(p: dict) -> dict:
+    """p640: تطبيع سجل طابعة — معرّف ثابت، حقول مضبوطة، بلا حقول زائدة."""
+    import uuid as _uuid
+    return {
+        "id": (p.get("id") or "").strip() or "prt_" + _uuid.uuid4().hex[:8],
+        "name": (p.get("name") or "").strip(),
+        "role": p.get("role") if p.get("role") in ("section", "receipt") else "section",
+        "host": (p.get("host") or "").strip(),
+        "port": _safe_int(p.get("port", DEFAULT_PORT), DEFAULT_PORT, 1, 65535),
+        "families": [str(f) for f in (p.get("families") or []) if f],
+        "copies": _safe_int(p.get("copies", 1), 1, 1, 3),
+        "enabled": bool(p.get("enabled", True)),
+    }
+
+
 def _safe_int(v, default, lo, hi):
     """p635: stored-pre-wall numerics may be NaN/text — default + clamp."""
     try:
@@ -128,7 +156,8 @@ def create_kitchen_print_routes(db, get_current_user, get_tenant_admin) -> dict:
     async def get_kp_settings(user: dict = Depends(get_current_user)):
         doc = await db.printer_settings.find_one({"id": "default"}, {"_id": 0}) or {}
         kp = {**_DEFAULT_KP, **(doc.get("kitchen_printer") or {})}
-        return {"kitchen_printer": _safe_kp(kp)}  # p635
+        printers = [_sanitize_printer(p) for p in (doc.get("printers") or [])]  # p640
+        return {"kitchen_printer": _safe_kp(kp), "printers": printers}  # p635
 
     @router.put("/settings")
     async def put_kp_settings(data: KitchenPrinterIn, admin: dict = Depends(get_tenant_admin)):
@@ -143,6 +172,71 @@ def create_kitchen_print_routes(db, get_current_user, get_tenant_admin) -> dict:
             upsert=True,
         )
         return {"ok": True, "kitchen_printer": payload}
+
+    class _PrintersBody(BaseModel):  # noqa: D101 — scoped body model
+        printers: list = []
+
+    @router.put("/printers")
+    async def put_printers(data: _PrintersBody, admin: dict = Depends(get_tenant_admin)):
+        """p640: استبدال قائمة الطابعات الإضافية بالكامل (أقسام + كاشير)."""
+        printers, errors = [], []
+        seen = set()
+        for i, raw in enumerate(data.printers):
+            p = _sanitize_printer(raw if isinstance(raw, dict) else {})
+            if not p["name"]:
+                errors.append(f"#{i + 1}: name_required")
+            if p["enabled"] and not p["host"]:
+                errors.append(f"#{i + 1}: host_required")
+            if p["id"] in seen:
+                p["id"] = ""  # يُعاد توليده أدناه
+            if not p["id"]:
+                import uuid as _uuid
+                p["id"] = "prt_" + _uuid.uuid4().hex[:8]
+            seen.add(p["id"])
+            printers.append(p)
+        if errors:
+            raise HTTPException(status_code=422, detail={"errors": errors})
+        await db.printer_settings.update_one(
+            {"id": "default"},
+            {"$set": {"printers": printers}},
+            upsert=True,
+        )
+        return {"ok": True, "printers": printers}
+
+    @router.post("/printers/{pid}/test")
+    async def test_printer(pid: str, admin: dict = Depends(get_tenant_admin)):
+        """p640: تذكرة اختبار على طابعة محددة عبر الوكيل (تُطبع على عنوانها هي)."""
+        doc = await db.printer_settings.find_one({"id": "default"}, {"_id": 0}) or {}
+        printers = [_sanitize_printer(p) for p in (doc.get("printers") or [])]
+        target = next((p for p in printers if p["id"] == pid), None)
+        if not target:
+            raise HTTPException(status_code=404, detail="الطابعة غير موجودة")
+        if not target["host"]:
+            raise HTTPException(status_code=400, detail="عنوان الطابعة غير مضبوط")
+        from services.escpos import _insert_job
+
+        kind = "receipt" if target["role"] == "receipt" else "kot"
+        payload = {
+            "id": None,
+            "code": "TEST-" + pid[-4:].upper(),
+            "table_name": None,
+            "source": "test",
+            "items": [
+                {"product_name": f"اختبار {target['name']}", "quantity": 1,
+                 "unit_price": 0}
+            ],
+            "notes": "تذكرة اختبار — إن وصلتك فالطابعة جاهزة",
+            "created_at": datetime.now().isoformat(),
+            "total": 0,
+        }
+        if kind == "receipt":
+            payload["receipt"] = {"invoice_number": "TEST", "method": "cash",
+                                  "amount": 0, "paid_at": None, "paid_by": "test"}
+        job = await _insert_job(
+            db, {"id": None, "code": payload["code"]}, payload,
+            trigger="test", role=target["role"], kind=kind, printer=target,
+        )
+        return {"ok": True, "job_id": job["id"], "printer": target["name"]}
 
     @router.post("/test")
     async def test_kp(admin: dict = Depends(get_tenant_admin)):

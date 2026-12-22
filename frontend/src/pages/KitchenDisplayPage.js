@@ -79,8 +79,13 @@ export default function KitchenDisplayPage() {
   const [kpAgent, setKpAgent] = useState(null);  // p623: حالة وكيل الطباعة
   const [kpBusy, setKpBusy] = useState(false);
   const fetchKp = async () => {
-    try { const r = await apiClient.get("/kitchen-print/settings"); setKp((prev) => ({ ...prev, ...(r.data?.kitchen_printer || {}) })); } catch (_e) {}
+    try {
+      const r = await apiClient.get("/kitchen-print/settings");
+      setKp((prev) => ({ ...prev, ...(r.data?.kitchen_printer || {}) }));
+      setPrinters(r.data?.printers || []);  // p640
+    } catch (_e) {}
     fetchKpStatus();
+    fetchKpFamilies();  // p640
   };
   // p623: حالة وكيل الطباعة المحلي (متصل/غير متصل + المهام)
   const fetchKpStatus = async () => {
@@ -108,6 +113,33 @@ export default function KitchenDisplayPage() {
     try {
       await apiClient.post("/kitchen-print/test");
       toast.success("أُرسلت تذكرة الاختبار للطابعة");
+    } catch (e) { toast.error(typeof e?.response?.data?.detail === "string" ? e.response.data.detail : "فشلت الطباعة التجريبية"); }
+    setKpBusy(false);
+  };
+  // p640: طابعات إضافية — أقسام (توجيه حسب العائلات) + كاشير (وصل الزبون)
+  const [printers, setPrinters] = useState([]);
+  const [kpFamilies, setKpFamilies] = useState([]);
+  const fetchKpFamilies = async () => {
+    try { const r = await apiClient.get("/product-families"); setKpFamilies(Array.isArray(r.data) ? r.data : []); } catch (_e) {}
+  };
+  const addPrinter = () => setPrinters((ps) => [...ps, { id: "", name: "", role: "section", host: "", port: 9100, families: [], copies: 1, enabled: true }]);
+  const updPrinter = (i, patch) => setPrinters((ps) => ps.map((p, j) => (j === i ? { ...p, ...patch } : p)));
+  const delPrinter = (i) => setPrinters((ps) => ps.filter((_, j) => j !== i));
+  const savePrinters = async () => {
+    setKpBusy(true);
+    try {
+      const r = await apiClient.put("/kitchen-print/printers", { printers });
+      setPrinters(r.data?.printers || []);
+      toast.success("حُفظت الطابعات الإضافية");
+    } catch (e) { toast.error(e?.response?.data?.detail ? JSON.stringify(e.response.data.detail) : "تعذر حفظ الطابعات"); }
+    setKpBusy(false);
+  };
+  const testPrinter = async (p) => {
+    if (!p.id) { toast.error("احفظ الطابعات أولًا ثم اختبرها"); return; }
+    setKpBusy(true);
+    try {
+      await apiClient.post(`/kitchen-print/printers/${p.id}/test`);
+      toast.success(`أُرسلت تذكرة اختبار إلى «${p.name}»`);
     } catch (e) { toast.error(typeof e?.response?.data?.detail === "string" ? e.response.data.detail : "فشلت الطباعة التجريبية"); }
     setKpBusy(false);
   };
@@ -418,6 +450,62 @@ export default function KitchenDisplayPage() {
               )}
             </div>
           )}
+          {/* p640: طابعات إضافية — توجيه الأقسام حسب العائلات + طابعة كاشير لوصل الزبون */}
+          <div className="rounded-md border p-2 space-y-2" data-testid="kp-multi-printers">
+            <div className="flex items-center justify-between">
+              <h4 className="font-bold text-xs">طابعات إضافية (أقسام المطبخ + كاشير)</h4>
+              <Button size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={addPrinter} data-testid="kp-printer-add">+ طابعة</Button>
+            </div>
+            <p className="text-[11px] text-muted-foreground">
+              طابعة «قسم» تستلم فقط أصناف العائلات المحددة لها (مثال: المشاوي لطابعة الشواء)، وطابعة «كاشير» تطبع وصل الزبون بالمجموع عند الدفع. ما لا يطابق أي قسم يُطبع على الطابعة الرئيسية أعلاه.
+            </p>
+            {printers.map((p, i) => (
+              <div key={i} className="rounded-md border bg-muted/30 p-2 space-y-1.5" data-testid={`kp-printer-${i}`}>
+                <div className="flex items-center gap-2">
+                  <input className="flex-1 h-8 rounded-md border bg-background px-2 text-xs" placeholder="اسم الطابعة (مثال: طابعة المشاوي)"
+                    value={p.name} onChange={(e) => updPrinter(i, { name: e.target.value })} data-testid={`kp-printer-name-${i}`} />
+                  <select className="h-8 rounded-md border bg-background px-1 text-xs" value={p.role}
+                    onChange={(e) => updPrinter(i, { role: e.target.value })} data-testid={`kp-printer-role-${i}`}>
+                    <option value="section">قسم</option>
+                    <option value="receipt">كاشير</option>
+                  </select>
+                  <label className="flex items-center gap-1 text-xs whitespace-nowrap">
+                    <input type="checkbox" checked={!!p.enabled} onChange={(e) => updPrinter(i, { enabled: e.target.checked })} data-testid={`kp-printer-enabled-${i}`} />
+                    مفعّلة
+                  </label>
+                  <Button size="sm" variant="ghost" className="h-7 px-2 text-red-600" onClick={() => delPrinter(i)} data-testid={`kp-printer-del-${i}`}>✕</Button>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input dir="ltr" className="flex-1 h-8 rounded-md border bg-background px-2 text-xs" placeholder="192.168.3.56"
+                    value={p.host} onChange={(e) => updPrinter(i, { host: e.target.value })} data-testid={`kp-printer-host-${i}`} />
+                  <input dir="ltr" type="number" className="w-20 h-8 rounded-md border bg-background px-2 text-xs" title="المنفذ"
+                    value={p.port} onChange={(e) => updPrinter(i, { port: parseInt(e.target.value) || 9100 })} data-testid={`kp-printer-port-${i}`} />
+                  <label className="text-xs text-muted-foreground">نسخ</label>
+                  <input dir="ltr" type="number" min="1" max="3" className="w-14 h-8 rounded-md border bg-background px-2 text-xs"
+                    value={p.copies} onChange={(e) => updPrinter(i, { copies: Math.min(3, Math.max(1, parseInt(e.target.value) || 1)) })} data-testid={`kp-printer-copies-${i}`} />
+                  <Button size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={() => testPrinter(p)}
+                    disabled={kpBusy || !p.id} title={p.id ? "طباعة تجريبية على هذه الطابعة" : "احفظ أولًا"} data-testid={`kp-printer-test-${i}`}>اختبار</Button>
+                </div>
+                {p.role === "section" && (
+                  <div className="flex flex-wrap gap-1" data-testid={`kp-printer-families-${i}`}>
+                    {kpFamilies.map((f) => {
+                      const on = (p.families || []).includes(f.id);
+                      return (
+                        <button key={f.id} type="button"
+                          onClick={() => updPrinter(i, { families: on ? (p.families || []).filter((x) => x !== f.id) : [...(p.families || []), f.id] })}
+                          className={`rounded-full border px-2 py-0.5 text-[11px] transition ${on ? "bg-primary text-primary-foreground border-primary" : "bg-background hover:bg-muted"}`}
+                          data-testid={`kp-printer-fam-${i}-${f.id}`}>{f.name_ar || f.name}</button>
+                      );
+                    })}
+                    {kpFamilies.length === 0 && <span className="text-[11px] text-muted-foreground">تحميل العائلات…</span>}
+                  </div>
+                )}
+              </div>
+            ))}
+            {printers.length > 0 && (
+              <Button size="sm" onClick={savePrinters} disabled={kpBusy} data-testid="kp-printers-save">حفظ الطابعات الإضافية</Button>
+            )}
+          </div>
           <div className="flex gap-2 pt-1">
             <Button size="sm" onClick={saveKp} disabled={kpBusy} data-testid="kp-save">حفظ</Button>
             <Button size="sm" variant="outline" onClick={testKp} disabled={kpBusy} data-testid="kp-test">طباعة تجريبية</Button>

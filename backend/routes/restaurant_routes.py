@@ -8019,6 +8019,16 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             await _orders().update_one({"id": order_id}, upd)
             updated = await _orders().find_one({"id": order_id})
             await _publish("kitchen_order.updated", updated, user)
+            # p640: وصل الزبون على طابعة الكاشير (role=receipt) — fire-and-forget
+            if sale_id:
+                try:
+                    from services.escpos import enqueue_receipt_tickets
+
+                    asyncio.create_task(
+                        enqueue_receipt_tickets(db, updated, payment_rec, sale)
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             out = _order_out(updated)
             out["payment"] = payment_rec
             if sale_id:
