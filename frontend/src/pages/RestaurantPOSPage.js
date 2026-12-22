@@ -117,6 +117,7 @@ export default function RestaurantPOSPage() {
   const [typePhone, setTypePhone] = useState('');
   const [typeFee, setTypeFee] = useState('');
   const [editingOrder, setEditingOrder] = useState(null); // طلب مُستدعى للتعديل في السلة
+  const [reprintAfterEdit, setReprintAfterEdit] = useState(false); // p640: التعديل صامت افتراضيًا — فعّل لطبع وصل مطبخ معدّل
   const [sess, setSess] = useState(null);
   const [sessStats, setSessStats] = useState(null);  // p637: إحصائيات الحصة المفتوحة
   const [sessOpen, setSessOpen] = useState(false);
@@ -668,9 +669,9 @@ export default function RestaurantPOSPage() {
     if (!cart.length) { toast.error(isAr ? 'السلة فارغة — لا يمكن إفراغ الطلب' : 'Panier vide'); return; }
     setSending(true);
     try {
-      await apiClient.put(`/restaurant/kitchen-orders/${editingOrder.id}/items`, { items: payload().items });
-      toast.success(isAr ? `حُدّث الطلب ${editingOrder.code}` : 'Commande mise a jour');
-      setCart([]); setSelLine(null); setEditingOrder(null);
+      await apiClient.put(`/restaurant/kitchen-orders/${editingOrder.id}/items`, { items: payload().items, reprint: reprintAfterEdit });
+      toast.success(isAr ? `حُدّث الطلب ${editingOrder.code}${reprintAfterEdit ? ' وأُرسل وصل معدّل للمطبخ' : ''}` : 'Commande mise a jour');
+      setCart([]); setSelLine(null); setEditingOrder(null); setReprintAfterEdit(false);
       fetchAll();
     } catch (e) { toast.error(errText(e)); }
     finally { setSending(false); }
@@ -690,6 +691,23 @@ export default function RestaurantPOSPage() {
       await apiClient.put(`/restaurant/kitchen-orders/${typeFor.id}/type`, body);
       toast.success(isAr ? 'حُوّل الطلب' : 'Commande convertie');
       setTypeFor(null); setTypeTable(''); setTypeName(''); setTypePhone(''); setTypeFee('');
+      fetchTodayOrders(); fetchAll();
+    } catch (e) { toast.error(errText(e)); }
+    finally { setTodayBusy(false); }
+  };
+
+  // p640: إلغاء طلب بطلب من الزبون — المدفوع تُعكس فاتورته فتنقص من الحصة المفتوحة
+  const cancelOrder = async (o) => {
+    if (todayBusy) return;
+    const paid = o.payment_status === 'paid' || o.payment_status === 'partial';
+    const msg = isAr
+      ? `إلغاء الطلب ${o.code} نهائيًا؟${paid ? '\nالطلب مدفوع — ستُعكس فاتورته وينقص المبلغ من مبيعات الحصة ويُسترجع المخزون.' : ''}`
+      : `Annuler la commande ${o.code} ?`;
+    if (!window.confirm(msg)) return;
+    setTodayBusy(true);
+    try {
+      await apiClient.post(`/restaurant/kitchen-orders/${o.id}/cancel`);
+      toast.success(isAr ? `أُلغي الطلب ${o.code}${paid ? ' وعُكست فاتورته' : ''}` : 'Commande annulee');
       fetchTodayOrders(); fetchAll();
     } catch (e) { toast.error(errText(e)); }
     finally { setTodayBusy(false); }
@@ -784,6 +802,10 @@ export default function RestaurantPOSPage() {
       {editingOrder && (
         <div className="rounded-lg bg-amber-100 border-2 border-amber-500 text-amber-900 text-xs font-extrabold px-2 py-1.5 flex items-center justify-between mb-1" data-testid="resto-editing-banner">
           <span>{isAr ? `تعديل الطلب ${editingOrder.code}` : `Modification ${editingOrder.code}`}</span>
+          <label className="flex items-center gap-1 font-bold text-amber-800 cursor-pointer select-none" data-testid="resto-reprint-toggle">
+            <input type="checkbox" className="h-3.5 w-3.5 accent-amber-700" checked={reprintAfterEdit} onChange={e => setReprintAfterEdit(e.target.checked)} />
+            {isAr ? 'طبع وصل المطبخ بعد التعديل' : 'Reimprimer ticket cuisine'}
+          </label>
           <button className="font-black px-1.5 text-amber-700 hover:text-amber-900" data-testid="resto-editing-cancel"
             onClick={() => { setEditingOrder(null); setCart([]); setSelLine(null); }}>
             ✕ {isAr ? 'إلغاء' : 'Annuler'}
@@ -1622,6 +1644,13 @@ export default function RestaurantPOSPage() {
                       </>
                     ) : (
                       <p className="text-[11px] text-muted-foreground text-center">{isAr ? 'لا يقبل التعديل (منتهٍ)' : 'Non modifiable'}</p>
+                    )}
+                    {o.status !== 'cancelled' && (
+                      <Button size="sm" variant="outline" disabled={todayBusy}
+                        className="w-full min-h-[40px] border-red-300 text-red-700 hover:bg-red-50 font-bold"
+                        data-testid={`today-cancel-${o.id}`} onClick={() => cancelOrder(o)}>
+                        <Ban className="h-3.5 w-3.5 ml-1" />{isAr ? 'إلغاء الطلب' : 'Annuler la commande'}
+                      </Button>
                     )}
                     {typeFor?.id === o.id && editable && (
                       <div className="rounded-lg border-2 border-primary/40 bg-primary/5 p-2.5 space-y-2" data-testid={`today-type-editor-${o.id}`}>

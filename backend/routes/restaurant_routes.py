@@ -70,6 +70,7 @@ class KitchenOrderCreate(BaseModel):
     )
     scheduled_for: Optional[str] = None  # p337: طلبية مجدولة — موعد التجهيز (ISO)
     remind_days: Optional[int] = 1  # p337: تذكير قبل الموعد بيوم أو ثلاثة
+    reprint: Optional[bool] = True  # p640: التعديل الصامت — الواجهة ترسل False كي لا يُعاد طبع وصل المطبخ
 
 
 class DiscountIn(BaseModel):
@@ -1209,13 +1210,83 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                     },
                 )
         await _publish("kitchen_order.updated", updated, user)
-        try:  # إعادة طباعة التذكرة المعدّلة على طابعة المطبخ
-            from services.escpos import maybe_auto_fire_kitchen_ticket
+        if data.reprint:  # p640: الافتراضي طبع — «تحديث صامت» يمرّر False
+            try:  # إعادة طباعة التذكرة المعدّلة على طابعة المطبخ
+                from services.escpos import maybe_auto_fire_kitchen_ticket
 
-            asyncio.create_task(maybe_auto_fire_kitchen_ticket(db, updated))
-        except Exception:
-            pass
+                asyncio.create_task(maybe_auto_fire_kitchen_ticket(db, updated))
+            except Exception:
+                pass
         return _order_out(updated)
+
+    @router.post("/kitchen-orders/{order_id}/cancel")
+    async def cancel_kitchen_order(
+        order_id: str, user: dict = Depends(get_current_user)
+    ):
+        # p640: إلغاء الطلب بطلب من الزبون — المدفوع تُعكس فاتورته بالكامل عبر
+        # delete_sale_op (مخزون + صندوق + محاسبة في معاملة واحدة) فتنقص مبيعات
+        # الحصة المفتوحة تلقائيًا لأن إحصائياتها تُحسب حيًّا من المبيعات
+        o = await _orders().find_one({"id": order_id})
+        if not o:
+            raise HTTPException(status_code=404, detail="الطلب غير موجود")
+        if o.get("status") == "cancelled":
+            raise HTTPException(status_code=400, detail="الطلب ملغى مسبقًا")
+        paid_payments = [p for p in (o.get("payments") or []) if p.get("sale_id")]
+        if len(paid_payments) > 1:
+            raise HTTPException(
+                status_code=400,
+                detail="طلب مدفوع على دفعات متعددة — أنشئ إرجاعًا من شاشة المبيعات",
+            )
+        reversed_sale = None
+        if paid_payments:
+            sale_id = paid_payments[0]["sale_id"]
+            if await db.sales.find_one({"id": sale_id}, {"_id": 0, "id": 1}):
+                from services.application.sales_service import delete_sale_op
+
+                await delete_sale_op(
+                    db,
+                    sale_id,
+                    f"إلغاء الطلب {o.get('code')} بناءً على طلب الزبون",
+                    user,
+                )
+                reversed_sale = sale_id
+            # الفاتورة غير موجودة = عُكست سابقًا — الإلغاء يكمل بأمان (إعادة محاولة)
+        _set = {
+            "status": "cancelled",
+            "updated_at": _now(),
+            "timestamps.cancelled": _now(),
+            "cancelled_by": user.get("username") or user.get("email"),
+            "cancel_reason": "بناءً على طلب الزبون",
+        }
+        if reversed_sale:
+            _set["reversed_sale_id"] = reversed_sale
+        await _orders().update_one({"id": order_id}, {"$set": _set})
+        # تحرير الطاولة إن كان الطلب لا يزال يشغلها (مع تدوير QR كما p323)
+        if o.get("table_id"):
+            await _tables().update_one(
+                {"id": o["table_id"], "active_order_id": order_id},
+                {
+                    "$set": {
+                        "status": "free",
+                        "active_order_id": None,
+                        "qr_token": secrets.token_hex(5),
+                    }
+                },
+            )
+        # مزامنة طلب التوصيل المرافق إن وُجد
+        if o.get("source") == "delivery":
+            dlv = await _delivery().find_one({"kitchen_order_id": order_id})
+            if dlv and dlv.get("status") not in ("delivered", "cancelled"):
+                await _delivery().update_one(
+                    {"id": dlv["id"]},
+                    {"$set": {"status": "cancelled", "updated_at": _now()}},
+                )
+        updated = await _orders().find_one({"id": order_id})
+        await _publish("kitchen_order.updated", updated, user)
+        out = _order_out(updated)
+        if reversed_sale:
+            out["reversed_sale_id"] = reversed_sale
+        return out
 
     class OrderTypeChange(BaseModel):
         type: str  # tables | fast | delivery
