@@ -143,6 +143,115 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
         _fix_session_fields(session, user["id"], user.get("name", ""))
         return DailySessionResponse(**session)
 
+    @router.get("/session-stats")
+    async def get_session_stats(user: dict = Depends(require_permission("daily_sessions.view"))):
+        # p637: إحصائيات الحصة المفتوحة مباشرة — مبيعات + تفصيل العائلات + تكاليف + أجور + فائدة
+        session = await db.daily_sessions.find_one({"user_id": user["id"], "status": "open"}, {"_id": 0})
+        if not session:
+            return {"session": None}
+        opened_at = session["opened_at"]
+        now_iso = datetime.now(timezone.utc).isoformat()
+        session_user_id = session.get("user_id", user["id"])
+        session_user_name = session.get("user_name") or session.get("created_by", "")
+        # مبيعات صاحب الحصة في النافذة — نفس منطق الغلق (p494c)
+        sales = await db.sales.find(
+            {"created_at": {"$gte": opened_at, "$lte": now_iso},
+             "status": {"$ne": "returned"},
+             "$or": [{"employee_id": session_user_id},
+                     {"employee_id": {"$in": [None, ""]},
+                      "created_by": session_user_name}]},
+            {"_id": 0}).to_list(5000)
+        total_sales = round(sum(_fc(s.get("total")) for s in sales), 2)
+        cash_sales = round(sum(_fc(s.get("paid_amount")) for s in sales if s.get("payment_method") == "cash"), 2)
+        credit_sales = round(sum(_fc(s.get("remaining")) for s in sales), 2)
+        # تفصيل العائلات + تكلفة البضاعة المباعة
+        fam = {}
+        cogs = 0.0
+        pcache = {}
+        for sale in sales:
+            for item in sale.get("items", []):
+                qty = _fc(item.get("quantity"))
+                sell = item.get("price") if item.get("price") is not None else item.get("unit_price", 0)
+                pid = item.get("product_id")
+                if pid and pid not in pcache:
+                    pcache[pid] = await db.products.find_one(
+                        {"id": pid}, {"_id": 0, "purchase_price": 1, "family_id": 1, "family_name": 1}) or {}
+                prod = pcache.get(pid) or {}
+                key = prod.get("family_id") or prod.get("family_name") or ""
+                f = fam.setdefault(key, {"family": prod.get("family_name") or "أخرى",
+                                         "family_id": prod.get("family_id") or "",
+                                         "qty": 0.0, "amount": 0.0})
+                f["qty"] += qty
+                f["amount"] += _fc(sell) * qty
+                cogs += _fc(prod.get("purchase_price")) * qty
+        cogs = round(cogs, 2)
+        fam_ids = [f["family_id"] for f in fam.values() if f["family_id"]]
+        fam_docs = (await db.product_families.find(
+            {"id": {"$in": fam_ids}}, {"_id": 0, "id": 1, "name": 1, "name_ar": 1}).to_list(500)) if fam_ids else []
+        fam_ar = {d["id"]: (d.get("name_ar") or d.get("name") or "") for d in fam_docs}
+        families = sorted(
+            ({"family": f["family"], "family_ar": fam_ar.get(f["family_id"]) or f["family"],
+              "qty": round(f["qty"], 2), "amount": round(f["amount"], 2)} for f in fam.values()),
+            key=lambda x: -x["amount"])
+        # المصاريف في النافذة
+        exp_docs = await db.expenses.find(
+            {"date": {"$gte": opened_at, "$lte": now_iso}},
+            {"_id": 0, "category": 1, "amount": 1, "currency": 1}).to_list(2000)
+        by_cat = {}
+        exp_total = 0.0
+        for e in exp_docs:
+            if (e.get("currency") or "DZD") != "DZD":
+                continue
+            amt = _fc(e.get("amount"))
+            exp_total += amt
+            c = str(e.get("category") or "أخرى").strip() or "أخرى"
+            by_cat[c] = round(by_cat.get(c, 0.0) + amt, 2)
+        exp_total = round(exp_total, 2)
+        expenses_by_category = [{"category": k, "amount": v}
+                                for k, v in sorted(by_cat.items(), key=lambda kv: -kv[1])]
+        # مشتريات مدفوعة في النافذة
+        pur_docs = await db.purchases.find(
+            {"created_at": {"$gte": opened_at, "$lte": now_iso}},
+            {"_id": 0, "paid_amount": 1}).to_list(1000)
+        pur_paid = round(sum(_fc(p.get("paid_amount")) for p in pur_docs), 2)
+        # أجور العمال الحاضرين — لكل يوم محلي (+1) تغطيه الحصة
+        dz = timezone(timedelta(hours=1))
+        try:
+            od = datetime.fromisoformat(str(opened_at).replace("Z", "+00:00")).astimezone(dz).date()
+        except Exception:
+            od = datetime.now(dz).date()
+        td = datetime.now(dz).date()
+        days = []
+        dcur = od
+        while dcur <= td and len(days) < 62:
+            days.append(dcur.isoformat())
+            dcur += timedelta(days=1)
+        att = await db.worker_attendance.find(
+            {"date": {"$in": days}, "present": True}, {"_id": 0, "worker_id": 1, "date": 1}).to_list(2000)
+        w_days = {}
+        for a in att:
+            wid = a.get("worker_id")
+            if wid:
+                w_days[wid] = w_days.get(wid, 0) + 1
+        w_docs = (await db.workers.find(
+            {"id": {"$in": list(w_days)}, "active": {"$ne": False}},
+            {"_id": 0, "id": 1, "name": 1, "daily_wage": 1}).to_list(1000)) if w_days else []
+        wages_workers = [{"worker_id": w["id"], "name": w.get("name") or "",
+                          "daily_wage": _fc(w.get("daily_wage")), "days": w_days.get(w["id"], 1),
+                          "amount": round(_fc(w.get("daily_wage")) * w_days.get(w["id"], 1), 2)}
+                         for w in w_docs]
+        wages = round(sum(w["amount"] for w in wages_workers), 2)
+        profit = round(total_sales - cogs - exp_total - wages - pur_paid, 2)
+        return {
+            "session": {"id": session.get("id"), "code": session.get("code") or "",
+                        "opened_at": opened_at, "opening_cash": _fc(session.get("opening_cash"))},
+            "total_sales": total_sales, "cash_sales": cash_sales, "credit_sales": credit_sales,
+            "sales_count": len(sales), "families": families, "cogs": cogs,
+            "expenses_total": exp_total, "expenses_by_category": expenses_by_category,
+            "purchases_paid": pur_paid, "wages": wages, "wages_workers": wages_workers,
+            "profit": profit,
+        }
+
     @router.get("/summary")
     # p494c: days bounded — a negative window used to return a silently empty
     # 200, indistinguishable from "no sessions"

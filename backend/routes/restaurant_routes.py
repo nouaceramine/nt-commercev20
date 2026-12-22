@@ -135,6 +135,7 @@ def _promo_out_of_window(promo: dict) -> bool:
 class OrderSettingsIn(BaseModel):
     # p336: إعدادات طلبات المطعم — نمط الدفع
     payment_mode: str  # prepaid | postpaid
+    require_open_session: Optional[bool] = None  # p637: منع البيع بدون حصة عمل مفتوحة
 
 
 class PayBody(BaseModel):
@@ -537,6 +538,26 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         )
         return doc.get("payment_mode") or "postpaid"
 
+    async def _enforce_open_session(user: dict) -> None:
+        # p637: منع البيع بدون حصة عمل مفتوحة — إعداد اختياري للمطعم
+        # (require_open_session في order_settings — افتراضيًا معطّل)
+        doc = (
+            await db.restaurant_settings.find_one(
+                {"_id": "order_settings"}, {"_id": 0, "require_open_session": 1}
+            )
+            or {}
+        )
+        if not doc.get("require_open_session"):
+            return
+        open_sess = await db.daily_sessions.find_one(
+            {"user_id": user["id"], "status": "open"}, {"_id": 1}
+        )
+        if not open_sess:
+            raise HTTPException(
+                status_code=409,
+                detail="لا يمكن البيع بدون حصة عمل مفتوحة — افتح الحصة أولًا",
+            )
+
     async def _order_code() -> str:
         # p494: عدّاد ذرّي — count+1 كان يسمح برمزين متماثلين في سباق الإنشاء
         from services.code_generator import next_code
@@ -754,6 +775,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
     ):
         if not data.items:
             raise HTTPException(status_code=400, detail="لا توجد عناصر في الطلب")
+        await _enforce_open_session(user)  # p637
         items = [it.model_dump() for it in data.items]
         if data.scheduled_for:
             # p337: طلبية مجدولة — لا تدخل المطبخ ولا تشغل طاولة حتى موعدها
@@ -8760,6 +8782,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             raise HTTPException(status_code=400, detail="لا توجد عناصر في الطلب")
         if not (data.customer_name or "").strip():
             raise HTTPException(status_code=400, detail="اسم الزبون مطلوب")
+        await _enforce_open_session(user)  # p637
         items = []
         subtotal = 0.0
         for it in data.items:
@@ -9620,7 +9643,16 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
     # ---------- p336: إعدادات الطلبات — نمط الدفع ----------
     @router.get("/settings/orders")
     async def get_order_settings(admin: dict = Depends(get_tenant_admin)):
-        return {"payment_mode": await _payment_mode()}
+        doc = (
+            await db.restaurant_settings.find_one(
+                {"_id": "order_settings"}, {"_id": 0}
+            )
+            or {}
+        )
+        return {
+            "payment_mode": doc.get("payment_mode") or "postpaid",
+            "require_open_session": bool(doc.get("require_open_session")),  # p637
+        }
 
     @router.put("/settings/orders")
     async def put_order_settings(
@@ -9630,12 +9662,15 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             raise HTTPException(
                 status_code=400, detail="نمط دفع غير صالح — prepaid أو postpaid"
             )
+        _set = {"payment_mode": data.payment_mode}
+        if data.require_open_session is not None:  # p637
+            _set["require_open_session"] = bool(data.require_open_session)
         await db.restaurant_settings.update_one(
             {"_id": "order_settings"},
-            {"$set": {"payment_mode": data.payment_mode}},
+            {"$set": _set},
             upsert=True,
         )
-        return {"ok": True, "payment_mode": data.payment_mode}
+        return {"ok": True, **_set}
 
     # ---------- p360: إعدادات الكشك الذاتي داخل المحل ----------
     class KioskSettingsIn(BaseModel):

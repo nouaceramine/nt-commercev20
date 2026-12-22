@@ -79,6 +79,7 @@ export default function RestaurantPOSPage() {
   const [topIds, setTopIds] = useState([]);
   const [topQty, setTopQty] = useState({}); // p591: كميات الأكثر مبيعًا لشريط الإضافة السريعة
   const [payMode, setPayMode] = useState('postpaid');
+  const [reqSess, setReqSess] = useState(false);  // p637: منع البيع بدون حصة مفتوحة (إعداد المطعم)
   const [selTable, setSelTable] = useState(null);
   const [cart, setCart] = useState([]); // {key, product_id, name, price, qty, mods}
   const [search, setSearch] = useState('');
@@ -117,6 +118,7 @@ export default function RestaurantPOSPage() {
   const [typeFee, setTypeFee] = useState('');
   const [editingOrder, setEditingOrder] = useState(null); // طلب مُستدعى للتعديل في السلة
   const [sess, setSess] = useState(null);
+  const [sessStats, setSessStats] = useState(null);  // p637: إحصائيات الحصة المفتوحة
   const [sessOpen, setSessOpen] = useState(false);
   const [sessCash, setSessCash] = useState('');
   const [sessNotes, setSessNotes] = useState('');
@@ -275,20 +277,28 @@ export default function RestaurantPOSPage() {
         apiClient.get('/restaurant/settings/orders').catch(() => ({ data: {} })),
         apiClient.get('/restaurant/family-sales').catch(() => ({ data: { families: [] } })),
         apiClient.get('/products?limit=1000&kind=ingredient').catch(() => ({ data: [] })),  // p602: أسماء المكوّنات لترجمة الإضافات
-        apiClient.get('/daily-sessions/current').catch(() => ({ data: null })),  // p636
+        apiClient.get('/daily-sessions/current').catch(() => ({ __err: true })),  // p636+p637
       ]);
       // p636: عدّادات الأصناف السريعة تتبع الحصة المفتوحة — تُصفَّر عند غلقها وتبدأ من صفر مع الجديدة
-      const _so = sc.data || null;
-      const tp = (_so && _so.opened_at)
-        ? await apiClient.get('/restaurant/top-sellers?since=' + encodeURIComponent(_so.opened_at)).catch(() => ({ data: { top: [] } }))
-        : { data: { top: [] } };
+      // p637: مزامنة حالة الحصة مع مؤقّت الجلب — يُعتمد عليها في منع البيع بدون حصة
+      let tp = null;
+      if (!sc.__err) {
+        const _so = sc.data || null;
+        setSess(_so);
+        tp = (_so && _so.opened_at)
+          ? await apiClient.get('/restaurant/top-sellers?since=' + encodeURIComponent(_so.opened_at)).catch(() => null)
+          : { data: { top: [] } };
+      }
       setTables(t.data || []);
       setOrders((o.data || []).filter(x => !['served', 'cancelled'].includes(x.status)));
       setProducts(((p.data && p.data.items) || p.data || []).filter(x => Number(x.retail_price) > 0 && x.is_active !== false));
-      const _tp = tp.data?.top || [];
-      setTopIds(_tp.map(x => x.product_id));
-      const _tq = {}; _tp.forEach(x => { _tq[x.product_id] = x.qty; }); setTopQty(_tq);
+      if (tp) {  // p637: خطأ الشبكة يُبقي العدّادات السابقة
+        const _tp = tp.data?.top || [];
+        setTopIds(_tp.map(x => x.product_id));
+        const _tq = {}; _tp.forEach(x => { _tq[x.product_id] = x.qty; }); setTopQty(_tq);
+      }
       setPayMode(pm.data?.payment_mode || 'postpaid');
+      setReqSess(!!(pm.data && pm.data.require_open_session));  // p637
       setFamStats(fs.data?.families || []);
       setIngredients(((ig.data && ig.data.items) || ig.data || []));  // p602
     } catch (_e) { /* صامت */ }
@@ -517,6 +527,11 @@ export default function RestaurantPOSPage() {
 
   const sendToKitchen = async () => {
     if (!cart.length || sending) return;
+    if (reqSess && !sess) {  // p637: منع البيع بدون حصة مفتوحة
+      toast.error(isAr ? 'حصة العمل مغلقة — افتح الحصة أولًا قبل البيع' : "Ouvrez la session de travail d'abord");
+      setSessOpen(true);
+      return;
+    }
     if (mode === 'tables' && !selTable) { toast.error(isAr ? 'اختر طاولة أولًا' : 'Choisissez une table'); return; }
     setSending(true);
     try {
@@ -595,6 +610,11 @@ export default function RestaurantPOSPage() {
   // p624: إرسال طلب توصيل — يولّد طلب مطبخ مرافقًا (source=delivery) في الخادم
   const sendDelivery = async () => {
     if (!cart.length || sending) return;
+    if (reqSess && !sess) {  // p637: منع البيع بدون حصة مفتوحة
+      toast.error(isAr ? 'حصة العمل مغلقة — افتح الحصة أولًا قبل البيع' : "Ouvrez la session de travail d'abord");
+      setSessOpen(true);
+      return;
+    }
     if (!delivName.trim()) { toast.error(isAr ? 'اسم الزبون مطلوب' : 'Nom du client requis'); return; }
     setSending(true);
     try {
@@ -697,6 +717,17 @@ export default function RestaurantPOSPage() {
     catch (_e) { /* صامت */ }
   }, []);
   useEffect(() => { fetchSess(); }, [fetchSess]);
+
+  // p637: إحصائيات الحصة — تُجلب عند فتح حوار الحصة وتوجد حصة مفتوحة
+  useEffect(() => {
+    if (sessOpen && sess?.id) {
+      apiClient.get('/daily-sessions/session-stats')
+        .then(r => setSessStats(r.data || null))
+        .catch(() => setSessStats(null));
+    } else {
+      setSessStats(null);
+    }
+  }, [sessOpen, sess?.id]);  // eslint-disable-line react-hooks/exhaustive-deps
 
   const openSession = async () => {
     const oc = Number(String(sessCash).replace(',', '.'));
@@ -1211,18 +1242,18 @@ export default function RestaurantPOSPage() {
             ))}
           </div>
         )}
-        <div className="flex gap-2 overflow-x-auto pb-1" data-testid="resto-families">
+        <div className="flex flex-wrap gap-1.5 pb-1" data-testid="resto-families">  {/* p637: كل العائلات ظاهرة بلا سحب — التفاف على سطرين بأزرار أصغر */}
           <button onClick={() => setFam('')} data-testid="resto-fam-all"
-            className={`shrink-0 px-3 py-1.5 rounded-full text-sm font-extrabold border-2 ${!fam ? 'bg-primary text-primary-foreground border-primary' : 'border-slate-400'}`}>
+            className={`px-2.5 py-1 rounded-full text-xs font-extrabold border-2 ${!fam ? 'bg-primary text-primary-foreground border-primary' : 'border-slate-400'}`}>
             {isAr ? 'الكل' : 'Tout'}
           </button>
           {families.map(f => (
             <button key={f} onClick={() => setFam(fam === f ? '' : f)} data-testid={`resto-fam-${f}`}
               style={fam === f ? {} : { borderColor: famColor(f), color: famColor(f) }}  // p625: لون مميز لكل عائلة
-              className={`shrink-0 flex items-center gap-2 px-3 py-1.5 rounded-full text-sm font-extrabold border-2 ${fam === f ? 'bg-primary text-primary-foreground border-primary' : ''}`}>
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-extrabold border-2 ${fam === f ? 'bg-primary text-primary-foreground border-primary' : ''}`}>
               {familyImgs[f]
-                ? <img src={familyImgs[f]} alt="" className="h-7 w-7 rounded-full object-cover border" loading="lazy" />
-                : <span className="h-4 w-4 rounded-full inline-block shrink-0" style={{ background: famColor(f) }} />}  {/* p625: نقطة ملونة عند غياب الصورة */}
+                ? <img src={familyImgs[f]} alt="" className="h-5 w-5 rounded-full object-cover border" loading="lazy" />
+                : <span className="h-3 w-3 rounded-full inline-block shrink-0" style={{ background: famColor(f) }} />}  {/* p625: نقطة ملونة عند غياب الصورة */}
               {(isAr && familyAr[f]) ? familyAr[f] : f}
             </button>
           ))}
@@ -1281,6 +1312,12 @@ export default function RestaurantPOSPage() {
               <h2 className="font-bold text-sm flex items-center gap-1.5"><ReceiptText className="h-4 w-4" />{isAr ? 'الطلب الحالي' : 'Commande'}</h2>
               {cart.length > 0 && <span className="text-xs font-bold text-primary" dir="ltr">{count} · {fmt(total)} {isAr ? 'دج' : 'DA'}</span>}
             </div>
+            {reqSess && !sess && (
+              <button onClick={() => { fetchSess(); setSessCash(''); setSessOpen(true); }} data-testid="resto-no-session-banner"
+                className="w-full rounded-lg border-2 border-amber-500/60 bg-amber-50 dark:bg-amber-950/40 px-3 py-2 text-center text-xs font-black text-amber-700 dark:text-amber-400">
+                {isAr ? 'حصة العمل مغلقة — لا يمكن البيع · اضغط هنا لفتح حصة' : 'Session fermee — vente bloquee'}
+              </button>
+            )}
             {cart.length === 0 ? (
               <p className="text-center text-muted-foreground text-sm py-8" data-testid="resto-cart-empty">{isAr ? 'اختر الأصناف من الشبكة — ستظهر هنا' : 'Selectionnez des articles'}</p>
             ) : renderCartBody('max-h-[46vh]')}
@@ -1630,7 +1667,7 @@ export default function RestaurantPOSPage() {
 
         {/* p633: حوار حصة العمل — فتح وغلق في أي وقت */}
         <Dialog open={sessOpen} onOpenChange={setSessOpen}>
-          <DialogContent dir="rtl" className="max-w-sm" data-testid="session-dialog">
+          <DialogContent dir="rtl" className="max-w-sm max-h-[90vh] overflow-y-auto" data-testid="session-dialog">
             <DialogHeader>
               <DialogTitle className="flex items-center gap-2"><Clock className="h-5 w-5" />{isAr ? 'حصة العمل' : 'Session de travail'}</DialogTitle>
             </DialogHeader>
@@ -1641,6 +1678,56 @@ export default function RestaurantPOSPage() {
                   <div className="text-lg font-black text-emerald-700" dir="ltr">{hhmm(sess.opened_at)} · {new Date(sess.opened_at).toLocaleDateString('fr-DZ')}</div>
                   <div className="text-xs text-muted-foreground mt-1">{isAr ? 'رصيد الافتتاح' : 'Fond d ouverture'}: <b dir="ltr">{fmt(sess.opening_cash)} {isAr ? 'دج' : 'DA'}</b></div>
                 </div>
+                {/* p637: إحصائيات الحصة المفتوحة — مبيعات + عائلات + تكاليف + أجور + فائدة */}
+                {sessStats && (
+                  <div className="rounded-xl border p-2.5 space-y-2" data-testid="session-stats">
+                    <div className="grid grid-cols-3 gap-1.5 text-center">
+                      <div className="rounded-lg bg-muted/60 p-1.5">
+                        <div className="text-[10px] text-muted-foreground font-bold">{isAr ? 'مبيعات الحصة' : 'Ventes'}</div>
+                        <div className="font-black text-sm" dir="ltr">{fmt(sessStats.total_sales)}</div>
+                        <div className="text-[10px] text-muted-foreground" dir="ltr">×{sessStats.sales_count}</div>
+                      </div>
+                      <div className="rounded-lg bg-muted/60 p-1.5">
+                        <div className="text-[10px] text-muted-foreground font-bold">{isAr ? 'محصّل كاش' : 'Cash'}</div>
+                        <div className="font-black text-sm text-emerald-700" dir="ltr">{fmt(sessStats.cash_sales)}</div>
+                      </div>
+                      <div className="rounded-lg bg-muted/60 p-1.5">
+                        <div className="text-[10px] text-muted-foreground font-bold">{isAr ? 'آجل' : 'Credit'}</div>
+                        <div className="font-black text-sm text-amber-700" dir="ltr">{fmt(sessStats.credit_sales)}</div>
+                      </div>
+                    </div>
+                    {(sessStats.families || []).length > 0 && (
+                      <div className="space-y-0.5" data-testid="session-families">
+                        <div className="text-[11px] font-bold text-muted-foreground">{isAr ? 'المبيعات حسب العائلة' : 'Ventes par famille'}</div>
+                        {sessStats.families.map(f => (
+                          <div key={f.family} className="flex items-center justify-between gap-2 text-xs border-b border-dashed pb-0.5">
+                            <span className="font-bold flex-1">{isAr ? (f.family_ar || f.family) : f.family}</span>
+                            <span dir="ltr" className="text-muted-foreground">×{fmt(f.qty)}</span>
+                            <b dir="ltr">{fmt(f.amount)}</b>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="space-y-0.5 text-xs" data-testid="session-costs">
+                      <div className="text-[11px] font-bold text-muted-foreground">{isAr ? 'التكاليف' : 'Couts'}</div>
+                      <div className="flex justify-between"><span>{isAr ? 'تكلفة البضاعة المباعة' : 'Cout marchandises'}</span><b dir="ltr">{fmt(sessStats.cogs)}</b></div>
+                      <div className="flex justify-between"><span>{isAr ? 'المصاريف' : 'Depenses'}</span><b dir="ltr">{fmt(sessStats.expenses_total)}</b></div>
+                      {(sessStats.expenses_by_category || []).map(c => (
+                        <div key={c.category} className="flex justify-between pr-3 text-muted-foreground"><span>· {c.category}</span><span dir="ltr">{fmt(c.amount)}</span></div>
+                      ))}
+                      <div className="flex justify-between"><span>{isAr ? 'أجور العمال اليومية' : 'Salaires journaliers'}</span><b dir="ltr">{fmt(sessStats.wages)}</b></div>
+                      {(sessStats.wages_workers || []).map(w => (
+                        <div key={w.worker_id} className="flex justify-between pr-3 text-muted-foreground"><span>· {w.name}</span><span dir="ltr">{fmt(w.amount)}</span></div>
+                      ))}
+                      {Number(sessStats.purchases_paid) > 0 && (
+                        <div className="flex justify-between"><span>{isAr ? 'مشتريات مدفوعة' : 'Achats payes'}</span><b dir="ltr">{fmt(sessStats.purchases_paid)}</b></div>
+                      )}
+                    </div>
+                    <div className={`rounded-lg p-2 text-center font-black ${Number(sessStats.profit) >= 0 ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' : 'bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300'}`} data-testid="session-profit">
+                      {isAr ? 'الفائدة (الصافي)' : 'Benefice net'}: <span dir="ltr">{fmt(sessStats.profit)} {isAr ? 'دج' : 'DA'}</span>
+                    </div>
+                  </div>
+                )}
                 <Input value={sessCash} onChange={e => setSessCash(e.target.value.replace(/[^0-9.]/g, ''))}
                   placeholder={isAr ? 'المبلغ الفعلي المعدود عند الغلق (دج)' : 'Montant compte'} inputMode="decimal" dir="ltr" className="text-center font-bold h-12 text-lg" data-testid="session-closing-cash" />
                 <Input value={sessNotes} onChange={e => setSessNotes(e.target.value)}
