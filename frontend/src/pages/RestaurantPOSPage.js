@@ -268,15 +268,20 @@ export default function RestaurantPOSPage() {
 
   const fetchAll = useCallback(async () => {
     try {
-      const [t, o, p, tp, pm, fs, ig] = await Promise.all([
+      const [t, o, p, pm, fs, ig, sc] = await Promise.all([
         apiClient.get('/restaurant/tables'),
         apiClient.get('/restaurant/kitchen-orders?all=1'),
         apiClient.get('/products?limit=1000'),
-        apiClient.get('/restaurant/top-sellers').catch(() => ({ data: { top: [] } })),
         apiClient.get('/restaurant/settings/orders').catch(() => ({ data: {} })),
         apiClient.get('/restaurant/family-sales').catch(() => ({ data: { families: [] } })),
         apiClient.get('/products?limit=1000&kind=ingredient').catch(() => ({ data: [] })),  // p602: أسماء المكوّنات لترجمة الإضافات
+        apiClient.get('/daily-sessions/current').catch(() => ({ data: null })),  // p636
       ]);
+      // p636: عدّادات الأصناف السريعة تتبع الحصة المفتوحة — تُصفَّر عند غلقها وتبدأ من صفر مع الجديدة
+      const _so = sc.data || null;
+      const tp = (_so && _so.opened_at)
+        ? await apiClient.get('/restaurant/top-sellers?since=' + encodeURIComponent(_so.opened_at)).catch(() => ({ data: { top: [] } }))
+        : { data: { top: [] } };
       setTables(t.data || []);
       setOrders((o.data || []).filter(x => !['served', 'cancelled'].includes(x.status)));
       setProducts(((p.data && p.data.items) || p.data || []).filter(x => Number(x.retail_price) > 0 && x.is_active !== false));
@@ -701,7 +706,7 @@ export default function RestaurantPOSPage() {
       await apiClient.post('/daily-sessions', { opening_cash: oc, opened_at: new Date().toISOString(), status: 'open' });
       toast.success(isAr ? 'فُتحت حصة العمل' : 'Session ouverte');
       setSessOpen(false); setSessCash('');
-      fetchSess();
+      fetchSess(); fetchAll();  // p636: تحديث عدّادات الأصناف السريعة فور فتح الحصة
     } catch (e) { toast.error(errText(e)); }
     finally { setSessBusy(false); }
   };
@@ -717,7 +722,7 @@ export default function RestaurantPOSPage() {
       });
       toast.success(isAr ? 'أُغلقت حصة العمل' : 'Session cloturee');
       setSessOpen(false); setSessCash(''); setSessNotes(''); setSessTransfer(true);
-      fetchSess();
+      fetchSess(); fetchAll();  // p636: تصفير عدّادات الأصناف السريعة فور غلق الحصة
     } catch (e) { toast.error(errText(e)); }
     finally { setSessBusy(false); }
   };

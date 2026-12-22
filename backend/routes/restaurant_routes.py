@@ -6524,14 +6524,24 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
 
     # ---------- p339: الأكثر مبيعًا — ترتيب شبكة POS المطاعم ----------
     @router.get("/top-sellers")
-    async def top_sellers(days: int = 30, user: dict = Depends(get_current_user)):
-        since = _now() - timedelta(days=max(1, min(int(days), 365)))
-        s_iso = since.isoformat()  # p591: created_at مخزّن نص ISO في كثير من السجلات — التطابق بكائن datetime وحده كان يرجع صفرًا
+    async def top_sellers(days: int = 30, since: Optional[str] = None, user: dict = Depends(get_current_user)):
+        # p636: since = بداية الحصة المفتوحة — عدّادات الأصناف السريعة تبدأ من صفر مع كل حصة جديدة
+        if since:
+            try:
+                since_dt = datetime.fromisoformat(str(since).replace("Z", "+00:00"))
+                if since_dt.tzinfo is None:
+                    since_dt = since_dt.replace(tzinfo=timezone.utc)
+                since_dt = since_dt.astimezone(timezone.utc)
+            except (ValueError, AttributeError, TypeError):
+                raise HTTPException(status_code=422, detail="تاريخ غير صالح في since")
+        else:
+            since_dt = _now() - timedelta(days=max(1, min(int(days), 365)))
+        s_iso = since_dt.isoformat()  # p591: created_at مخزّن نص ISO في كثير من السجلات — التطابق بكائن datetime وحده كان يرجع صفرًا
         pipeline = [
             {
                 "$match": {
                     "$or": [
-                        {"created_at": {"$gte": since}},
+                        {"created_at": {"$gte": since_dt}},
                         {"created_at": {"$gte": s_iso}},
                     ],
                     "status": {"$nin": ["cancelled", "scheduled"]},
