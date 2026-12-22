@@ -682,7 +682,8 @@ export default function RestaurantPOSPage() {
     pending_payment: { label: isAr ? 'بانتظار الدفع' : 'Attente paiement', cls: 'bg-orange-500' },
     cancelled: { label: isAr ? 'ملغى' : 'Annulee', cls: 'bg-slate-500' },
   }[s] || { label: s, cls: 'bg-slate-500' });
-  const isEditableOrder = (o) => ['pending', 'preparing', 'pending_payment'].includes(o.status) && o.payment_status !== 'paid' && !o.sale_id;
+  // p634: كل الطلبات النشطة قابلة للتعديل — المدفوع منها تُعكس فاتورته وتُصحح تلقائيًا في الخادم
+  const isEditableOrder = (o) => ['pending', 'preparing', 'pending_payment'].includes(o.status);
   const hhmm = (v) => { try { const d = new Date(v); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); } catch (_e) { return ''; } };
 
   // ─── p633: حصة العمل — فتح وغلق في أي وقت ───
@@ -1561,17 +1562,24 @@ export default function RestaurantPOSPage() {
                       {(o.items || []).map(it => `${it.product_name} ×${it.quantity}`).join(' · ')}
                     </div>
                     {editable ? (
-                      <div className="flex gap-2">
-                        <Button size="sm" variant="default" className="flex-1 min-h-[40px]" onClick={() => recallOrder(o)} data-testid={`today-recall-${o.id}`}>
-                          <Pencil className="h-3.5 w-3.5 ml-1" />{isAr ? 'استدعاء للتعديل' : 'Rappeler'}
-                        </Button>
-                        <Button size="sm" variant="outline" className="flex-1 min-h-[40px]" data-testid={`today-type-${o.id}`}
-                          onClick={() => { setTypeFor(typeFor?.id === o.id ? null : o); setTypeTable(''); setTypeName(''); setTypePhone(''); setTypeFee(''); }}>
-                          <ArrowLeftRight className="h-3.5 w-3.5 ml-1" />{isAr ? 'تحويل النوع' : 'Convertir'}
-                        </Button>
-                      </div>
+                      <>
+                        <div className="flex gap-2">
+                          <Button size="sm" variant="default" className="flex-1 min-h-[40px]" onClick={() => recallOrder(o)} data-testid={`today-recall-${o.id}`}>
+                            <Pencil className="h-3.5 w-3.5 ml-1" />{isAr ? 'استدعاء للتعديل' : 'Rappeler'}
+                          </Button>
+                          <Button size="sm" variant="outline" className="flex-1 min-h-[40px]" data-testid={`today-type-${o.id}`}
+                            onClick={() => { setTypeFor(typeFor?.id === o.id ? null : o); setTypeTable(''); setTypeName(''); setTypePhone(''); setTypeFee(''); }}>
+                            <ArrowLeftRight className="h-3.5 w-3.5 ml-1" />{isAr ? 'تحويل النوع' : 'Convertir'}
+                          </Button>
+                        </div>
+                        {o.payment_status === 'paid' && (
+                          <p className="text-[11px] font-bold text-amber-700 text-center" data-testid={`today-paid-hint-${o.id}`}>
+                            {isAr ? 'مدفوع — التعديل يعكس الفاتورة ويصححها والمخزون تلقائيًا' : 'Paye — la facture est corrigee automatiquement'}
+                          </p>
+                        )}
+                      </>
                     ) : (
-                      <p className="text-[11px] text-muted-foreground text-center">{isAr ? 'لا يقبل التعديل (مدفوع أو منتهٍ)' : 'Non modifiable'}</p>
+                      <p className="text-[11px] text-muted-foreground text-center">{isAr ? 'لا يقبل التعديل (منتهٍ)' : 'Non modifiable'}</p>
                     )}
                     {typeFor?.id === o.id && editable && (
                       <div className="rounded-lg border-2 border-primary/40 bg-primary/5 p-2.5 space-y-2" data-testid={`today-type-editor-${o.id}`}>

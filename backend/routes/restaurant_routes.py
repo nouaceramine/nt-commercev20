@@ -1032,32 +1032,137 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         return _order_out(updated)
 
     # ---------- p633: طلبات اليوم — تعديل الأصناف وتحويل النوع (طاولة/سريع/توصيل) ----------
-    def _editable_order(o):
-        return (
-            o
-            and o.get("status") in ("pending", "preparing", "pending_payment")
-            and o.get("payment_status") != "paid"
-            and not o.get("sale_id")
-        )
+    def _active_order(o):
+        return o and o.get("status") in ("pending", "preparing", "pending_payment")
 
     @router.put("/kitchen-orders/{order_id}/items")
     async def replace_order_items(
         order_id: str, data: KitchenOrderCreate, user: dict = Depends(get_current_user)
     ):
         # p633: استدعاء الطلب لسلة الـ POS وتعديل أصنافه ثم إعادة إرساله لنفس الطلب
+        # p634: الطلبات المدفوعة تقبل التعديل أيضًا — تُعكس فاتورتها وتُنشأ مصححة
         o = await _orders().find_one({"id": order_id})
         if not o:
             raise HTTPException(status_code=404, detail="الطلب غير موجود")
-        if not _editable_order(o):
-            raise HTTPException(status_code=400, detail="لا يمكن تعديل طلب منتهٍ أو مدفوع")
+        if not _active_order(o):
+            raise HTTPException(status_code=400, detail="لا يمكن تعديل طلب منتهٍ")
         if not data.items:
             raise HTTPException(status_code=400, detail="لا توجد عناصر في الطلب")
         items = [it.model_dump() for it in data.items]
+        paid_payments = [p for p in (o.get("payments") or []) if p.get("sale_id")]
+        if o.get("sale_id") and len(paid_payments) != 1:
+            raise HTTPException(
+                status_code=400,
+                detail="طلب مدفوع على دفعات متعددة — لا يمكن تعديله",
+            )
+        # p634: طلب مدفوع — كل الفحوص والحسابات قبل أي كتابة، حتى لا يبقى
+        # الطلب بأصناف جديدة وفاتورة قديمة إن فشل أحد الحراسات
+        sale_ctx = None
+        if paid_payments:
+            old_pay = paid_payments[0]
+            old_sale_id = old_pay.get("sale_id")
+            old_paid = round(float(old_pay.get("amount") or 0), 2)
+            old_sale = await db.sales.find_one({"id": old_sale_id}, {"_id": 0})
+            if not old_sale:
+                raise HTTPException(
+                    status_code=400, detail="فاتورة الدفع الأصلية غير موجودة"
+                )
+            # منتج محذوف من المخزون كان يمنع الدفع — نفس الحارس قبل العكس
+            for i in items:
+                pid = i.get("product_id")
+                if pid and not await db.products.find_one({"id": pid}):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="منتج في الطلب لم يعد موجودًا في المخزون",
+                    )
+            disc_amt = float((o.get("discount") or {}).get("amount") or 0)
+            new_subtotal = round(
+                sum(
+                    float(i.get("quantity") or 0) * float(i.get("unit_price") or 0)
+                    for i in items
+                ),
+                2,
+            )
+            new_discount = round(min(disc_amt, new_subtotal), 2)
+            new_total = round(new_subtotal - new_discount, 2)
+            new_paid = round(min(old_paid, new_total), 2)
+            sale_ctx = {
+                "old_sale_id": old_sale_id,
+                "old_sale": old_sale,
+                "old_method": old_pay.get("method"),
+                "subtotal": new_subtotal,
+                "discount": new_discount,
+                "total": new_total,
+                "paid": new_paid,
+            }
         _set = {"items": items, "updated_at": _now()}
         if o.get("status") != "pending_payment":
             _set["status"] = "pending"  # يعود للمطبخ ليرى النسخة المعدّلة
         await _orders().update_one({"id": order_id}, {"$set": _set})
         updated = await _orders().find_one({"id": order_id})
+        # p634: عكس الفاتورة القديمة بالكامل (مخزون+صندوق+محاسبة) وإنشاء
+        # فاتورة مصححة بالأصناف الجديدة؛ الفارق يبقى متبقيًا على الفاتورة
+        if sale_ctx:
+            from models.schemas import SaleCreate
+            from services.application.sales_service import (
+                create_sale_op,
+                delete_sale_op,
+            )
+
+            sitems = [
+                {
+                    "product_id": i.get("product_id"),
+                    "product_name": i.get("product_name") or "",  # p634: مطلوب في SaleItem
+                    "quantity": i.get("quantity"),
+                    "unit_price": i.get("unit_price"),
+                    "price": i.get("unit_price"),
+                    "total": round(
+                        float(i.get("quantity") or 0)
+                        * float(i.get("unit_price") or 0),
+                        2,
+                    ),
+                    "note": i.get("note") or "",
+                    "modifiers": i.get("modifiers"),
+                    "removed_ingredients": i.get("removed_ingredients"),
+                }
+                for i in items
+            ]
+            await delete_sale_op(
+                db,
+                sale_ctx["old_sale_id"],
+                f"تعديل الطلب {o.get('code')} من طلبات اليوم",
+                user,
+            )
+            s = SaleCreate(
+                customer_id=(sale_ctx["old_sale"] or {}).get("customer_id"),
+                items=sitems,
+                subtotal=sale_ctx["subtotal"],
+                discount=sale_ctx["discount"],
+                total=sale_ctx["total"],
+                paid_amount=sale_ctx["paid"],
+                payment_method=(
+                    "cash" if sale_ctx["old_method"] == "cash" else "bank"
+                ),
+                payment_type="cash",
+                notes=f"طلب مطعم {o.get('code', '')} ({o.get('table_name') or 'سفري'}) — معدّل",
+            )
+            sale = await create_sale_op(db, s, user)
+            await _orders().update_one(
+                {"id": order_id},
+                {
+                    "$set": {
+                        "sale_id": sale["id"],
+                        "sale_ids": [sale["id"]],
+                        "payments.0.sale_id": sale["id"],
+                        "payments.0.invoice_number": sale.get("invoice_number"),
+                        "payment_status": (
+                            "paid"
+                            if sale_ctx["paid"] >= sale_ctx["total"] - 1e-9
+                            else "partial"
+                        ),
+                    }
+                },
+            )
         # مزامنة طلب التوصيل المرافق إن وُجد (الأصناف والمجموع)
         if o.get("source") == "delivery":
             dlv = await _delivery().find_one({"kitchen_order_id": order_id})
@@ -1102,12 +1207,12 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
     async def change_order_type(
         order_id: str, data: OrderTypeChange, user: dict = Depends(get_current_user)
     ):
-        # p633: تحويل طلب نشط بين طاولة / سريع / توصيل
+        # p633: تحويل طلب نشط بين طاولة / سريع / توصيل — p634: المدفوع يقبل التحويل أيضًا
         o = await _orders().find_one({"id": order_id})
         if not o:
             raise HTTPException(status_code=404, detail="الطلب غير موجود")
-        if not _editable_order(o):
-            raise HTTPException(status_code=400, detail="لا يمكن تحويل طلب منتهٍ أو مدفوع")
+        if not _active_order(o):
+            raise HTTPException(status_code=400, detail="لا يمكن تحويل طلب منتهٍ")
         if data.type not in ("tables", "fast", "delivery"):
             raise HTTPException(status_code=422, detail="نوع غير معروف")
 
@@ -1218,7 +1323,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 "kitchen_order_id": order_id,
                 "kitchen_code": o.get("code"),
                 "sale_id": None,
-                "payment_collected": False,
+                "payment_collected": o.get("payment_status") == "paid",  # p634
                 "created_by": user.get("username") or user.get("email"),
                 "created_at": _now(),
                 "updated_at": _now(),
