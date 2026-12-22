@@ -694,6 +694,8 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         status: Optional[str] = None,
         all: bool = False,
         search: Optional[str] = None,
+        since: Optional[str] = None,  # p633: طلبات فترة محددة (ISO — يُطبَّع لـ UTC)
+        until: Optional[str] = None,
         user: dict = Depends(get_current_user),
     ):
         # p337: الطلبيات المجدولة التي حان موعدها تدخل المطبخ تلقائيًا
@@ -729,7 +731,21 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 {"customer_name": rx},
                 {"customer_phone": rx},
             ]
-        cursor = _orders().find(q).sort("created_at", -1).limit(200)
+        # p633: نافذة تاريخ اختيارية (طلبات اليوم في POS) — created_at مخزَّن datetime
+        def _parse_when(raw, label):
+            try:
+                dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.astimezone(timezone.utc)
+            except (ValueError, AttributeError, TypeError):
+                raise HTTPException(status_code=422, detail=f"تاريخ غير صالح في {label}")
+
+        if since:
+            q.setdefault("created_at", {})["$gte"] = _parse_when(since, "since")
+        if until:
+            q.setdefault("created_at", {})["$lte"] = _parse_when(until, "until")
+        cursor = _orders().find(q).sort("created_at", -1).limit(500 if (since or until) else 200)
         return [_order_out(o) async for o in cursor]
 
     @router.post("/kitchen-orders")
@@ -1011,6 +1027,215 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 }
             },
         )
+        updated = await _orders().find_one({"id": order_id})
+        await _publish("kitchen_order.updated", updated, user)
+        return _order_out(updated)
+
+    # ---------- p633: طلبات اليوم — تعديل الأصناف وتحويل النوع (طاولة/سريع/توصيل) ----------
+    def _editable_order(o):
+        return (
+            o
+            and o.get("status") in ("pending", "preparing", "pending_payment")
+            and o.get("payment_status") != "paid"
+            and not o.get("sale_id")
+        )
+
+    @router.put("/kitchen-orders/{order_id}/items")
+    async def replace_order_items(
+        order_id: str, data: KitchenOrderCreate, user: dict = Depends(get_current_user)
+    ):
+        # p633: استدعاء الطلب لسلة الـ POS وتعديل أصنافه ثم إعادة إرساله لنفس الطلب
+        o = await _orders().find_one({"id": order_id})
+        if not o:
+            raise HTTPException(status_code=404, detail="الطلب غير موجود")
+        if not _editable_order(o):
+            raise HTTPException(status_code=400, detail="لا يمكن تعديل طلب منتهٍ أو مدفوع")
+        if not data.items:
+            raise HTTPException(status_code=400, detail="لا توجد عناصر في الطلب")
+        items = [it.model_dump() for it in data.items]
+        _set = {"items": items, "updated_at": _now()}
+        if o.get("status") != "pending_payment":
+            _set["status"] = "pending"  # يعود للمطبخ ليرى النسخة المعدّلة
+        await _orders().update_one({"id": order_id}, {"$set": _set})
+        updated = await _orders().find_one({"id": order_id})
+        # مزامنة طلب التوصيل المرافق إن وُجد (الأصناف والمجموع)
+        if o.get("source") == "delivery":
+            dlv = await _delivery().find_one({"kitchen_order_id": order_id})
+            if dlv:
+                subtotal = round(
+                    sum(
+                        float(i.get("quantity") or 0) * float(i.get("unit_price") or 0)
+                        for i in items
+                    ),
+                    2,
+                )
+                fee = float(dlv.get("delivery_fee") or 0)
+                await _delivery().update_one(
+                    {"id": dlv["id"]},
+                    {
+                        "$set": {
+                            "items": items,
+                            "subtotal": subtotal,
+                            "total": round(subtotal + fee, 2),
+                            "updated_at": _now(),
+                        }
+                    },
+                )
+        await _publish("kitchen_order.updated", updated, user)
+        try:  # إعادة طباعة التذكرة المعدّلة على طابعة المطبخ
+            from services.escpos import maybe_auto_fire_kitchen_ticket
+
+            asyncio.create_task(maybe_auto_fire_kitchen_ticket(db, updated))
+        except Exception:
+            pass
+        return _order_out(updated)
+
+    class OrderTypeChange(BaseModel):
+        type: str  # tables | fast | delivery
+        table_id: Optional[str] = None
+        customer_name: Optional[str] = None
+        customer_phone: Optional[str] = None
+        address: Optional[str] = None
+        delivery_fee: Optional[float] = 0
+
+    @router.put("/kitchen-orders/{order_id}/type")
+    async def change_order_type(
+        order_id: str, data: OrderTypeChange, user: dict = Depends(get_current_user)
+    ):
+        # p633: تحويل طلب نشط بين طاولة / سريع / توصيل
+        o = await _orders().find_one({"id": order_id})
+        if not o:
+            raise HTTPException(status_code=404, detail="الطلب غير موجود")
+        if not _editable_order(o):
+            raise HTTPException(status_code=400, detail="لا يمكن تحويل طلب منتهٍ أو مدفوع")
+        if data.type not in ("tables", "fast", "delivery"):
+            raise HTTPException(status_code=422, detail="نوع غير معروف")
+
+        async def _free_own_table():
+            tid = o.get("table_id")
+            if not tid:
+                return
+            await _tables().update_one(
+                {"id": tid, "active_order_id": order_id},
+                {
+                    "$set": {
+                        "status": "free",
+                        "active_order_id": None,
+                        "qr_token": secrets.token_hex(5),
+                    }
+                },
+            )
+
+        async def _cancel_linked_delivery(note):
+            dlv = await _delivery().find_one({"kitchen_order_id": order_id})
+            if dlv and dlv.get("status") not in ("delivered", "cancelled"):
+                prev = (dlv.get("notes") or "").strip()
+                await _delivery().update_one(
+                    {"id": dlv["id"]},
+                    {
+                        "$set": {
+                            "status": "cancelled",
+                            "notes": (prev + " — " + note) if prev else note,
+                            "updated_at": _now(),
+                        }
+                    },
+                )
+                await _publish(
+                    "delivery_order.updated",
+                    await _delivery().find_one({"id": dlv["id"]}),
+                    user,
+                )
+
+        _set = {"updated_at": _now()}
+        if data.type == "fast":
+            if not o.get("table_id") and o.get("source") != "delivery":
+                raise HTTPException(status_code=400, detail="الطلب سريع بالفعل")
+            await _free_own_table()
+            if o.get("source") == "delivery":
+                await _cancel_linked_delivery("حُوِّل إلى طلب سريع")
+            _set.update({"table_id": None, "table_name": None, "source": "pos"})
+
+        elif data.type == "tables":
+            if not data.table_id:
+                raise HTTPException(status_code=400, detail="اختر الطاولة")
+            if data.table_id == o.get("table_id"):
+                raise HTTPException(status_code=400, detail="الطلب على هذه الطاولة بالفعل")
+            target = await _tables().find_one({"id": data.table_id})
+            if not target:
+                raise HTTPException(status_code=404, detail="الطاولة غير موجودة")
+            if target.get("status") == "occupied":
+                raise HTTPException(status_code=400, detail="الطاولة مشغولة")
+            act = target.get("active_order_id")
+            if act and await _orders().find_one(
+                {"id": act, "status": {"$in": ["pending", "preparing", "pending_payment"]}}
+            ):
+                raise HTTPException(status_code=400, detail="الطاولة مشغولة")
+            await _free_own_table()
+            if o.get("source") == "delivery":
+                await _cancel_linked_delivery("حُوِّل إلى طلب طاولة")
+            await _tables().update_one(
+                {"id": target["id"]},
+                {"$set": {"status": "occupied", "active_order_id": order_id}},
+            )
+            _set.update(
+                {
+                    "table_id": target["id"],
+                    "table_name": target.get("name"),
+                    "source": "pos",
+                }
+            )
+
+        else:  # delivery
+            name = (data.customer_name or "").strip()
+            if not name:
+                raise HTTPException(status_code=400, detail="اسم الزبون مطلوب للتوصيل")
+            if o.get("source") == "delivery":
+                raise HTTPException(status_code=400, detail="الطلب توصيل بالفعل")
+            await _free_own_table()
+            items = o.get("items") or []
+            subtotal = round(
+                sum(
+                    float(i.get("quantity") or 0) * float(i.get("unit_price") or 0)
+                    for i in items
+                ),
+                2,
+            )
+            fee = max(0.0, float(data.delivery_fee or 0))
+            phone = _clean_phone(data.customer_phone)
+            doc = {
+                "id": f"dlv_{uuid.uuid4().hex[:12]}",
+                "code": await _delivery_code(),
+                "customer_name": name[:60],
+                "customer_phone": phone,
+                "address": (data.address or "").strip() or None,
+                "items": items,
+                "subtotal": subtotal,
+                "delivery_fee": round(fee, 2),
+                "total": round(subtotal + fee, 2),
+                "driver_name": None,
+                "notes": None,
+                "status": "pending",
+                "kitchen_order_id": order_id,
+                "kitchen_code": o.get("code"),
+                "sale_id": None,
+                "payment_collected": False,
+                "created_by": user.get("username") or user.get("email"),
+                "created_at": _now(),
+                "updated_at": _now(),
+                "delivered_at": None,
+            }
+            await _delivery().insert_one(doc)
+            await _publish("delivery_order.created", doc, user)
+            _set.update(
+                {
+                    "table_id": None,
+                    "table_name": f"توصيل — {name[:40]}",
+                    "customer_phone": phone,
+                    "source": "delivery",
+                }
+            )
+
+        await _orders().update_one({"id": order_id}, {"$set": _set})
         updated = await _orders().find_one({"id": order_id})
         await _publish("kitchen_order.updated", updated, user)
         return _order_out(updated)

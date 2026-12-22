@@ -10,7 +10,7 @@ import { Badge } from '../components/ui/badge';
 import { Input } from '../components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../components/ui/select';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '../components/ui/dialog';
-import { UtensilsCrossed, Plus, Minus, Send, Trash2, RefreshCw, Search, Banknote, Zap, Percent, ReceiptText, Flame, Wallet, TrendingUp, TrendingDown, Scale, Pencil, Truck, Monitor, Eraser, ShoppingCart, Users, ListPlus, SlidersHorizontal, Ban } from 'lucide-react';  // p625
+import { UtensilsCrossed, Plus, Minus, Send, Trash2, RefreshCw, Search, Banknote, Zap, Percent, ReceiptText, Flame, Wallet, TrendingUp, TrendingDown, Scale, Pencil, Truck, Monitor, Eraser, ShoppingCart, Users, ListPlus, SlidersHorizontal, Ban, ClipboardList, Clock, BarChart3, ArrowLeftRight } from 'lucide-react';  // p625+p633
 import { toast } from 'sonner';
 import { startRealtime, onEvent, stopRealtime } from '../lib/realtime';
 
@@ -106,6 +106,30 @@ export default function RestaurantPOSPage() {
   const [famStats, setFamStats] = useState([]);
   // p589: تعديل سطر موجود في الطلب (إضافات/حجم/سعر)
   const [editKey, setEditKey] = useState(null);
+  // p633: طلبات اليوم (استدعاء/تحويل) + حصة العمل + تقرير المبيعات
+  const [todayOpen, setTodayOpen] = useState(false);
+  const [todayOrders, setTodayOrders] = useState([]);
+  const [todayBusy, setTodayBusy] = useState(false);
+  const [typeFor, setTypeFor] = useState(null);   // الطلب المفتوح لتحويل نوعه
+  const [typeTable, setTypeTable] = useState('');
+  const [typeName, setTypeName] = useState('');
+  const [typePhone, setTypePhone] = useState('');
+  const [typeFee, setTypeFee] = useState('');
+  const [editingOrder, setEditingOrder] = useState(null); // طلب مُستدعى للتعديل في السلة
+  const [sess, setSess] = useState(null);
+  const [sessOpen, setSessOpen] = useState(false);
+  const [sessCash, setSessCash] = useState('');
+  const [sessNotes, setSessNotes] = useState('');
+  const [sessTransfer, setSessTransfer] = useState(true);
+  const [sessBusy, setSessBusy] = useState(false);
+  const [salesOpen, setSalesOpen] = useState(false);
+  const [salesRange, setSalesRange] = useState('today'); // today | week | month | custom
+  const [salesFrom, setSalesFrom] = useState('');
+  const [salesTo, setSalesTo] = useState('');
+  const [salesData, setSalesData] = useState(null);
+  const [salesBusy, setSalesBusy] = useState(false);
+  // p633: لحظة محلية بصيغة UTC المطابقة لتخزين المبيعات النصي (+00:00)
+  const srvISO = (d) => d.toISOString().slice(0, 19) + '+00:00';
 
   // p457: أفضل زبائن الصالة PDF (90 يومًا)
   const downloadTopCustPdf = async () => {
@@ -495,6 +519,7 @@ export default function RestaurantPOSPage() {
       toast.success((isAr ? 'أُرسل للمطبخ ' : 'Envoye ') + (r.data.code || ''));
       setCart([]);
       setCustPhone('');
+      setEditingOrder(null);  // p633
       fetchAll();
       return r.data;
     } catch (e) { toast.error(errText(e)); }
@@ -577,16 +602,157 @@ export default function RestaurantPOSPage() {
         items: payload().items,
       });
       toast.success((isAr ? 'سُجّل طلب التوصيل ' : 'Livraison enregistree ') + (r.data.code || ''));
-      setCart([]); setSelLine(null); setCustPhone('');
+      setCart([]); setSelLine(null); setCustPhone(''); setEditingOrder(null);  // p633
       setDelivOpen(false); setDelivName(''); setDelivPhone(''); setDelivAddress(''); setDelivFee('');
       fetchAll();
     } catch (e) { toast.error(errText(e)); }
     finally { setSending(false); }
   };
 
+  // ─── p633: طلبات اليوم — عرض + استدعاء للسلة + تحويل النوع ───
+  const fetchTodayOrders = useCallback(async () => {
+    setTodayBusy(true);
+    try {
+      const start = new Date(); start.setHours(0, 0, 0, 0);
+      const r = await apiClient.get('/restaurant/kitchen-orders?all=1&since=' + encodeURIComponent(srvISO(start)));
+      setTodayOrders(r.data || []);
+    } catch (_e) { /* صامت */ } finally { setTodayBusy(false); }
+  }, []);  // eslint-disable-line react-hooks/exhaustive-deps
+
+  // استدعاء طلب مرسل إلى سلة الطلب الحالي للتعديل على أصنافه
+  const recallOrder = (o) => {
+    const lines = (o.items || []).map(it => {
+      const mods = (it.modifiers || []).map(m => ({ group: m.group, option: m.option, price_delta: Number(m.price_delta) || 0, product_id: m.product_id || null, qty: m.qty || 1 }));
+      const removed = (it.removed_ingredients || []).map(x => ({ product_id: x.product_id, name: x.name }));
+      const delta = mods.reduce((a, m) => a + (Number(m.price_delta) || 0), 0);
+      const price = Number(it.unit_price) || 0;
+      const base = price - delta;
+      const pid = it.product_id || ('noid-' + Math.random().toString(36).slice(2, 8));
+      const key = pid + '|' + mods.map(m => m.option).join('+') + '|' + base + '|' + removed.map(x => x.product_id).sort().join('+');
+      return { key, product_id: it.product_id || null, name: it.product_name, price, qty: Number(it.quantity) || 1, mods, removed };
+    });
+    setCart(lines);
+    setSelLine(null);
+    setEditingOrder(o);
+    setTodayOpen(false);
+    toast.success(isAr ? `استُدعي ${o.code} — عدّل ثم اضغط «تحديث الطلب»` : `${o.code} rappelee`);
+  };
+
+  const updateOrderItems = async () => {
+    if (!editingOrder || sending) return;
+    if (!cart.length) { toast.error(isAr ? 'السلة فارغة — لا يمكن إفراغ الطلب' : 'Panier vide'); return; }
+    setSending(true);
+    try {
+      await apiClient.put(`/restaurant/kitchen-orders/${editingOrder.id}/items`, { items: payload().items });
+      toast.success(isAr ? `حُدّث الطلب ${editingOrder.code}` : 'Commande mise a jour');
+      setCart([]); setSelLine(null); setEditingOrder(null);
+      fetchAll();
+    } catch (e) { toast.error(errText(e)); }
+    finally { setSending(false); }
+  };
+
+  const changeType = async (kind) => {
+    if (!typeFor || todayBusy) return;
+    setTodayBusy(true);
+    try {
+      const body = { type: kind };
+      if (kind === 'tables') body.table_id = typeTable;
+      if (kind === 'delivery') {
+        body.customer_name = typeName.trim();
+        body.customer_phone = typePhone.trim() || null;
+        body.delivery_fee = Number(String(typeFee).replace(',', '.')) || 0;
+      }
+      await apiClient.put(`/restaurant/kitchen-orders/${typeFor.id}/type`, body);
+      toast.success(isAr ? 'حُوّل الطلب' : 'Commande convertie');
+      setTypeFor(null); setTypeTable(''); setTypeName(''); setTypePhone(''); setTypeFee('');
+      fetchTodayOrders(); fetchAll();
+    } catch (e) { toast.error(errText(e)); }
+    finally { setTodayBusy(false); }
+  };
+
+  const orderTypeInfo = (o) => o.table_id
+    ? { kind: 'tables', label: (isAr ? 'طاولة ' : 'Table ') + (o.table_name || ''), cls: 'bg-amber-500' }
+    : (o.source === 'delivery'
+      ? { kind: 'delivery', label: isAr ? 'توصيل' : 'Livraison', cls: 'bg-orange-600' }
+      : { kind: 'fast', label: isAr ? 'سريع' : 'Rapide', cls: 'bg-sky-600' });
+  const orderStatusInfo = (s) => ({
+    pending: { label: isAr ? 'قيد الانتظار' : 'En attente', cls: 'bg-amber-500' },
+    preparing: { label: isAr ? 'قيد التحضير' : 'En prep.', cls: 'bg-sky-500' },
+    served: { label: isAr ? 'مقدَّم' : 'Servie', cls: 'bg-emerald-600' },
+    pending_payment: { label: isAr ? 'بانتظار الدفع' : 'Attente paiement', cls: 'bg-orange-500' },
+    cancelled: { label: isAr ? 'ملغى' : 'Annulee', cls: 'bg-slate-500' },
+  }[s] || { label: s, cls: 'bg-slate-500' });
+  const isEditableOrder = (o) => ['pending', 'preparing', 'pending_payment'].includes(o.status) && o.payment_status !== 'paid' && !o.sale_id;
+  const hhmm = (v) => { try { const d = new Date(v); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); } catch (_e) { return ''; } };
+
+  // ─── p633: حصة العمل — فتح وغلق في أي وقت ───
+  const fetchSess = useCallback(async () => {
+    try { const r = await apiClient.get('/daily-sessions/current'); setSess(r.data || null); }
+    catch (_e) { /* صامت */ }
+  }, []);
+  useEffect(() => { fetchSess(); }, [fetchSess]);
+
+  const openSession = async () => {
+    const oc = Number(String(sessCash).replace(',', '.'));
+    if (isNaN(oc) || oc < 0) { toast.error(isAr ? 'مبلغ غير صالح' : 'Montant invalide'); return; }
+    setSessBusy(true);
+    try {
+      await apiClient.post('/daily-sessions', { opening_cash: oc, opened_at: new Date().toISOString(), status: 'open' });
+      toast.success(isAr ? 'فُتحت حصة العمل' : 'Session ouverte');
+      setSessOpen(false); setSessCash('');
+      fetchSess();
+    } catch (e) { toast.error(errText(e)); }
+    finally { setSessBusy(false); }
+  };
+
+  const closeSession = async () => {
+    const cc = Number(String(sessCash).replace(',', '.'));
+    if (isNaN(cc) || cc < 0) { toast.error(isAr ? 'مبلغ غير صالح' : 'Montant invalide'); return; }
+    setSessBusy(true);
+    try {
+      await apiClient.put(`/daily-sessions/${sess.id}/close`, {
+        closing_cash: cc, closed_at: new Date().toISOString(),
+        notes: sessNotes.trim(), status: 'closed', transfer_to_safe: sessTransfer,
+      });
+      toast.success(isAr ? 'أُغلقت حصة العمل' : 'Session cloturee');
+      setSessOpen(false); setSessCash(''); setSessNotes(''); setSessTransfer(true);
+      fetchSess();
+    } catch (e) { toast.error(errText(e)); }
+    finally { setSessBusy(false); }
+  };
+
+  // ─── p633: تقرير المبيعات — يومي / أسبوعي / شهري / مخصص بالتاريخ والوقت ───
+  const fetchSalesReport = useCallback(async (range, from, to) => {
+    setSalesBusy(true);
+    try {
+      let start, end = new Date();
+      if (range === 'today') { start = new Date(); start.setHours(0, 0, 0, 0); }
+      else if (range === 'week') { start = new Date(Date.now() - 6 * 86400000); start.setHours(0, 0, 0, 0); }
+      else if (range === 'month') { start = new Date(Date.now() - 29 * 86400000); start.setHours(0, 0, 0, 0); }
+      else { start = from ? new Date(from) : new Date(new Date().setHours(0, 0, 0, 0)); end = to ? new Date(to) : new Date(); }
+      const r = await apiClient.get(`/sales?start_date=${encodeURIComponent(srvISO(start))}&end_date=${encodeURIComponent(srvISO(end))}`);
+      const list = (r.data || []).filter(s => s.status !== 'returned');
+      const total = list.reduce((a, s) => a + (Number(s.total) || 0), 0);
+      const cash = list.filter(s => s.payment_method === 'cash').reduce((a, s) => a + (Number(s.paid_amount) || 0), 0);
+      const credit = list.reduce((a, s) => a + (Number(s.remaining) || 0), 0);
+      setSalesData({ list, total, cash, credit, count: list.length });
+    } catch (e) { toast.error(errText(e)); }
+    finally { setSalesBusy(false); }
+  }, []);  // eslint-disable-line react-hooks/exhaustive-deps
+
   // p588b: جسم سلة الطلب — مشترك بين شريط الموبايل السفلي ولوحة الديسكتوب اليسرى
   const renderCartBody = (listMaxH) => (
     <>
+      {/* p633: شريط وضع التعديل — السلة تحمل طلبًا مُستدعى من طلبات اليوم */}
+      {editingOrder && (
+        <div className="rounded-lg bg-amber-100 border-2 border-amber-500 text-amber-900 text-xs font-extrabold px-2 py-1.5 flex items-center justify-between mb-1" data-testid="resto-editing-banner">
+          <span>{isAr ? `تعديل الطلب ${editingOrder.code}` : `Modification ${editingOrder.code}`}</span>
+          <button className="font-black px-1.5 text-amber-700 hover:text-amber-900" data-testid="resto-editing-cancel"
+            onClick={() => { setEditingOrder(null); setCart([]); setSelLine(null); }}>
+            ✕ {isAr ? 'إلغاء' : 'Annuler'}
+          </button>
+        </div>
+      )}
       {/* p624: المجموع الكلي للطلب — شريط بارز أعلى السلة؛ p625: الضغط يفتح إعدادات شاشة الزبون */}
       <div role="button" tabIndex={0}
         onClick={() => setCdOpen(true)}
@@ -666,7 +832,12 @@ export default function RestaurantPOSPage() {
         inputMode="tel"
       />
       <div className="flex gap-2">
-        {mode === 'delivery' ? (
+        {editingOrder ? (
+          <Button className="w-full min-h-[52px] text-base bg-amber-600 hover:bg-amber-700 text-white" disabled={sending || !cart.length}
+            onClick={updateOrderItems} data-testid="resto-update-order">
+            <Send className="h-5 w-5 ml-1" />{isAr ? `تحديث الطلب ${editingOrder.code} — ${count} صنف — ${fmt(total)} دج` : `Maj ${editingOrder.code} — ${fmt(total)}`}
+          </Button>
+        ) : mode === 'delivery' ? (
           <Button className="w-full min-h-[52px] text-base bg-orange-600 hover:bg-orange-700 text-white" disabled={sending}
             onClick={() => setDelivOpen(true)} data-testid="resto-send-delivery">
             <Truck className="h-5 w-5 ml-1" />{isAr ? `إرسال طلب التوصيل — ${count} صنف — ${fmt(total)} دج` : `Livraison — ${fmt(total)}`}
@@ -731,6 +902,20 @@ export default function RestaurantPOSPage() {
             </div>
             <Button variant="outline" size="sm" className="min-h-[44px]" onClick={() => { setOpsOpen(true); fetchOps(); }} data-testid="pos-mobile-daily-ops-btn">
               <Wallet className="h-4 w-4" />
+            </Button>
+            {/* p633: طلبات اليوم + الحصة + المبيعات (موبايل) */}
+            <Button variant="outline" size="sm" className="min-h-[44px]" onClick={() => { setTodayOpen(true); fetchTodayOrders(); }} data-testid="pos-mobile-today-btn"
+              title={isAr ? 'طلبات اليوم' : 'Commandes'}>
+              <ClipboardList className="h-4 w-4" />
+            </Button>
+            <Button variant="outline" size="sm" className={`min-h-[44px] ${sess ? 'text-emerald-700 border-emerald-400' : ''}`} data-testid="pos-mobile-session-btn"
+              title={isAr ? 'حصة العمل' : 'Session'}
+              onClick={() => { fetchSess(); setSessCash(''); setSessNotes(''); setSessOpen(true); }}>
+              <Clock className="h-4 w-4" />
+            </Button>
+            <Button variant="outline" size="sm" className="min-h-[44px]" onClick={() => { setSalesOpen(true); fetchSalesReport(salesRange, salesFrom, salesTo); }} data-testid="pos-mobile-sales-btn"
+              title={isAr ? 'تقرير المبيعات' : 'Ventes'}>
+              <BarChart3 className="h-4 w-4" />
             </Button>
             <Button variant="outline" size="sm" className="min-h-[44px]" onClick={() => setExportOpen(!exportOpen)} data-testid="pos-export-menu-btn">
               {isAr ? 'تصدير ▾' : 'Export ▾'}
@@ -806,6 +991,18 @@ export default function RestaurantPOSPage() {
             <Button variant="outline" size="sm" className="min-h-[44px] font-bold" onClick={() => { setOpsOpen(true); fetchOps(); }} data-testid="resto-daily-ops-btn">
               <Wallet className="h-4 w-4 ml-1" />{isAr ? 'اليومية' : 'Journal'}
             </Button>
+            {/* p633: طلبات اليوم + حصة العمل + تقرير المبيعات */}
+            <Button variant="outline" size="sm" className="min-h-[44px] font-bold" onClick={() => { setTodayOpen(true); fetchTodayOrders(); }} data-testid="pos-today-orders-btn">
+              <ClipboardList className="h-4 w-4 ml-1" />{isAr ? 'طلبات اليوم' : 'Commandes'}
+            </Button>
+            <Button variant="outline" size="sm" data-testid="pos-session-btn"
+              className={`min-h-[44px] font-bold ${sess ? 'text-emerald-700 border-emerald-400 bg-emerald-50/60' : ''}`}
+              onClick={() => { fetchSess(); setSessCash(''); setSessNotes(''); setSessOpen(true); }}>
+              <Clock className="h-4 w-4 ml-1" />{sess ? (isAr ? 'الحصة مفتوحة' : 'Session ouverte') : (isAr ? 'فتح حصة' : 'Session')}
+            </Button>
+            <Button variant="outline" size="sm" className="min-h-[44px] font-bold" onClick={() => { setSalesOpen(true); fetchSalesReport(salesRange, salesFrom, salesTo); }} data-testid="pos-sales-report-btn">
+              <BarChart3 className="h-4 w-4 ml-1" />{isAr ? 'المبيعات' : 'Ventes'}
+            </Button>
             <Button variant="outline" size="sm" onClick={fetchAll} data-testid="resto-refresh"><RefreshCw className="h-4 w-4" /></Button>
             {/* p625: أزرار وصول سريع جديدة */}
             <Button variant="outline" size="sm" onClick={() => navigate('/extras-manager')} data-testid="pos-extras-btn"
@@ -825,7 +1022,7 @@ export default function RestaurantPOSPage() {
               onClick={() => {
                 if (!cart.length) { toast(isAr ? 'السلة فارغة أصلًا' : 'Panier deja vide'); return; }
                 if (window.confirm(isAr ? 'مسح كل أصناف الفاتورة الحالية؟' : 'Vider toute la facture ?')) {
-                  setCart([]); setSelLine(null); setCustPhone('');
+                  setCart([]); setSelLine(null); setCustPhone(''); setEditingOrder(null);  // p633
                   toast.success(isAr ? 'مُسحت الفاتورة' : 'Facture videe');
                 }
               }}>
@@ -1328,6 +1525,201 @@ export default function RestaurantPOSPage() {
                 </Button>
               </div>
             )}
+          </DialogContent>
+        </Dialog>
+
+        {/* p633: حوار طلبات اليوم — عرض + استدعاء للتعديل + تحويل النوع */}
+        <Dialog open={todayOpen} onOpenChange={(v) => { setTodayOpen(v); if (!v) setTypeFor(null); }}>
+          <DialogContent dir="rtl" className="max-w-2xl max-h-[90vh] overflow-y-auto" data-testid="today-orders-dialog">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2">
+                <ClipboardList className="h-5 w-5" />{isAr ? 'طلبات اليوم المرسلة للمطبخ' : 'Commandes du jour'}
+                <Button variant="ghost" size="sm" className="mr-auto" onClick={fetchTodayOrders} disabled={todayBusy} data-testid="today-orders-refresh">
+                  <RefreshCw className={`h-4 w-4 ${todayBusy ? 'animate-spin' : ''}`} />
+                </Button>
+              </DialogTitle>
+            </DialogHeader>
+            <div className="space-y-2">
+              {todayOrders.length === 0 && !todayBusy && (
+                <p className="text-center text-muted-foreground py-6" data-testid="today-orders-empty">{isAr ? 'لا طلبات اليوم بعد' : 'Aucune commande'}</p>
+              )}
+              {todayOrders.map(o => {
+                const ti = orderTypeInfo(o);
+                const si = orderStatusInfo(o.status);
+                const editable = isEditableOrder(o);
+                return (
+                  <div key={o.id} className="rounded-xl border p-2.5 space-y-2" data-testid={`today-order-${o.id}`}>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-extrabold text-sm" dir="ltr">{o.code}</span>
+                      <Badge className={ti.cls} data-testid={`today-order-type-${o.id}`}>{ti.label}</Badge>
+                      <Badge className={si.cls}>{si.label}</Badge>
+                      {o.payment_status === 'paid' && <Badge className="bg-emerald-700">{isAr ? 'مدفوع' : 'Paye'}</Badge>}
+                      <span className="text-xs text-muted-foreground" dir="ltr">{hhmm(o.created_at)}</span>
+                      <span className="mr-auto font-black text-primary" dir="ltr">{fmt(o.final_total ?? o.total)} {isAr ? 'دج' : 'DA'}</span>
+                    </div>
+                    <div className="text-xs text-muted-foreground truncate">
+                      {(o.items || []).map(it => `${it.product_name} ×${it.quantity}`).join(' · ')}
+                    </div>
+                    {editable ? (
+                      <div className="flex gap-2">
+                        <Button size="sm" variant="default" className="flex-1 min-h-[40px]" onClick={() => recallOrder(o)} data-testid={`today-recall-${o.id}`}>
+                          <Pencil className="h-3.5 w-3.5 ml-1" />{isAr ? 'استدعاء للتعديل' : 'Rappeler'}
+                        </Button>
+                        <Button size="sm" variant="outline" className="flex-1 min-h-[40px]" data-testid={`today-type-${o.id}`}
+                          onClick={() => { setTypeFor(typeFor?.id === o.id ? null : o); setTypeTable(''); setTypeName(''); setTypePhone(''); setTypeFee(''); }}>
+                          <ArrowLeftRight className="h-3.5 w-3.5 ml-1" />{isAr ? 'تحويل النوع' : 'Convertir'}
+                        </Button>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-muted-foreground text-center">{isAr ? 'لا يقبل التعديل (مدفوع أو منتهٍ)' : 'Non modifiable'}</p>
+                    )}
+                    {typeFor?.id === o.id && editable && (
+                      <div className="rounded-lg border-2 border-primary/40 bg-primary/5 p-2.5 space-y-2" data-testid={`today-type-editor-${o.id}`}>
+                        <div className="grid grid-cols-3 gap-1.5">
+                          <Button size="sm" variant={ti.kind === 'fast' ? 'default' : 'outline'} disabled={ti.kind === 'fast' || todayBusy}
+                            onClick={() => changeType('fast')} data-testid={`today-convert-fast-${o.id}`}>
+                            <Zap className="h-3.5 w-3.5 ml-1" />{isAr ? 'سريع' : 'Rapide'}
+                          </Button>
+                          <Button size="sm" variant={ti.kind === 'tables' ? 'default' : 'outline'} disabled={ti.kind === 'tables' || todayBusy || !typeTable}
+                            onClick={() => changeType('tables')} data-testid={`today-convert-table-${o.id}`}>
+                            <UtensilsCrossed className="h-3.5 w-3.5 ml-1" />{isAr ? 'طاولة' : 'Table'}
+                          </Button>
+                          <Button size="sm" variant={ti.kind === 'delivery' ? 'default' : 'outline'} disabled={ti.kind === 'delivery' || todayBusy || !typeName.trim()}
+                            onClick={() => changeType('delivery')} data-testid={`today-convert-delivery-${o.id}`}>
+                            <Truck className="h-3.5 w-3.5 ml-1" />{isAr ? 'توصيل' : 'Livraison'}
+                          </Button>
+                        </div>
+                        {ti.kind !== 'tables' && (
+                          <Select value={typeTable} onValueChange={setTypeTable}>
+                            <SelectTrigger className="h-9" data-testid={`today-type-table-sel-${o.id}`}><SelectValue placeholder={isAr ? 'اختر طاولة فارغة…' : 'Table libre...'} /></SelectTrigger>
+                            <SelectContent>
+                              {tables.filter(t => !t.active_order_id).map(t => (
+                                <SelectItem key={t.id} value={t.id}>{t.name}</SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        )}
+                        {ti.kind !== 'delivery' && (
+                          <div className="grid grid-cols-3 gap-1.5">
+                            <Input value={typeName} onChange={e => setTypeName(e.target.value)} placeholder={isAr ? 'اسم الزبون *' : 'Nom *'} className="h-9" data-testid={`today-type-name-${o.id}`} />
+                            <Input value={typePhone} onChange={e => setTypePhone(e.target.value)} placeholder={isAr ? 'هاتف' : 'Tel'} inputMode="tel" dir="ltr" className="h-9 text-center" data-testid={`today-type-phone-${o.id}`} />
+                            <Input value={typeFee} onChange={e => setTypeFee(e.target.value.replace(/[^0-9.]/g, ''))} placeholder={isAr ? 'رسوم التوصيل' : 'Frais'} inputMode="decimal" dir="ltr" className="h-9 text-center" data-testid={`today-type-fee-${o.id}`} />
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </DialogContent>
+        </Dialog>
+
+        {/* p633: حوار حصة العمل — فتح وغلق في أي وقت */}
+        <Dialog open={sessOpen} onOpenChange={setSessOpen}>
+          <DialogContent dir="rtl" className="max-w-sm" data-testid="session-dialog">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2"><Clock className="h-5 w-5" />{isAr ? 'حصة العمل' : 'Session de travail'}</DialogTitle>
+            </DialogHeader>
+            {sess ? (
+              <div className="space-y-3">
+                <div className="rounded-xl border-2 border-emerald-500/50 bg-emerald-50/60 dark:bg-emerald-950/30 p-3 text-center" data-testid="session-open-info">
+                  <div className="text-[11px] font-bold text-muted-foreground">{isAr ? 'حصة مفتوحة منذ' : 'Ouverte depuis'}</div>
+                  <div className="text-lg font-black text-emerald-700" dir="ltr">{hhmm(sess.opened_at)} · {new Date(sess.opened_at).toLocaleDateString('fr-DZ')}</div>
+                  <div className="text-xs text-muted-foreground mt-1">{isAr ? 'رصيد الافتتاح' : 'Fond d ouverture'}: <b dir="ltr">{fmt(sess.opening_cash)} {isAr ? 'دج' : 'DA'}</b></div>
+                </div>
+                <Input value={sessCash} onChange={e => setSessCash(e.target.value.replace(/[^0-9.]/g, ''))}
+                  placeholder={isAr ? 'المبلغ الفعلي المعدود عند الغلق (دج)' : 'Montant compte'} inputMode="decimal" dir="ltr" className="text-center font-bold h-12 text-lg" data-testid="session-closing-cash" />
+                <Input value={sessNotes} onChange={e => setSessNotes(e.target.value)}
+                  placeholder={isAr ? 'ملاحظة (اختياري)' : 'Note'} data-testid="session-notes" />
+                <label className="flex items-center justify-between border rounded-lg px-3 py-2">
+                  <span className="font-bold text-sm">{isAr ? 'تحويل الحصيلة إلى الخزنة' : 'Verser au coffre'}</span>
+                  <input type="checkbox" checked={sessTransfer} className="h-5 w-5" data-testid="session-transfer"
+                    onChange={e => setSessTransfer(e.target.checked)} />
+                </label>
+                <Button className="w-full min-h-[48px] text-base bg-red-600 hover:bg-red-700 text-white" disabled={sessBusy}
+                  onClick={closeSession} data-testid="session-close-btn">
+                  {isAr ? 'غلق الحصة' : 'Cloturer la session'}
+                </Button>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <p className="text-sm text-muted-foreground text-center">{isAr ? 'لا توجد حصة مفتوحة حاليًا — افتح حصة جديدة في أي وقت.' : 'Aucune session ouverte.'}</p>
+                <Input value={sessCash} onChange={e => setSessCash(e.target.value.replace(/[^0-9.]/g, ''))}
+                  placeholder={isAr ? 'رصيد الافتتاح — المبلغ في الصندوق (دج)' : 'Fond de caisse'} inputMode="decimal" dir="ltr" className="text-center font-bold h-12 text-lg" data-testid="session-opening-cash" />
+                <Button className="w-full min-h-[48px] text-base bg-emerald-600 hover:bg-emerald-700 text-white" disabled={sessBusy}
+                  onClick={openSession} data-testid="session-open-btn">
+                  {isAr ? 'فتح حصة العمل' : 'Ouvrir la session'}
+                </Button>
+              </div>
+            )}
+          </DialogContent>
+        </Dialog>
+
+        {/* p633: حوار تقرير المبيعات — يومي / أسبوعي / شهري / مخصص بالتاريخ والوقت */}
+        <Dialog open={salesOpen} onOpenChange={setSalesOpen}>
+          <DialogContent dir="rtl" className="max-w-2xl max-h-[90vh] overflow-y-auto" data-testid="sales-report-dialog">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2"><BarChart3 className="h-5 w-5" />{isAr ? 'تقرير المبيعات' : 'Rapport des ventes'}</DialogTitle>
+            </DialogHeader>
+            <div className="space-y-3">
+              <div className="grid grid-cols-4 gap-1.5" data-testid="sales-range-presets">
+                {[['today', isAr ? 'اليوم' : "Aujourd'hui"], ['week', isAr ? 'الأسبوع' : 'Semaine'], ['month', isAr ? 'الشهر' : 'Mois'], ['custom', isAr ? 'مخصص' : 'Perso']].map(([k, lbl]) => (
+                  <Button key={k} size="sm" variant={salesRange === k ? 'default' : 'outline'} className="min-h-[44px] font-bold"
+                    data-testid={`sales-range-${k}`}
+                    onClick={() => { setSalesRange(k); if (k !== 'custom') fetchSalesReport(k, '', ''); }}>
+                    {lbl}
+                  </Button>
+                ))}
+              </div>
+              {salesRange === 'custom' && (
+                <div className="flex items-center gap-2 flex-wrap" data-testid="sales-custom-row">
+                  <Input type="datetime-local" value={salesFrom} onChange={e => setSalesFrom(e.target.value)} className="h-10 w-auto" dir="ltr" data-testid="sales-from" />
+                  <span className="text-muted-foreground font-bold">{isAr ? 'إلى' : 'a'}</span>
+                  <Input type="datetime-local" value={salesTo} onChange={e => setSalesTo(e.target.value)} className="h-10 w-auto" dir="ltr" data-testid="sales-to" />
+                  <Button size="sm" className="min-h-[40px]" disabled={salesBusy} onClick={() => fetchSalesReport('custom', salesFrom, salesTo)} data-testid="sales-custom-apply">
+                    {isAr ? 'عرض' : 'Voir'}
+                  </Button>
+                </div>
+              )}
+              {salesBusy ? (
+                <p className="text-center text-muted-foreground py-6">{isAr ? 'جارٍ التحميل…' : 'Chargement...'}</p>
+              ) : salesData && (
+                <>
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-2" data-testid="sales-summary">
+                    <div className="rounded-xl border p-2.5 text-center">
+                      <div className="text-[11px] font-bold text-muted-foreground">{isAr ? 'عدد المبيعات' : 'Ventes'}</div>
+                      <div className="text-lg font-black" dir="ltr" data-testid="sales-count">{salesData.count}</div>
+                    </div>
+                    <div className="rounded-xl border-2 border-primary/50 bg-primary/5 p-2.5 text-center">
+                      <div className="text-[11px] font-bold text-muted-foreground">{isAr ? 'الإجمالي' : 'Total'}</div>
+                      <div className="text-lg font-black text-primary" dir="ltr" data-testid="sales-total">{fmt(salesData.total)}</div>
+                    </div>
+                    <div className="rounded-xl border p-2.5 text-center">
+                      <div className="text-[11px] font-bold text-muted-foreground">{isAr ? 'كاش' : 'Especes'}</div>
+                      <div className="text-lg font-black text-emerald-600" dir="ltr" data-testid="sales-cash">{fmt(salesData.cash)}</div>
+                    </div>
+                    <div className="rounded-xl border p-2.5 text-center">
+                      <div className="text-[11px] font-bold text-muted-foreground">{isAr ? 'آجل (متبقٍ)' : 'Credit'}</div>
+                      <div className="text-lg font-black text-orange-600" dir="ltr" data-testid="sales-credit">{fmt(salesData.credit)}</div>
+                    </div>
+                  </div>
+                  <div className="rounded-xl border max-h-72 overflow-y-auto divide-y" data-testid="sales-list">
+                    {salesData.list.length === 0 && (
+                      <p className="text-center text-muted-foreground py-6" data-testid="sales-empty">{isAr ? 'لا مبيعات في هذه الفترة' : 'Aucune vente'}</p>
+                    )}
+                    {salesData.list.map(s => (
+                      <div key={s.id} className="flex items-center gap-2 px-3 py-2 text-sm">
+                        <span className="font-bold" dir="ltr">{s.code || ('#' + String(s.id || '').slice(-6))}</span>
+                        <span className="text-xs text-muted-foreground" dir="ltr">{hhmm(s.created_at)} · {new Date(s.created_at).toLocaleDateString('fr-DZ')}</span>
+                        <Badge variant="outline" className="text-[10px]">{s.payment_method === 'cash' ? (isAr ? 'كاش' : 'Cash') : (s.payment_method || '-')}</Badge>
+                        <span className="mr-auto font-black" dir="ltr">{fmt(s.total)} {isAr ? 'دج' : 'DA'}</span>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
           </DialogContent>
         </Dialog>
       </div>
