@@ -422,8 +422,17 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
 
     # ── Get Purchases ──
     @router.get("")
-    async def get_purchases(supplier_id: Optional[str] = None, admin: dict = Depends(require_permission("purchases.view"))):
+    async def get_purchases(supplier_id: Optional[str] = None,
+                            start_date: Optional[str] = None, end_date: Optional[str] = None,
+                            admin: dict = Depends(require_permission("purchases.view"))):
         query = {"supplier_id": supplier_id} if supplier_id else {}
+        if start_date:
+            query["created_at"] = {"$gte": start_date}
+        if end_date:
+            if "created_at" in query:
+                query["created_at"]["$lte"] = end_date
+            else:
+                query["created_at"] = {"$lte": end_date}
         # P640-006: the 1000-row cap silently dropped older invoices for any
         # tenant beyond it (proven on staging: 1005 real -> 1000 served;
         # PurchasesPage consumes this plain list). p492 parity raise.

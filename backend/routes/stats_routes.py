@@ -2,9 +2,12 @@
 Stats, Reports & Analytics Routes - Extracted from server.py
 Dashboard stats, sales analytics, profit reports, AI predictions
 """
+import io
 import math
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
+from openpyxl import Workbook
 from typing import Optional
 from datetime import datetime, timezone, timedelta
 from utils.inventory_queries import low_stock_filter
@@ -533,15 +536,109 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
 
     # ── Reports: Top Products (Legacy) ──
     @router.get("/reports/top-products")
-    async def get_report_top_products(limit: int = Query(10, ge=1, le=100), admin: dict = Depends(get_tenant_admin)):  # p554
-        return sanitize_finite_tree(await top_products_rows(db, limit, None, name_field="product_name",
-                                                            revenue_mode="total", sort_key="total_quantity"))  # p593-005
+    async def get_report_top_products(limit: int = Query(10, ge=1, le=100),
+                                      days: int = Query(30, ge=1, le=3660),
+                                      admin: dict = Depends(get_tenant_admin)):  # p554/p649
+        start_date = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+        return sanitize_finite_tree(await top_products_rows(db, limit, start_date, name_field="product_name",
+                                                            revenue_mode="total", sort_key="total_quantity"))
 
     # ── Reports: Top Customers (Legacy) ──
     @router.get("/reports/top-customers")
-    async def get_report_top_customers(limit: int = Query(10, ge=1, le=100), admin: dict = Depends(get_tenant_admin)):  # p554
-        rows = await db.customers.find({}, {"_id": 0}).sort("total_purchases", -1).limit(limit).to_list(limit)
-        return sanitize_finite_tree(rows)  # p581-001: poisoned legacy balances display as 0
+    async def get_report_top_customers(limit: int = Query(10, ge=1, le=100),
+                                       days: int = Query(30, ge=1, le=3660),
+                                       admin: dict = Depends(get_tenant_admin)):  # p554/p649
+        start_date = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+        rows = await db.sales.aggregate([
+            {"$match": {"created_at": {"$gte": start_date}, "status": {"$ne": "returned"},
+                        "customer_id": {"$exists": True, "$nin": [None, ""]},
+                        "total": dict(FINITE_BAND)}},
+            {"$sort": {"created_at": 1}},
+            {"$group": {"_id": "$customer_id", "sale_name": {"$last": "$customer_name"},
+                        "total_purchases": {"$sum": "$total"}, "sales_count": {"$sum": 1}}},
+            {"$sort": {"total_purchases": -1}},
+            {"$limit": limit},
+        ]).to_list(limit)
+        ids = [r["_id"] for r in rows]
+        customers = await db.customers.find({"id": {"$in": ids}}, {"_id": 0}).to_list(len(ids))
+        by_id = {c.get("id"): c for c in customers}
+        result = []
+        for row in rows:
+            customer = by_id.get(row["_id"], {})
+            result.append({**customer, "id": row["_id"],
+                           "name": customer.get("name") or row.get("sale_name") or "",
+                           "total_purchases": row["total_purchases"],
+                           "sales_count": row["sales_count"]})
+        return sanitize_finite_tree(result)
+
+    # ── Reports: period-matched Excel workbook ──
+    @router.get("/reports/export/excel")
+    async def export_reports_excel(days: int = Query(30, ge=1, le=3660),
+                                   admin: dict = Depends(get_tenant_admin)):
+        start_date = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+        sales = await db.sales.find({"created_at": {"$gte": start_date}}, {"_id": 0}).sort("created_at", -1).to_list(10000)
+        purchases = await db.purchases.find({"created_at": {"$gte": start_date}}, {"_id": 0}).sort("created_at", -1).to_list(10000)
+        profit = await get_profit_report(days=days, admin=admin)
+        top_products = await get_report_top_products(limit=100, days=days, admin=admin)
+        top_customers = await get_report_top_customers(limit=100, days=days, admin=admin)
+
+        from routes.notifications_routes import set_product_excel_cell
+
+        wb = Workbook()
+        summary = wb.active
+        summary.title = "الملخص"
+
+        def append_safe(ws, values):
+            ws.append(values)
+            for cell in ws[ws.max_row]:
+                set_product_excel_cell(cell, cell.value)
+
+        append_safe(summary, ["المؤشر", "القيمة"])
+        for label, value in (
+            ("الفترة بالأيام", days),
+            ("إجمالي المبيعات", finite_or_zero(profit["total_revenue"])),
+            ("تكلفة الأصناف المباعة", finite_or_zero(profit["total_cost"])),
+            ("ربح المبيعات", finite_or_zero(profit["gross_profit"])),
+            ("هامش الربح %", finite_or_zero(profit["profit_margin"])),
+            ("إجمالي المشتريات", sum(finite_or_zero(p.get("total")) for p in purchases)),
+            ("عدد المبيعات", len(sales)),
+            ("عدد المشتريات", len(purchases)),
+        ):
+            append_safe(summary, [label, value])
+
+        sheets = (
+            ("المبيعات", ["الفاتورة", "الزبون", "التاريخ", "الإجمالي", "المتبقي", "الحالة"],
+             [[s.get("invoice_number", ""), s.get("customer_name", ""), s.get("created_at", ""),
+               finite_or_zero(s.get("total")), finite_or_zero(s.get("remaining")), s.get("status", "")] for s in sales]),
+            ("المشتريات", ["الفاتورة", "المورد", "التاريخ", "الإجمالي", "المتبقي", "الحالة"],
+             [[p.get("invoice_number", ""), p.get("supplier_name", ""), p.get("created_at", ""),
+               finite_or_zero(p.get("total")), finite_or_zero(p.get("remaining")), p.get("status", "")] for p in purchases]),
+            ("أفضل المنتجات", ["المنتج", "الكمية", "الإيراد"],
+             [[p.get("product_name", ""), finite_or_zero(p.get("total_quantity")),
+               finite_or_zero(p.get("total_revenue"))] for p in top_products]),
+            ("أفضل الزبائن", ["الزبون", "عدد المبيعات", "إجمالي المشتريات"],
+             [[c.get("name", ""), c.get("sales_count", 0),
+               finite_or_zero(c.get("total_purchases"))] for c in top_customers]),
+        )
+        for title, headers, rows in sheets:
+            ws = wb.create_sheet(title)
+            append_safe(ws, headers)
+            for row in rows:
+                append_safe(ws, row)
+        for ws in wb.worksheets:
+            ws.freeze_panes = "A2"
+            for column in ws.columns:
+                width = min(45, max(12, max(len(str(cell.value or "")) for cell in column) + 2))
+                ws.column_dimensions[column[0].column_letter].width = width
+
+        output = io.BytesIO()
+        wb.save(output)
+        output.seek(0)
+        return StreamingResponse(
+            output,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f"attachment; filename=reports_{days}d.xlsx"},
+        )
 
     # ── Reports: Profit ──
     @router.get("/reports/profit")

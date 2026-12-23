@@ -53,9 +53,11 @@ export default function ReportsPage() {
   const [purchasesData, setPurchasesData] = useState([]);
   const [topProducts, setTopProducts] = useState([]);
   const [topCustomers, setTopCustomers] = useState([]);
-  const [_profitData, setProfitData] = useState(null);
+  const [profitData, setProfitData] = useState(null);
   const [period, setPeriod] = useState('30');
   const [loading, setLoading] = useState(true);
+  const [exporting, setExporting] = useState(false);
+  const [backingUp, setBackingUp] = useState(false);
   const [activeTab, setActiveTab] = useState('overview');
 
   // Extended data
@@ -66,13 +68,16 @@ export default function ReportsPage() {
   const fetchReports = useCallback(async () => {
     setLoading(true);
     try {
+      const startDate = new Date();
+      startDate.setUTCDate(startDate.getUTCDate() - parseInt(period, 10));
+      const start = startDate.toISOString().split('T')[0];
       const [salesRes, productsRes, customersRes, profitRes, allSalesRes, allPurchasesRes, cashRes] = await Promise.all([
         apiClient.get(`/reports/sales-chart?days=${period}`),
-        apiClient.get(`/reports/top-products?limit=10`),
-        apiClient.get(`/reports/top-customers?limit=10`),
+        apiClient.get(`/reports/top-products?limit=10&days=${period}`),
+        apiClient.get(`/reports/top-customers?limit=10&days=${period}`),
         apiClient.get(`/reports/profit?days=${period}`),
-        apiClient.get(`/sales`),
-        apiClient.get(`/purchases`),
+        apiClient.get(`/sales?start_date=${start}`),
+        apiClient.get(`/purchases?start_date=${start}`),
         apiClient.get(`/cash-boxes`)
       ]);
       setSalesData(salesRes.data);
@@ -100,47 +105,66 @@ export default function ReportsPage() {
 
   useEffect(() => { fetchReports(); }, [fetchReports]);
 
-  const handleBackup = async () => {
-    try {
-      window.open(`/backup/create`, '_blank');
-    } catch (e) { console.error(e); }
+  const saveBlob = (blob, filename) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
   };
 
-  const handleExportProducts = async () => {
+  const handleBackup = async () => {
+    setBackingUp(true);
     try {
-      const response = await apiClient.get('/products/export/excel', { responseType: 'blob' });
+      const created = await apiClient.post('/backup/create', { backup_type: 'full', format: 'json.gz' });
+      const backup = created.data;
+      const response = await apiClient.get(`/backup/${backup.id}/download`, { responseType: 'blob' });
+      const filename = backup.file_name || `backup_${backup.backup_number}.json.gz`;
+      saveBlob(response.data, filename);
+      toast.success(language === 'ar' ? 'تم إنشاء النسخة الاحتياطية وتنزيلها' : 'Sauvegarde créée et téléchargée');
+    } catch (error) {
+      console.error('Backup download failed', error);
+      toast.error(language === 'ar' ? 'تعذر إنشاء أو تنزيل النسخة الاحتياطية' : 'Échec de la création ou du téléchargement de la sauvegarde');
+    } finally {
+      setBackingUp(false);
+    }
+  };
+
+  const handleExportReport = async () => {
+    setExporting(true);
+    try {
+      const response = await apiClient.get(`/reports/export/excel?days=${period}`, { responseType: 'blob' });
       const contentType = response.headers['content-type'] || '';
       if (!contentType.includes('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')) {
         throw new Error(`Unexpected Excel export content type: ${contentType || 'missing'}`);
       }
-      const url = URL.createObjectURL(response.data);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `products_${new Date().toISOString().split('T')[0]}.xlsx`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      saveBlob(response.data, `reports_${new Date().toISOString().split('T')[0]}_${period}d.xlsx`);
     } catch (error) {
-      console.error('Product Excel export failed', error);
-      toast.error(language === 'ar' ? 'تعذر تصدير المنتجات إلى Excel' : "Échec de l'export Excel des produits");
+      console.error('Report Excel export failed', error);
+      toast.error(language === 'ar' ? 'تعذر تصدير التقرير إلى Excel' : "Échec de l'export Excel du rapport");
+    } finally {
+      setExporting(false);
     }
   };
 
-  // Calculate totals
-  const totalSales = allSales.reduce((sum, s) => sum + s.total, 0);
+  // Calculate totals from the same selected period as the charts and ledgers.
+  const activeSales = allSales.filter(s => s.status !== 'returned');
+  const totalSales = activeSales.reduce((sum, s) => sum + s.total, 0);
   const totalPurchases = allPurchases.reduce((sum, p) => sum + p.total, 0);
-  const netProfit = totalSales - totalPurchases;
-  const profitPercentage = totalSales > 0 ? ((netProfit / totalSales) * 100).toFixed(1) : 0;
+  const netProfit = profitData?.gross_profit || 0;
+  const profitPercentage = profitData?.profit_margin || 0;
   
   const totalCashBalance = cashBoxes.reduce((sum, box) => sum + (box.balance || 0), 0);
   
   // Sales vs Purchases comparison
-  const salesCount = allSales.length;
+  const salesCount = activeSales.length;
   const purchasesCount = allPurchases.length;
   
   // Debts
-  const customerDebts = allSales.filter(s => s.remaining > 0).reduce((sum, s) => sum + s.remaining, 0);
+  const customerDebts = activeSales.filter(s => s.remaining > 0).reduce((sum, s) => sum + s.remaining, 0);
   const supplierDebts = allPurchases.filter(p => p.remaining > 0).reduce((sum, p) => sum + p.remaining, 0);
 
   const maxSales = Math.max(...salesData.map(d => d.total), 1);
@@ -177,7 +201,7 @@ export default function ReportsPage() {
                 <SelectItem value="365">{language === 'ar' ? 'السنة' : 'Cette année'}</SelectItem>
               </SelectContent>
             </Select>
-            <Button variant="outline" onClick={handleExportProducts} className="gap-2">
+            <Button variant="outline" onClick={handleExportReport} disabled={exporting} className="gap-2" data-testid="reports-export-btn">
               <Download className="h-4 w-4" />{t.exportExcel}
             </Button>
           </div>
@@ -191,7 +215,7 @@ export default function ReportsPage() {
               <div className="flex items-center justify-between">
                 <div>
                   <p className="text-sm text-muted-foreground font-medium">
-                    {language === 'ar' ? 'صافي الربح' : 'Bénéfice net'}
+                    {language === 'ar' ? 'ربح المبيعات' : 'Bénéfice des ventes'}
                   </p>
                   <p className={`text-3xl font-bold mt-1 ${netProfit >= 0 ? 'text-emerald-700' : 'text-red-700'}`}>
                     {netProfit.toFixed(2)}
@@ -300,7 +324,7 @@ export default function ReportsPage() {
                 </div>
               </div>
               <Badge variant="outline" className="bg-amber-100 text-amber-700 border-amber-300">
-                {allSales.filter(s => s.remaining > 0).length} {language === 'ar' ? 'فاتورة' : 'factures'}
+                {activeSales.filter(s => s.remaining > 0).length} {language === 'ar' ? 'فاتورة' : 'factures'}
               </Badge>
             </CardContent>
           </Card>
@@ -562,7 +586,7 @@ export default function ReportsPage() {
                 {language === 'ar' ? 'تحميل نسخة احتياطية من جميع البيانات' : 'Télécharger une sauvegarde de toutes les données'}
               </p>
             </div>
-            <Button variant="outline" onClick={handleBackup} className="gap-2">
+            <Button variant="outline" onClick={handleBackup} disabled={backingUp} className="gap-2" data-testid="reports-backup-btn">
               <Download className="h-4 w-4" />
               {t.backup}
             </Button>
