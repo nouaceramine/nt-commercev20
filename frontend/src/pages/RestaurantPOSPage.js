@@ -398,6 +398,25 @@ export default function RestaurantPOSPage() {
   const SIZE_RE = /\s+(?:حجم\s*(MEGA|XL|L)|(قطعة|بلاطو|نصف|غير ربع|كامل|كويس|صدر)|(MEGA|XL|L|Part|Plateau|½|¾|entier|entière|grand))$/; // p590: \s+ إلزامية حتى لا تلتهم «1L» الخاصة بالمشروبات + كلمات الأحجام الفرنسية
   const GRP_AR = { 'Suppléments': 'إضافات' };  // p602: ترجمة أسماء مجموعات الإضافات
   const SIZE_ORDER = { 'كويس': -2, 'صدر': -1, 'قطعة': 0, 'Part': 0, 'نصف': 0, '½': 0, 'L': 1, 'غير ربع': 1, '¾': 1, 'XL': 2, 'كامل': 2, 'entier': 2, 'entière': 2, 'grand': 2, 'MEGA': 3, 'بلاطو': 4, 'Plateau': 4 };
+  // p646: شبكة الأصناف بلا صور — لون مميز لكل عائلة، اسم كبير واضح
+  const FAM_PALETTE = [
+    ['bg-amber-50 border-amber-400', 'text-amber-950', 'text-amber-700'],
+    ['bg-sky-50 border-sky-400', 'text-sky-950', 'text-sky-700'],
+    ['bg-emerald-50 border-emerald-400', 'text-emerald-950', 'text-emerald-700'],
+    ['bg-rose-50 border-rose-400', 'text-rose-950', 'text-rose-700'],
+    ['bg-violet-50 border-violet-400', 'text-violet-950', 'text-violet-700'],
+    ['bg-orange-50 border-orange-400', 'text-orange-950', 'text-orange-700'],
+    ['bg-teal-50 border-teal-400', 'text-teal-950', 'text-teal-700'],
+    ['bg-fuchsia-50 border-fuchsia-400', 'text-fuchsia-950', 'text-fuchsia-700'],
+    ['bg-cyan-50 border-cyan-400', 'text-cyan-950', 'text-cyan-700'],
+    ['bg-lime-50 border-lime-400', 'text-lime-950', 'text-lime-700'],
+    ['bg-indigo-50 border-indigo-400', 'text-indigo-950', 'text-indigo-700'],
+    ['bg-red-50 border-red-400', 'text-red-950', 'text-red-700'],
+  ];
+  const famPal = (g) => {
+    const fi = families.indexOf(g.variants[0].family_name);
+    return FAM_PALETTE[(fi < 0 ? 0 : fi) % FAM_PALETTE.length];
+  };
   const dishGroups = useMemo(() => {
     const map = new Map();
     for (const p of dishes) {
@@ -1357,14 +1376,7 @@ export default function RestaurantPOSPage() {
                 if (needDlg) { setModFor(g); setSelVar(g.variants[0]); setModSel({}); setCustPrice(''); setRemSel([]); }  // p621
                 else addDish(g.variants[0]);
               }}
-              className="relative rounded-xl border bg-card overflow-hidden text-right active:scale-95 transition-transform min-h-[78px] flex flex-col">  {/* p628: بطاقات أصغر */}
-              {g.image_url ? (
-                <img src={g.image_url} alt="" className="w-full h-10 object-cover" loading="lazy" />
-              ) : (
-                <div className="w-full h-10 bg-muted flex items-center justify-center">
-                  <UtensilsCrossed className="h-4 w-4 text-muted-foreground/40" />
-                </div>
-              )}
+              className={`relative rounded-xl border-2 overflow-hidden text-right active:scale-95 transition-transform min-h-[88px] flex flex-col ${famPal(g)[0]}`}>  {/* p646: بلا صور — بلاطة ملوّنة حسب العائلة */}
               {g.top && (
                 <span className="absolute top-1 right-1 bg-orange-500 text-white rounded-full p-1" title={isAr ? 'الأكثر مبيعًا' : 'Top'}>
                   <Flame className="h-3 w-3" />
@@ -1375,9 +1387,9 @@ export default function RestaurantPOSPage() {
                   {g.variants.map(v => { const m = (dn(v)).match(SIZE_RE);  /* p602 */ return m && (m[1] || m[2] || m[3]); }).filter(Boolean).join('/')}
                 </span>
               )}
-              <div className="p-1 flex-1 flex flex-col justify-between">  {/* p628: مضغوط */}
-                <div className="text-sm font-extrabold leading-snug line-clamp-2">{g.base}</div>  {/* p642: خط اسم المنتج أكبر للوضوح — حجم الصورة ثابت */}
-                <div className="text-primary font-extrabold text-sm">
+              <div className={`p-2 ${(g.variants.length > 1 || g.top) ? 'pt-6' : ''} flex-1 flex flex-col justify-between gap-1`}>  {/* p646: مسافة تفادي شارة الأحجام/الأكثر مبيعًا */}
+                <div className={`text-lg font-black leading-snug line-clamp-2 ${famPal(g)[1]}`}>{g.base}</div>  {/* p646: اسم كبير واضح */}
+                <div className={`font-black text-base ${famPal(g)[2]}`}>
                   {g.variants.length > 1
                     ? `${fmt(g.variants[0].retail_price)}+`
                     : fmt(g.variants[0].retail_price)}
