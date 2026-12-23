@@ -9811,6 +9811,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         quantity: float = 1
         note: Optional[str] = None
         modifiers: Optional[List[dict]] = None
+        removed_ingredients: Optional[List[dict]] = None  # p647: «بدون» من منيو QR
 
     class QrOrderCreate(BaseModel):
         items: List[QrOrderItem]
@@ -9971,6 +9972,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 "modifier_groups": 1,
                 "dietary_tags": 1,
                 "image_url": 1,
+                "removable_ingredients": 1,  # p647: «بدون» للزبون
             },
         ).to_list(1000)
         items = [
@@ -9981,9 +9983,11 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 or "",  # p368: مفتاح اللغة الثانية في القوائم العامة
                 "price": p.get("retail_price") or 0,
                 "family": fams.get(p.get("family_id")) or "",
+                "family_id": p.get("family_id") or "",  # p647
                 "modifier_groups": p.get("modifier_groups") or [],
                 "dietary_tags": p.get("dietary_tags") or [],
                 "image_url": p.get("image_url"),
+                "removable_ingredients": p.get("removable_ingredients") or [],  # p647
             }
             for p in prods
         ]
@@ -10045,6 +10049,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 "modifier_groups": 1,
                 "dietary_tags": 1,
                 "image_url": 1,
+                "removable_ingredients": 1,  # p647: «بدون» للزبون
             },
         ).to_list(1000)
         items = [
@@ -10055,9 +10060,11 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 or "",  # p368: مفتاح اللغة الثانية في القوائم العامة
                 "price": p.get("retail_price") or 0,
                 "family": fams.get(p.get("family_id")) or "",
+                "family_id": p.get("family_id") or "",  # p647
                 "modifier_groups": p.get("modifier_groups") or [],
                 "dietary_tags": p.get("dietary_tags") or [],
                 "image_url": p.get("image_url"),
+                "removable_ingredients": p.get("removable_ingredients") or [],  # p647
             }
             for p in prods
         ]
@@ -10117,6 +10124,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                     "name_en": 1,
                     "retail_price": 1,
                     "modifier_groups": 1,
+                    "removable_ingredients": 1,  # p647
                 },
             )
             if not p:
@@ -10147,6 +10155,19 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                     }
                 )
                 extra += delta
+            # p647: «بدون» — تحقق من قائمة المنتج الرسمية وخذ الاسم منها
+            _rem_allowed = p.get("removable_ingredients") or []
+            removed = []
+            for rr in (it.removed_ingredients or [])[:10]:
+                hit = next(
+                    (x for x in _rem_allowed
+                     if (rr.get("product_id") and x.get("product_id") == rr.get("product_id"))
+                     or (rr.get("name") and (x.get("name") == rr.get("name") or x.get("name_ar") == rr.get("name")))),
+                    None,
+                )
+                if hit:
+                    removed.append({"product_id": hit.get("product_id"),
+                                    "name": hit.get("name_ar") or hit.get("name")})
             items.append(
                 {
                     "product_id": p["id"],
@@ -10157,6 +10178,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                     "unit_price": (p.get("retail_price") or 0) + extra,
                     "note": it.note,
                     "modifiers": mods or None,
+                    "removed_ingredients": removed or None,  # p647
                 }
             )
         pseudo = {"tenant_id": tenant_id, "email": "qr@table", "username": "QR"}
@@ -10299,6 +10321,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 "modifier_groups": 1,
                 "dietary_tags": 1,
                 "image_url": 1,
+                "removable_ingredients": 1,  # p647: «بدون» للزبون
             },
         ).to_list(1000)
         items = [
@@ -10309,9 +10332,11 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 or "",  # p368: مفتاح اللغة الثانية في القوائم العامة
                 "price": p.get("retail_price") or 0,
                 "family": fams.get(p.get("family_id")) or "",
+                "family_id": p.get("family_id") or "",  # p647
                 "modifier_groups": p.get("modifier_groups") or [],
                 "dietary_tags": p.get("dietary_tags") or [],
                 "image_url": p.get("image_url"),
+                "removable_ingredients": p.get("removable_ingredients") or [],  # p647
             }
             for p in prods
         ]
@@ -10360,6 +10385,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                     "name_en": 1,
                     "retail_price": 1,
                     "modifier_groups": 1,
+                    "removable_ingredients": 1,  # p647
                 },
             )
             if not p:
@@ -10390,6 +10416,19 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                     }
                 )
                 extra += delta
+            # p647: «بدون» — تحقق من قائمة المنتج الرسمية وخذ الاسم منها
+            _rem_allowed = p.get("removable_ingredients") or []
+            removed = []
+            for rr in (it.removed_ingredients or [])[:10]:
+                hit = next(
+                    (x for x in _rem_allowed
+                     if (rr.get("product_id") and x.get("product_id") == rr.get("product_id"))
+                     or (rr.get("name") and (x.get("name") == rr.get("name") or x.get("name_ar") == rr.get("name")))),
+                    None,
+                )
+                if hit:
+                    removed.append({"product_id": hit.get("product_id"),
+                                    "name": hit.get("name_ar") or hit.get("name")})
             items.append(
                 {
                     "product_id": p["id"],
@@ -10400,6 +10439,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                     "unit_price": (p.get("retail_price") or 0) + extra,
                     "note": it.note,
                     "modifiers": mods or None,
+                    "removed_ingredients": removed or None,  # p647
                 }
             )
         pseudo = {"tenant_id": tenant_id, "email": "kiosk@counter", "username": "KIOSK"}
