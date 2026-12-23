@@ -417,28 +417,7 @@ export default function RestaurantPOSPage() {
     });
   }, [dishes, topIds, isAr]);  // p602: إعادة التجميع عند تبديل اللغة
   // p591: شريط الأكثر مبيعًا تحت البحث — دمج الأحجام كبطاقات الشبكة نفسها
-  const topQuick = useMemo(() => {
-    const byId = new Map(products.map(p => [p.id, p]));
-    const order = [];
-    const groups = new Map();
-    for (const tid of topIds) {
-      const p = byId.get(tid);
-      if (!p) continue;
-      const nm = dn(p);  // p602
-      const base = nm.match(SIZE_RE) ? nm.replace(SIZE_RE, '').trim() : nm;
-      let g = groups.get(base);
-      if (!g) { g = { base, variants: [], qty: 0, image_url: '' }; groups.set(base, g); order.push(g); }
-      g.variants.push(p);
-      g.qty += topQty[tid] || 0;
-      if (!g.image_url && p.image_url) g.image_url = p.image_url;
-    }
-    for (const g of order) g.variants.sort((a, b) => {
-      const ma = (dn(a)).match(SIZE_RE);  // p602
-      const mb = (dn(b)).match(SIZE_RE);  // p602
-      return (SIZE_ORDER[ma?.[1] || ma?.[2] || ma?.[3]] ?? 5) - (SIZE_ORDER[mb?.[1] || mb?.[2] || mb?.[3]] ?? 5);
-    });
-    return order.slice(0, 10);
-  }, [products, topIds, topQty, isAr]);  // p602
+  // p644: أيقونات الأكثر مبيعًا أُزيلت بطلب المالك — يبقى ترتيب الأصناف حسب الشهرة خفيًا
   // p494h: حلّ الطاولة من أحدث لقطة — selTable يبقى كائنًا قديمًا active_order_id=null بعد الإرسال فيخفي زر الفاتورة
   const tableOrder = useCallback((t) => {
     const fresh = tables.find(x => x.id === t?.id) || t;
@@ -643,6 +622,7 @@ export default function RestaurantPOSPage() {
   };
 
   const billOrder = bill ? (orders.find(o => o.id === bill.id) || bill) : null;
+  const qrPending = orders.filter(o => o.needs_approval && o.status !== 'cancelled').length;  // p644: طلبات QR بانتظار الموافقة — شارة على زر طلبات اليوم
 
   // p624: فتح حوار الصنف على قسم الإضافات أو «بدون» لسطر محدد من السلة
   const openOpts = (kind, focus, explicit) => {
@@ -782,11 +762,11 @@ export default function RestaurantPOSPage() {
   }[s] || { label: s, cls: 'bg-slate-500' });
   // p634: كل الطلبات النشطة قابلة للتعديل — المدفوع منها تُعكس فاتورته وتُصحح تلقائيًا في الخادم
   const isEditableOrder = (o) => ['pending', 'preparing', 'pending_payment'].includes(o.status);
-  // p643: موافقة الكاشير على طلب QR — يُطبع وصل المطبخ ثم يصبح «قيد التحضير» تلقائيًا عند تأكيد الطابعة
+  // p644: موافقة الكاشير على طلب QR — يدخل المطبخ (شاشة + طبع) بعد الموافقة فقط
   const approveQr = async (o) => {
     try {
-      await apiClient.post(`/kitchen-print/ticket/${o.id}`, {});
-      toast.success(isAr ? 'وُافق وطُبع في المطبخ' : 'Approuve + imprime');
+      await apiClient.post(`/restaurant/kitchen-orders/${o.id}/approve`, {});
+      toast.success(isAr ? 'وُوفق على الطلب — أُرسل للمطبخ' : 'Approuve — envoye en cuisine');
       fetchTodayOrders();
       fetchAll();
     } catch (e) { toast.error(errText(e)); }
@@ -935,7 +915,23 @@ export default function RestaurantPOSPage() {
             <Button size="sm" variant="outline" className="h-9 w-9 p-0" onClick={(e) => { e.stopPropagation(); setQty(o.key, o.qty - 1); }} data-testid={`resto-minus-${o.product_id}`}>
               {o.qty === 1 ? <Trash2 className="h-4 w-4" /> : <Minus className="h-4 w-4" />}
             </Button>
-            <span className="w-6 text-center font-bold">{o.qty}</span>
+            {/* p644: الكمية قابلة للكتابة من لوحة المفاتيح إضافة إلى + و− */}
+            <Input
+              key={o.key + '|qty|' + o.qty}
+              defaultValue={o.qty}
+              inputMode="numeric"
+              dir="ltr"
+              className="w-11 h-9 px-1 text-center font-bold text-sm shrink-0"
+              data-testid={`resto-qty-${o.product_id}`}
+              title={isAr ? 'الكمية — اكتب ثم Enter' : 'Quantite'}
+              onClick={e => { e.stopPropagation(); e.target.select(); }}
+              onBlur={e => {
+                const v = parseInt(String(e.target.value).trim(), 10);
+                if (!isNaN(v) && v >= 1 && v !== o.qty) setQty(o.key, v);
+                else e.target.value = o.qty;
+              }}
+              onKeyDown={e => { if (e.key === 'Enter') e.target.blur(); }}
+            />
             <Button size="sm" variant="outline" className="h-9 w-9 p-0" onClick={(e) => { e.stopPropagation(); setQty(o.key, o.qty + 1); }} data-testid={`resto-plus-${o.product_id}`}>
               <Plus className="h-4 w-4" />
             </Button>
@@ -1039,9 +1035,12 @@ export default function RestaurantPOSPage() {
               <Wallet className="h-4 w-4" />
             </Button>
             {/* p633: طلبات اليوم + الحصة + المبيعات (موبايل) */}
-            <Button variant="outline" size="sm" className="min-h-[44px]" onClick={() => { setTodayOpen(true); fetchTodayOrders(); }} data-testid="pos-mobile-today-btn"
+            <Button variant="outline" size="sm" className="min-h-[44px] relative" onClick={() => { setTodayOpen(true); fetchTodayOrders(); }} data-testid="pos-mobile-today-btn"
               title={isAr ? 'طلبات اليوم' : 'Commandes'}>
               <ClipboardList className="h-4 w-4" />
+              {qrPending > 0 && (
+                <span className="absolute -top-2 -left-2 min-w-[20px] h-5 px-1 rounded-full bg-violet-600 text-white text-[11px] font-black flex items-center justify-center animate-pulse">{qrPending}</span>
+              )}
             </Button>
             <Button variant="outline" size="sm" className={`min-h-[44px] ${sess ? 'text-emerald-700 border-emerald-400' : ''}`} data-testid="pos-mobile-session-btn"
               title={isAr ? 'حصة العمل' : 'Session'}
@@ -1127,8 +1126,11 @@ export default function RestaurantPOSPage() {
               <Wallet className="h-4 w-4 ml-1" />{isAr ? 'اليومية' : 'Journal'}
             </Button>
             {/* p633: طلبات اليوم + حصة العمل + تقرير المبيعات */}
-            <Button variant="outline" size="sm" className="min-h-[44px] font-bold" onClick={() => { setTodayOpen(true); fetchTodayOrders(); }} data-testid="pos-today-orders-btn">
+            <Button variant="outline" size="sm" className={`min-h-[44px] font-bold relative ${qrPending ? 'border-violet-500 text-violet-700 bg-violet-50/60' : ''}`} onClick={() => { setTodayOpen(true); fetchTodayOrders(); }} data-testid="pos-today-orders-btn">
               <ClipboardList className="h-4 w-4 ml-1" />{isAr ? 'طلبات اليوم' : 'Commandes'}
+              {qrPending > 0 && (
+                <span className="absolute -top-2 -left-2 min-w-[20px] h-5 px-1 rounded-full bg-violet-600 text-white text-[11px] font-black flex items-center justify-center animate-pulse" data-testid="qr-pending-badge">{qrPending}</span>
+              )}
             </Button>
             <Button variant="outline" size="sm" data-testid="pos-session-btn"
               className={`min-h-[44px] font-bold ${sess ? 'text-emerald-700 border-emerald-400 bg-emerald-50/60' : ''}`}
@@ -1319,27 +1321,7 @@ export default function RestaurantPOSPage() {
         )}
 
         {/* p628: البحث الفوري انتقل إلى الشريط العلوي بجانب العنوان */}
-        {/* p591: أيقونات الأكثر مبيعًا — إضافة سريعة للسلة تحت البحث الفوري */}
-        {topQuick.length > 0 && !search.trim() && (
-          <div className="flex gap-2 overflow-x-auto pb-1" data-testid="resto-top-quick">
-            {topQuick.map(g => (
-              <button key={'tq-' + g.base} data-testid={`resto-top-${g.variants[0].id}`}
-                onClick={() => {
-                  const needDlg = g.variants.length > 1 || (g.variants[0].modifier_groups || []).length > 0 || (g.variants[0].removable_ingredients || []).length > 0;  // p621
-                  if (needDlg) { setModFor(g); setSelVar(g.variants[0]); setModSel({}); setCustPrice(''); setRemSel([]); }  // p621
-                  else addDish(g.variants[0]);
-                }}
-                className="shrink-0 relative w-24 min-h-[54px] rounded-lg border-2 border-orange-500/40 bg-card flex flex-col items-center justify-center gap-0.5 px-1.5 py-1 text-center active:scale-95 transition-transform">  {/* p629: مستطيلة صغيرة بدون صور */}
-                <span className="absolute top-0.5 right-1 text-orange-500" title={isAr ? 'الأكثر مبيعًا' : 'Top'}>
-                  <Flame className="h-3 w-3" />
-                </span>
-                <span className="absolute top-0.5 left-1 text-[9px] font-bold text-muted-foreground" dir="ltr">×{g.qty}</span>
-                <span className="text-[10px] font-extrabold leading-tight line-clamp-2 w-full mt-1.5">{g.base}</span>
-                <span className="text-primary font-extrabold text-[11px]">{fmt(g.variants[0].retail_price)}{g.variants.length > 1 ? '+' : ''}</span>
-              </button>
-            ))}
-          </div>
-        )}
+        {/* p644: شريط أيقونات الأكثر مبيعًا حُذف بطلب المالك */}
         <div className="flex flex-wrap items-center gap-2 pb-1" data-testid="resto-families">  {/* p637+p642: كل العائلات ظاهرة بلا سحب — التفاف، مع تكبير الأيقونات والخط للوضوح */}
           <button onClick={() => setFam('')} data-testid="resto-fam-all"
             className={`px-3 py-1.5 rounded-full text-sm font-extrabold border-2 ${!fam ? 'bg-primary text-primary-foreground border-primary' : 'border-slate-400'}`}>
@@ -1789,10 +1771,10 @@ export default function RestaurantPOSPage() {
                     <div className="text-xs text-muted-foreground truncate">
                       {(o.items || []).map(it => `${it.product_name} ×${it.quantity}`).join(' · ')}
                     </div>
-                    {o.source === 'qr' && o.status === 'pending' && (
+                    {o.needs_approval && o.status !== 'cancelled' && (
                       <Button size="sm" className="w-full min-h-[44px] bg-violet-600 hover:bg-violet-700 text-white font-extrabold"
                         data-testid={`today-approve-${o.id}`} onClick={() => approveQr(o)}>
-                        <Printer className="h-4 w-4 ml-1" />{isAr ? 'موافقة وطبع للمطبخ' : 'Approuver + imprimer'}
+                        <Printer className="h-4 w-4 ml-1" />{isAr ? 'موافقة وإرسال للمطبخ' : 'Approuver + cuisine'}
                       </Button>
                     )}
                     {editable ? (

@@ -1245,6 +1245,39 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 pass
         return _order_out(updated)
 
+    @router.post("/kitchen-orders/{order_id}/approve")
+    async def approve_kitchen_order(
+        order_id: str, user: dict = Depends(get_current_user)
+    ):
+        """p644: موافقة الكاشير على طلب QR — الطلب لا يدخل المطبخ (شاشة + طبع)
+        إلا بعد هذه الموافقة. في نمط الدفع المسبق لا يُطبع حتى يُدفع."""
+        o = await _orders().find_one({"id": order_id})
+        if not o:
+            raise HTTPException(status_code=404, detail="الطلب غير موجود")
+        if o.get("status") == "cancelled":
+            raise HTTPException(status_code=400, detail="الطلب ملغى")
+        if not o.get("needs_approval"):
+            return {"ok": True, "already_approved": True}
+        await _orders().update_one(
+            {"id": order_id},
+            {"$set": {"needs_approval": False, "updated_at": _now(),
+                      "approved_by": user.get("email") or user.get("id"),
+                      "approved_at": _now()}},
+        )
+        updated = await _orders().find_one({"id": order_id})
+        await _publish("kitchen_order.updated", updated, user)
+        fired = False
+        _mode = await _payment_mode(db)
+        if not (_mode == "prepaid" and o.get("payment_status") == "unpaid"):
+            try:  # طبع وصل المطبخ عند الموافقة (إجراء صريح — يتجاوز auto_print)
+                from services.escpos import fire_kitchen_ticket
+
+                res = await fire_kitchen_ticket(db, updated, trigger="manual")
+                fired = bool((res or {}).get("sent") or (res or {}).get("queued"))
+            except Exception:
+                pass
+        return {"ok": True, "fired": fired}
+
     @router.post("/kitchen-orders/{order_id}/cancel")
     async def cancel_kitchen_order(
         order_id: str, user: dict = Depends(get_current_user)
@@ -10209,6 +10242,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             "customer_phone": _clean_phone(data.customer_phone),  # p315
             "status": "pending_payment" if _mode == "prepaid" else "pending",  # p336
             "payment_status": "unpaid" if _mode == "prepaid" else None,  # p336
+            "needs_approval": True,  # p644: طلب QR لا يدخل المطبخ إلا بموافقة الكاشير
             "sale_id": None,
             "source": "qr",
             "created_by": "QR",

@@ -155,7 +155,7 @@ export default function KitchenDisplayPage() {
   const printOrder = useCallback(async (orderId) => {
     try {
       const res = await apiClient.get("/restaurant/kitchen-orders?all=1");
-      const o = (res.data || []).find((x) => x.id === orderId);
+      const o = (res.data || []).find((x) => x.id === orderId && !x.needs_approval);  // p644: طلبات QR تنتظر موافقة الكاشير — لا تُطبع/تُعرض هنا
       if (!o) return;
       setTicket(o);
       setTimeout(() => { try { window.print(); } catch (_e) {} }, 400);
@@ -208,7 +208,7 @@ export default function KitchenDisplayPage() {
   const fetchOrders = useCallback(async () => {
     try {
       const res = await apiClient.get("/restaurant/kitchen-orders");
-      setOrders(res.data || []);
+      setOrders((res.data || []).filter(x => !x.needs_approval));  // p644: طلبات QR تنتظر الموافقة في POS أولًا
       apiClient.get("/restaurant/kitchen-stats?days=1").then(r => setStats(r.data)).catch(() => {});  // p363
     } catch (_e) { /* عرض خفيف: لا إزعاج عند فشل جلب دوري */ }
     finally { setLoading(false); }
@@ -219,7 +219,7 @@ export default function KitchenDisplayPage() {
     if (!kdsQuery.trim()) { setSearching(false); fetchOrders(); return; }
     try {
       const res = await apiClient.get(`/restaurant/kitchen-orders?all=1&search=${encodeURIComponent(kdsQuery.trim())}`);
-      setOrders(res.data || []);
+      setOrders((res.data || []).filter(x => !x.needs_approval));  // p644
       setSearching(true);
     } catch (_e) { toast.error("تعذر البحث"); }
   };

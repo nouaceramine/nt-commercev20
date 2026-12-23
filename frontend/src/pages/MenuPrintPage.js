@@ -1,4 +1,5 @@
-// p643: مصمم المنيو المطبوع — تحديد المنتجات بالعائلة وتنسيق منيو أنيق للطباعة
+// p643+p644: مصمم المنيو المطبوع — تحديد المنتجات بالعائلة وتنسيق منيو أنيق للطباعة
+// p644: تجميع متغيرات الحجم في سطر واحد + رمز QR للمنيو العام
 import { useState, useEffect, useMemo } from 'react';
 import apiClient from '../lib/apiClient';
 import { toast } from 'sonner';
@@ -8,9 +9,13 @@ import { Layout } from '../components/Layout';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
 import { Card, CardContent } from '../components/ui/card';
+import { QRCodeCanvas } from 'qrcode.react';
 import { Printer, RefreshCw, CheckSquare, Square } from 'lucide-react';
 
 const FONTS = { sm: 12, md: 15, lg: 18 };
+// p644: نفس تعبير POS — يلتقط لاحقة الحجم من نهاية الاسم
+const SIZE_RE = /\s+(?:حجم\s*(MEGA|XL|L)|(قطعة|بلاطو|نصف|غير ربع|كامل)|(MEGA|XL|L|Part|Plateau|½|¾|entier|entière|grand))$/;
+const SIZE_ORDER = { 'قطعة': 0, 'Part': 0, 'نصف': 0, '½': 0, 'L': 1, 'غير ربع': 1, '¾': 1, 'XL': 2, 'كامل': 2, 'entier': 2, 'entière': 2, 'grand': 2, 'MEGA': 3, 'بلاطو': 4, 'Plateau': 4 };
 
 export default function MenuPrintPage() {
   const { language } = useLanguage();
@@ -26,6 +31,11 @@ export default function MenuPrintPage() {
   const [showPrice, setShowPrice] = useState(true);
   const [fontSize, setFontSize] = useState('md');
   const [frame, setFrame] = useState(true);     // إطار زخرفي حول المنيو
+  const [groupSizes, setGroupSizes] = useState(true);  // p644: متغيرات الحجم في سطر واحد (مارغريت L/XL/MEGA)
+  const [showQr, setShowQr] = useState(true);   // p644: رمز QR للمنيو العام أسفل المنيو
+  const tenantId = useMemo(() => {
+    try { return JSON.parse(localStorage.getItem('user') || '{}').tenant_id || ''; } catch (_e) { return ''; }
+  }, []);
 
   const dn = (p) => (isAr ? (p.name_ar || p.name_en || p.name) : (p.name_en || p.name_ar || p.name)) || '';
 
@@ -119,6 +129,14 @@ export default function MenuPrintPage() {
                     <input type="checkbox" checked={frame} onChange={e => setFrame(e.target.checked)} data-testid="mp-frame" />
                     <span className="text-xs font-bold">{isAr ? 'إطار زخرفي' : 'Cadre'}</span>
                   </label>
+                  <label className="flex items-center gap-1.5 cursor-pointer">
+                    <input type="checkbox" checked={groupSizes} onChange={e => setGroupSizes(e.target.checked)} data-testid="mp-group-sizes" />
+                    <span className="text-xs font-bold">{isAr ? 'الأحجام في سطر واحد' : 'Tailles en ligne'}</span>
+                  </label>
+                  <label className="flex items-center gap-1.5 cursor-pointer">
+                    <input type="checkbox" checked={showQr} onChange={e => setShowQr(e.target.checked)} data-testid="mp-show-qr" />
+                    <span className="text-xs font-bold">{isAr ? 'رمز QR للمنيو' : 'QR menu'}</span>
+                  </label>
                   <label className="flex items-center gap-1.5">
                     <span className="text-xs font-bold">{isAr ? 'الخط' : 'Police'}</span>
                     <select value={fontSize} onChange={e => setFontSize(e.target.value)}
@@ -171,6 +189,7 @@ export default function MenuPrintPage() {
             <MenuSheet
               isAr={isAr} dir={dir} title={title} cols={cols} showImg={showImg} showPrice={showPrice}
               frame={frame} fs={fs} families={families} famSelected={famSelected} dn={dn} fmt={fmt} priceOf={priceOf}
+              groupSizes={groupSizes} showQr={showQr} tenantId={tenantId}
             />
           </div>
         </div>
@@ -181,6 +200,7 @@ export default function MenuPrintPage() {
           <MenuSheet
             isAr={isAr} dir={dir} title={title} cols={cols} showImg={showImg} showPrice={showPrice}
             frame={frame} fs={fs} families={families} famSelected={famSelected} dn={dn} fmt={fmt} priceOf={priceOf}
+            groupSizes={groupSizes} showQr={showQr} tenantId={tenantId}
             forPrint
           />
         </div>
@@ -190,8 +210,26 @@ export default function MenuPrintPage() {
 }
 
 // ورقة المنيو — مشتركة بين المعاينة والطبع
-function MenuSheet({ isAr, dir, title, cols, showImg, showPrice, frame, fs, families, famSelected, dn, fmt, priceOf, forPrint }) {
+function MenuSheet({ isAr, dir, title, cols, showImg, showPrice, frame, fs, families, famSelected, dn, fmt, priceOf, groupSizes, showQr, tenantId, forPrint }) {
   const anyItem = families.some(([, l]) => famSelected(l).length > 0);
+  // p644: تجميع متغيرات الحجم تحت الاسم الأساسي — «بيتزا مارغريت: L 250 · XL 400 · MEGA 550»
+  const groupItems = (items) => {
+    if (!groupSizes) return items.map(p => ({ base: dn(p), rows: [{ p, size: null }] }));
+    const order = [];
+    const byBase = new Map();
+    items.forEach(p => {
+      const nm = dn(p);
+      const m = nm.match(SIZE_RE);
+      const size = m ? (m[1] || m[2] || m[3]) : null;
+      const base = m ? nm.replace(SIZE_RE, '').trim() : nm;
+      if (!size) { order.push({ base: nm, rows: [{ p, size: null }] }); return; }
+      let g = byBase.get(base);
+      if (!g) { g = { base, rows: [] }; byBase.set(base, g); order.push(g); }
+      g.rows.push({ p, size });
+    });
+    order.forEach(g => g.rows.sort((a, b) => (SIZE_ORDER[a.size] ?? 5) - (SIZE_ORDER[b.size] ?? 5)));
+    return order;
+  };
   return (
     <div dir={dir} data-testid={forPrint ? 'mp-sheet-print' : 'mp-sheet-preview'}
       style={{
@@ -229,18 +267,25 @@ function MenuSheet({ isAr, dir, title, cols, showImg, showPrice, frame, fs, fami
                 <span style={{ flex: 1 }}>{fam}</span>
                 <span style={{ fontSize: fs - 4, fontWeight: 400, color: '#bbb' }}>✦</span>
               </div>
-              {items.map(p => (
-                <div key={p.id} style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 5 }}>
-                  {showImg && p.image_url && (
-                    <img src={p.image_url} alt="" crossOrigin="anonymous"
+              {groupItems(items).map(g => (
+                <div key={g.base} style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 5 }}>
+                  {showImg && (g.rows[0].p.image_url) && (
+                    <img src={g.rows[0].p.image_url} alt="" crossOrigin="anonymous"
                       style={{ width: fs + 22, height: fs + 22, objectFit: 'cover', borderRadius: '50%', border: '1px solid #ddd', flexShrink: 0 }} />
                   )}
-                  <span style={{ fontSize: fs, fontWeight: 600 }}>{dn(p)}</span>
+                  <span style={{ fontSize: fs, fontWeight: 600 }}>{g.base}</span>
                   {showPrice && (
                     <>
                       <span style={{ flex: 1, borderBottom: '1px dotted #c9b98d', marginInline: 4, transform: 'translateY(-4px)' }} />
-                      <span style={{ fontSize: fs, fontWeight: 900, whiteSpace: 'nowrap' }} dir="ltr">
-                        {fmt(priceOf(p))} {isAr ? 'دج' : 'DA'}
+                      <span style={{ fontSize: fs, fontWeight: 900, whiteSpace: 'nowrap' }}>
+                        {g.rows.map((r, i) => (
+                          <span key={i}>
+                            {i > 0 && <span style={{ color: '#c9b98d', fontWeight: 400 }}>{' · '}</span>}
+                            {r.size && <span style={{ fontWeight: 600, color: '#8a6d3b' }}>{r.size}{' '}</span>}
+                            <span dir="ltr">{fmt(priceOf(r.p))}</span>
+                          </span>
+                        ))}
+                        {' '}{isAr ? 'دج' : 'DA'}
                       </span>
                     </>
                   )}
@@ -250,6 +295,17 @@ function MenuSheet({ isAr, dir, title, cols, showImg, showPrice, frame, fs, fami
           );
         })}
       </div>
+      {/* p644: رمز QR للمنيو العام أسفل المنيو المطبوع */}
+      {showQr && tenantId && anyItem && (
+        <div style={{ textAlign: 'center', marginTop: 18, borderTop: '1px solid #d8c9a3', paddingTop: 12 }}>
+          <div style={{ display: 'flex', justifyContent: 'center' }}>
+            <QRCodeCanvas value={`${window.location.origin}/tv/menu/${tenantId}`} size={86} />
+          </div>
+          <div style={{ fontSize: fs - 3, color: '#8a6d3b', fontWeight: 700, marginTop: 4 }}>
+            {isAr ? 'امسح الرمز لتصفح منيو اليوم المحدَّثة' : 'Scannez pour le menu du jour'}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

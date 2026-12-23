@@ -139,9 +139,14 @@ export default function EditProductPage() {
       try {
         const response = await apiClient.get(`/products/${id}`);
         const p = response.data;
+        // p644: خانة الاسم تحمل اسم لغة الواجهة الحالية فقط — الحفظ لا يمس اسم اللغة الأخرى
+        const _isAr = language === 'ar';
         setFormData({
-          name: p.name_en || p.name_ar || '',
+          name: (_isAr ? (p.name_ar || p.name_en) : (p.name_en || p.name_ar)) || '',
+          name_ar_orig: p.name_ar || '',
+          name_en_orig: p.name_en || '',
           description_en: p.description_en || '',
+          description_ar_orig: p.description_ar || '',
           purchase_price: p.purchase_price?.toString() || '0',
           wholesale_price: p.wholesale_price?.toString() || '0',
           super_wholesale_price: p.super_wholesale_price?.toString() || '0',
@@ -534,10 +539,11 @@ export default function EditProductPage() {
     setLoading(true);
     try {
       const payload = {
-        name_en: formData.name,
-        name_ar: formData.name,
+        // p644: الاسم المكتوب يخص لغة الواجهة الحالية؛ اسم اللغة الأخرى يُحفظ كما هو
+        name_en: language === 'ar' ? (formData.name_en_orig || formData.name) : formData.name,
+        name_ar: language === 'ar' ? formData.name : (formData.name_ar_orig || formData.name),
         description_en: formData.description_en,
-        description_ar: formData.description_en,
+        description_ar: formData.description_ar_orig || formData.description_en,  // p644: لا ننسخ الفرنسية فوق العربية
         purchase_price: parseFloat(formData.purchase_price) || 0,
         wholesale_price: parseFloat(formData.wholesale_price) || 0,
         super_wholesale_price: parseFloat(formData.super_wholesale_price) || 0,
@@ -640,6 +646,13 @@ export default function EditProductPage() {
                     <div className="space-y-1">
                       <Label className="text-xs">{isAr ? 'اسم المنتج' : 'Nom du produit'} *</Label>
                       <Input name="name" value={formData.name} onChange={handleChange} required className="h-9" data-testid="product-name-input" placeholder={isAr ? 'يقبل العربية والفرنسية' : 'Accepte arabe et français'} />
+                      {/* p644: الاسم باللغة الأخرى محفوظ — لا يتغير عند الحفظ */}
+                      {((isAr ? formData.name_en_orig : formData.name_ar_orig) || '') && (
+                        <p className="text-[11px] text-muted-foreground" data-testid="product-name-other-lang">
+                          {isAr ? 'بالفرنسية: ' : 'En arabe : '}{isAr ? formData.name_en_orig : formData.name_ar_orig}
+                          {' — '}{isAr ? 'يبقى كما هو' : 'reste inchange'}
+                        </p>
+                      )}
                     </div>
                     <div className="space-y-1">
                       <Label className="text-xs">{isAr ? 'كود المنتج' : 'Code Article'}</Label>
