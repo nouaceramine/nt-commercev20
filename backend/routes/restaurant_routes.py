@@ -10645,6 +10645,10 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
 
         t = await _qr_tenant(tenant_id)
         tdb = get_tenant_db(tenant_id)
+        # p648: الوضع المرن (auto_consume_recipe) — البيع لا يتوقف على المخزون
+        # (مخزون سالب = شراء غير مسجَّل)، فلا يصح إظهار «نفدت» في المنيو العام
+        _flex_gs = await tdb.settings.find_one({"id": "general"}, {"_id": 0, "auto_consume_recipe": 1})
+        _flex = bool((_flex_gs or {}).get("auto_consume_recipe"))
         _fam_docs = await tdb.families.find(
             {}, {"_id": 0, "id": 1, "name": 1, "name_ar": 1}
         ).to_list(500)
@@ -10696,7 +10700,10 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         items = []
         for p in prods:
             r = recipes.get(p["id"])
-            if r:
+            if _flex:
+                # p648: مطعم بالوضع المرن — الأطباق متاحة دائمًا (البيع لا يُحجب بالمخزون)
+                available, remaining = True, None
+            elif r:
                 batches = None
                 for c in r.get("components") or []:
                     q = float(c.get("quantity") or 0)
