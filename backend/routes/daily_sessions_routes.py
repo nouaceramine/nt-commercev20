@@ -21,6 +21,19 @@ def _fc(value):
     return max(-_MAX_MONEY, min(_fz(value), _MAX_MONEY))
 
 
+def _est_cost(prod: dict, sell_price) -> float:
+    """p642: تكلفة فعلية أو تقديرية — إن غاب سعر الشراء (وصفة ناقصة/لا بيانات)
+    يُقدَّر بهامش ربح المنتج estimated_margin_pct (افتراضي 25%) من سعر البيع،
+    فيصبح الربح التقريبي معروفًا لكل المنتجات."""
+    pp = _fc(prod.get("purchase_price"))
+    if pp > 0:
+        return pp
+    m = _fc(prod.get("estimated_margin_pct")) or 25.0
+    m = max(0.0, min(m, 95.0))
+    return round(_fc(sell_price) * (1.0 - m / 100.0), 2)
+
+
+
 def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require_tenant) -> dict:
     from utils.permissions import create_permission_checker
     require_permission = create_permission_checker(db, get_current_user)
@@ -175,7 +188,9 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
                 pid = item.get("product_id")
                 if pid and pid not in pcache:
                     pcache[pid] = await db.products.find_one(
-                        {"id": pid}, {"_id": 0, "purchase_price": 1, "family_id": 1, "family_name": 1}) or {}
+                        {"id": pid}, {"_id": 0, "purchase_price": 1, "retail_price": 1,
+                                      "estimated_margin_pct": 1,
+                                      "family_id": 1, "family_name": 1}) or {}
                 prod = pcache.get(pid) or {}
                 key = prod.get("family_id") or prod.get("family_name") or ""
                 f = fam.setdefault(key, {"family": prod.get("family_name") or "أخرى",
@@ -183,7 +198,7 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
                                          "qty": 0.0, "amount": 0.0})
                 f["qty"] += qty
                 f["amount"] += _fc(sell) * qty
-                cogs += _fc(prod.get("purchase_price")) * qty
+                cogs += _est_cost(prod, sell) * qty  # p642
         cogs = round(cogs, 2)
         fam_ids = [f["family_id"] for f in fam.values() if f["family_id"]]
         fam_docs = (await db.product_families.find(
@@ -330,12 +345,15 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
                 for item in sale.get("items", []):
                     pid = item.get("product_id")
                     if pid:
-                        product = await db.products.find_one({"id": pid}, {"_id": 0, "purchase_price": 1})
+                        product = await db.products.find_one(
+                            {"id": pid},
+                            {"_id": 0, "purchase_price": 1, "retail_price": 1,
+                             "estimated_margin_pct": 1})
                         if product:
                             # p494: أسطر البيع تخزن unit_price (لا price) — كان الربح
                             # يُحسب (0 - cost) فيظهر سالباً دائماً
                             _sell = item.get("price") if item.get("price") is not None else item.get("unit_price", 0)
-                            total_profit += (_fc(_sell) - _fc(product.get("purchase_price"))) * _fc(item.get("quantity"))
+                            total_profit += (_fc(_sell) - _est_cost(product, _sell)) * _fc(item.get("quantity"))  # p642
 
             # p216: debt settlements on the cash drawer within the window count
             # toward expected cash — customer collections add, supplier payments subtract

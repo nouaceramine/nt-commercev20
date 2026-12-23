@@ -71,6 +71,7 @@ class KitchenOrderCreate(BaseModel):
     scheduled_for: Optional[str] = None  # p337: طلبية مجدولة — موعد التجهيز (ISO)
     remind_days: Optional[int] = 1  # p337: تذكير قبل الموعد بيوم أو ثلاثة
     reprint: Optional[bool] = True  # p640: التعديل الصامت — الواجهة ترسل False كي لا يُعاد طبع وصل المطبخ
+    print_ticket: Optional[bool] = True  # p642: تأكيد الطلب دون طبع وصل المطبخ عند False
 
 
 class DiscountIn(BaseModel):
@@ -137,10 +138,12 @@ class OrderSettingsIn(BaseModel):
     # p336: إعدادات طلبات المطعم — نمط الدفع
     payment_mode: str  # prepaid | postpaid
     require_open_session: Optional[bool] = None  # p637: منع البيع بدون حصة عمل مفتوحة
+    visible_family_ids: Optional[List[str]] = None  # p642: العائلات الظاهرة في POS المطعم (فارغة/None = الكل)
 
 
 class PayBody(BaseModel):
     # p336: تأكيد دفع طلب مطبخ
+    receipt: Optional[bool] = True  # p642: طبع وصل الكاشير عند الدفع — اختياري
     method: str = "cash"  # cash | card | debt
     customer_phone: Optional[str] = None  # p356: ولاء — هاتف الزبون عند الدفع
     item_indexes: Optional[List[int]] = (
@@ -207,6 +210,7 @@ class DeliveryOrderCreate(BaseModel):
     delivery_fee: float = 0
     driver_name: Optional[str] = None
     notes: Optional[str] = None
+    print_ticket: Optional[bool] = True  # p642: تأكيد طلب التوصيل دون طبع وصل المطبخ عند False
 
 
 class DeliveryStatusUpdate(BaseModel):
@@ -871,11 +875,12 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                         )
                         updated = await _orders().find_one({"id": active_id})
                         await _publish("kitchen_order.updated", updated, user)
-                        try:  # D2: kitchen thermal ticket (opt-in via printer settings)
-                            from services.escpos import maybe_auto_fire_kitchen_ticket
-                            asyncio.create_task(maybe_auto_fire_kitchen_ticket(db, updated))
-                        except Exception:
-                            pass
+                        if data.print_ticket:  # p642: طبع اختياري عند التأكيد
+                            try:  # D2: kitchen thermal ticket (opt-in via printer settings)
+                                from services.escpos import maybe_auto_fire_kitchen_ticket
+                                asyncio.create_task(maybe_auto_fire_kitchen_ticket(db, updated))
+                            except Exception:
+                                pass
                         return _order_out(updated)
                     # p494: active_order_id يشير لطلب منتهٍ/مفقود — حرّر ذرّيًا وأعد
                     freed = await _tables().update_one(
@@ -926,11 +931,12 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 {"$set": {"status": "occupied", "active_order_id": doc["id"]}},
             )
         await _publish("kitchen_order.created", doc, user)
-        try:  # D2: kitchen thermal ticket (opt-in via printer settings)
-            from services.escpos import maybe_auto_fire_kitchen_ticket
-            asyncio.create_task(maybe_auto_fire_kitchen_ticket(db, doc))
-        except Exception:
-            pass
+        if data.print_ticket:  # p642: طبع اختياري عند التأكيد
+            try:  # D2: kitchen thermal ticket (opt-in via printer settings)
+                from services.escpos import maybe_auto_fire_kitchen_ticket
+                asyncio.create_task(maybe_auto_fire_kitchen_ticket(db, doc))
+            except Exception:
+                pass
         return _order_out(doc)
 
     @router.put("/kitchen-orders/{order_id}/status")
@@ -5479,8 +5485,17 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         days = max(1, min(int(days), 365))
         since = _now() - timedelta(days=days)
         cost = {}
-        async for pr in db.products.find({}, {"_id": 0, "id": 1, "purchase_price": 1}):
-            cost[pr.get("id")] = float(pr.get("purchase_price") or 0)
+        async for pr in db.products.find(
+            {},
+            {"_id": 0, "id": 1, "purchase_price": 1, "retail_price": 1,
+             "estimated_margin_pct": 1},
+        ):
+            pp = float(pr.get("purchase_price") or 0)
+            if pp <= 0:  # p642: لا بيانات تكلفة كافية (وصفة ناقصة) — هامش تقديري
+                m = float(pr.get("estimated_margin_pct") or 25)
+                m = max(0.0, min(m, 95.0))
+                pp = round(float(pr.get("retail_price") or 0) * (1 - m / 100), 2)
+            cost[pr.get("id")] = pp
         rows = (
             await _orders()
             .find(
@@ -8020,7 +8035,8 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             updated = await _orders().find_one({"id": order_id})
             await _publish("kitchen_order.updated", updated, user)
             # p640: وصل الزبون على طابعة الكاشير (role=receipt) — fire-and-forget
-            if sale_id:
+            # p642: يُتخطى إن أُرسل receipt=False (دفع دون طباعة)
+            if sale_id and data.receipt:
                 try:
                     from services.escpos import enqueue_receipt_tickets
 
@@ -8895,12 +8911,13 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         }
         await _orders().insert_one(kdoc)
         await _publish("kitchen_order.created", kdoc, user)
-        try:  # p624: طلبات التوصيل تُطبع على طابعة المطبخ مثل بقية الطلبات
-            from services.escpos import maybe_auto_fire_kitchen_ticket
+        if data.print_ticket:  # p642: طبع اختياري عند التأكيد
+            try:  # p624: طلبات التوصيل تُطبع على طابعة المطبخ مثل بقية الطلبات
+                from services.escpos import maybe_auto_fire_kitchen_ticket
 
-            asyncio.create_task(maybe_auto_fire_kitchen_ticket(db, kdoc))
-        except Exception:
-            pass
+                asyncio.create_task(maybe_auto_fire_kitchen_ticket(db, kdoc))
+            except Exception:
+                pass
         doc = {
             "id": f"dlv_{uuid.uuid4().hex[:12]}",
             "code": await _delivery_code(),
@@ -9733,6 +9750,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         return {
             "payment_mode": doc.get("payment_mode") or "postpaid",
             "require_open_session": bool(doc.get("require_open_session")),  # p637
+            "visible_family_ids": doc.get("visible_family_ids") or [],  # p642
         }
 
     @router.put("/settings/orders")
@@ -9746,6 +9764,10 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         _set = {"payment_mode": data.payment_mode}
         if data.require_open_session is not None:  # p637
             _set["require_open_session"] = bool(data.require_open_session)
+        if data.visible_family_ids is not None:  # p642: قائمة بيضاء — [] تعني إظهار الكل
+            _set["visible_family_ids"] = [
+                str(f) for f in data.visible_family_ids if f
+            ]
         await db.restaurant_settings.update_one(
             {"_id": "order_settings"},
             {"$set": _set},

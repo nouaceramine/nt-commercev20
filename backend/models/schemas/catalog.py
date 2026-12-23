@@ -222,6 +222,10 @@ class ProductUpdate(BaseModel):
     force_qty_entry: Optional[bool] = None
     force_price_entry: Optional[bool] = None
     serial_number_tracking: Optional[bool] = None
+    # p642: نسبة الربح التقديرية % — تُستخدم لتقدير التكلفة عند غياب سعر الشراء
+    # (وصفة ناقصة/لا بيانات). الافتراضي 25% يطبَّق عند غياب الحقل.
+    estimated_margin_pct: Optional[float] = Field(default=None, ge=0, le=95,
+                                                  allow_inf_nan=False)
 
     @field_validator('name_en')
     @classmethod

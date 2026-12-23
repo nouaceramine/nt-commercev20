@@ -80,6 +80,10 @@ export default function RestaurantPOSPage() {
   const [topQty, setTopQty] = useState({}); // p591: كميات الأكثر مبيعًا لشريط الإضافة السريعة
   const [payMode, setPayMode] = useState('postpaid');
   const [reqSess, setReqSess] = useState(false);  // p637: منع البيع بدون حصة مفتوحة (إعداد المطعم)
+  const [visFamIds, setVisFamIds] = useState([]);  // p642: العائلات المسموح ظهورها في POS (فارغة = الكل)
+  const [visDlgOpen, setVisDlgOpen] = useState(false);  // p642: حوار تحديد العائلات الظاهرة
+  const [visSel, setVisSel] = useState({});  // p642: تحديد مؤقت داخل الحوار {family_name: bool}
+  const [printTicket, setPrintTicket] = useState(true);  // p642: طبع الوصل عند تأكيد الطلب/الدفع — اختياري
   const [selTable, setSelTable] = useState(null);
   const [cart, setCart] = useState([]); // {key, product_id, name, price, qty, mods}
   const [search, setSearch] = useState('');
@@ -300,6 +304,7 @@ export default function RestaurantPOSPage() {
       }
       setPayMode(pm.data?.payment_mode || 'postpaid');
       setReqSess(!!(pm.data && pm.data.require_open_session));  // p637
+      setVisFamIds(Array.isArray(pm.data?.visible_family_ids) ? pm.data.visible_family_ids : []);  // p642
       setFamStats(fs.data?.families || []);
       setIngredients(((ig.data && ig.data.items) || ig.data || []));  // p602
     } catch (_e) { /* صامت */ }
@@ -314,8 +319,24 @@ export default function RestaurantPOSPage() {
     return () => { un1 && un1(); un2 && un2(); clearInterval(poll); stopRealtime(); };
   }, [fetchAll]);
 
+  // p642: حفظ العائلات الظاهرة — كلها محددة = قائمة فارغة (إظهار الكل)
+  const saveVisibleFamilies = async () => {
+    try {
+      const ids = families.filter(f => visSel[f]).map(f => famIdOf[f]).filter(Boolean);
+      const allChecked = families.every(f => visSel[f]);
+      await apiClient.put('/restaurant/settings/orders', {
+        payment_mode: payMode,
+        visible_family_ids: allChecked ? [] : ids,
+      });
+      setVisFamIds(allChecked ? [] : ids);
+      setVisDlgOpen(false);
+      toast.success(isAr ? 'حُفظت العائلات الظاهرة في POS' : 'Familles visibles enregistrees');
+    } catch (e) { toast.error(errText(e)); }
+  };
+
   const dishes = useMemo(() => {
     let list = products;
+    if (visFamIds.length) list = list.filter(p => !p.family_id || visFamIds.includes(p.family_id));  // p642: إخفاء منتجات العائلات غير المسموحة
     if (search.trim()) {
       const q = search.trim();
       list = list.filter(p => (p.name_ar || '').includes(q) || (p.name || '').toLowerCase().includes(q.toLowerCase()) || (p.name_en || '').toLowerCase().includes(q.toLowerCase()) || (p.barcode || '') === q);  // p602: بحث بالاسمين
@@ -323,7 +344,7 @@ export default function RestaurantPOSPage() {
     if (fam) list = list.filter(p => (p.family_name || '') === fam);
     const rank = new Map(topIds.map((id, i) => [id, i]));
     return [...list].sort((a, b) => (rank.get(a.id) ?? 9999) - (rank.get(b.id) ?? 9999));
-  }, [products, search, fam, topIds]);
+  }, [products, search, fam, topIds, visFamIds]);
 
   // p558: جلب ملخص اليوم + تسجيل مصروف سريع
   const OPS_CATS = ['أجور عمال', 'مشتريات يومية', 'تكاليف تشغيل', 'هدر وتلف', 'أخرى'];
@@ -357,6 +378,12 @@ export default function RestaurantPOSPage() {
   };
 
   const families = useMemo(() => [...new Set(products.map(p => p.family_name).filter(Boolean))], [products]);
+  const famIdOf = useMemo(() => { const m = {}; for (const p of products) if (p.family_name && p.family_id && !m[p.family_name]) m[p.family_name] = p.family_id; return m; }, [products]);  // p642: اسم العائلة -> معرفها
+  const visibleFamilies = useMemo(() => !visFamIds.length ? families : families.filter(f => visFamIds.includes(famIdOf[f])), [families, visFamIds, famIdOf]);  // p642: القائمة البيضاء — فارغة تعني الكل
+  // p642: إن أُخفيت العائلة المحددة حاليًا نرجع إلى «الكل»
+  useEffect(() => {
+    if (fam && visFamIds.length && !visFamIds.includes(famIdOf[fam])) setFam('');
+  }, [fam, visFamIds, famIdOf]);
   const prodById = useMemo(() => new Map([...ingredients, ...products].map(p => [p.id, p])), [products, ingredients]);  // p602: ترجمة الإضافات وسطر السلة
   const familyAr = useMemo(() => { const m = {}; for (const p of products) if (p.family_name && !m[p.family_name]) m[p.family_name] = p.family_name_ar || ''; return m; }, [products]);  // p602
   // p561: أيقونة العائلة = أول صورة منتج فيها
@@ -524,6 +551,7 @@ export default function RestaurantPOSPage() {
     })),
     source: 'pos',
     customer_phone: custPhone.trim() || null,  // p356
+    print_ticket: printTicket,  // p642: تأكيد الطلب دون طبع وصل المطبخ عند إطفاء الخيار
   });
 
   const sendToKitchen = async () => {
@@ -552,7 +580,7 @@ export default function RestaurantPOSPage() {
     const ord = await sendToKitchen();
     if (!ord) return;
     try {
-      const _pr = await apiClient.post(`/restaurant/kitchen-orders/${ord.id}/pay`, { method: 'cash' });
+      const _pr = await apiClient.post(`/restaurant/kitchen-orders/${ord.id}/pay`, { method: 'cash', receipt: printTicket });  // p642: طبع وصل الكاشير اختياري
       toast.success(isAr ? 'دُفع كاش — الطلب في المطبخ' : 'Paye cash');
       if (_pr.data?.loyalty_earned) toast.success(isAr ? `كسب الزبون ${_pr.data.loyalty_earned} نقطة ولاء` : `+${_pr.data.loyalty_earned} pts`);
       fetchAll();
@@ -562,7 +590,7 @@ export default function RestaurantPOSPage() {
   const payOrder = async (oid) => {
     playCashSound();  // p629: صوت علبة النقود — تأكيد دفع كاش من الفاتورة
     try {
-      const _pr = await apiClient.post(`/restaurant/kitchen-orders/${oid}/pay`, { method: 'cash' });
+      const _pr = await apiClient.post(`/restaurant/kitchen-orders/${oid}/pay`, { method: 'cash', receipt: printTicket });  // p642: طبع وصل الكاشير اختياري
       toast.success(isAr ? 'أُكّد الدفع' : 'Paiement confirme');
       if (_pr.data?.loyalty_earned) toast.success(isAr ? `كسب الزبون ${_pr.data.loyalty_earned} نقطة ولاء` : `+${_pr.data.loyalty_earned} pts`);
       setBill(null);
@@ -626,6 +654,7 @@ export default function RestaurantPOSPage() {
         delivery_fee: Number(String(delivFee).replace(',', '.')) || 0,
         notes: null,
         items: payload().items,
+        print_ticket: printTicket,  // p642: تأكيد طلب التوصيل دون طبع وصل المطبخ عند إطفاء الخيار
       });
       toast.success((isAr ? 'سُجّل طلب التوصيل ' : 'Livraison enregistree ') + (r.data.code || ''));
       setCart([]); setSelLine(null); setCustPhone(''); setEditingOrder(null);  // p633
@@ -890,6 +919,11 @@ export default function RestaurantPOSPage() {
         data-testid="resto-cust-phone"
         inputMode="tel"
       />
+      {/* p642: طباعة الوصل عند تأكيد الطلب/الدفع — اختيارية (وصل المطبخ + وصل الكاشير) */}
+      <label className="flex items-center gap-2 text-xs font-bold text-muted-foreground select-none cursor-pointer border rounded-lg px-2 py-1.5 bg-background">
+        <input type="checkbox" checked={printTicket} onChange={e => setPrintTicket(e.target.checked)} className="h-4 w-4" data-testid="resto-print-ticket" />
+        {isAr ? 'طباعة الوصل عند تأكيد الطلب والدفع — أطفئها للتأكيد دون طباعة' : 'Imprimer le ticket a la confirmation (commande + paiement)'}
+      </label>
       <div className="flex gap-2">
         {editingOrder ? (
           <Button className="w-full min-h-[52px] text-base bg-amber-600 hover:bg-amber-700 text-white" disabled={sending || !cart.length}
@@ -996,7 +1030,7 @@ export default function RestaurantPOSPage() {
               </div>
             )}
           </div>
-          <div className="hidden lg:flex items-center gap-2">
+          <div className="hidden lg:flex flex-wrap items-center gap-2">  {/* p642: صفّان أفقيان — التفاف بدل السحب يمينًا/يسارًا */}
             <div className="flex border rounded-lg overflow-hidden" data-testid="resto-mode">
               <button onClick={() => setMode('tables')} data-testid="resto-mode-tables"
                 className={`px-4 py-2 text-sm font-semibold min-h-[44px] ${mode === 'tables' ? 'bg-primary text-primary-foreground' : 'bg-background'}`}>
@@ -1264,21 +1298,27 @@ export default function RestaurantPOSPage() {
             ))}
           </div>
         )}
-        <div className="flex flex-wrap gap-1.5 pb-1" data-testid="resto-families">  {/* p637: كل العائلات ظاهرة بلا سحب — التفاف على سطرين بأزرار أصغر */}
+        <div className="flex flex-wrap items-center gap-2 pb-1" data-testid="resto-families">  {/* p637+p642: كل العائلات ظاهرة بلا سحب — التفاف، مع تكبير الأيقونات والخط للوضوح */}
           <button onClick={() => setFam('')} data-testid="resto-fam-all"
-            className={`px-2.5 py-1 rounded-full text-xs font-extrabold border-2 ${!fam ? 'bg-primary text-primary-foreground border-primary' : 'border-slate-400'}`}>
+            className={`px-3 py-1.5 rounded-full text-sm font-extrabold border-2 ${!fam ? 'bg-primary text-primary-foreground border-primary' : 'border-slate-400'}`}>
             {isAr ? 'الكل' : 'Tout'}
           </button>
-          {families.map(f => (
+          {visibleFamilies.map(f => (
             <button key={f} onClick={() => setFam(fam === f ? '' : f)} data-testid={`resto-fam-${f}`}
               style={fam === f ? {} : { borderColor: famColor(f), color: famColor(f) }}  // p625: لون مميز لكل عائلة
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-extrabold border-2 ${fam === f ? 'bg-primary text-primary-foreground border-primary' : ''}`}>
+              className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-sm font-extrabold border-2 ${fam === f ? 'bg-primary text-primary-foreground border-primary' : ''}`}>
               {familyImgs[f]
-                ? <img src={familyImgs[f]} alt="" className="h-5 w-5 rounded-full object-cover border" loading="lazy" />
-                : <span className="h-3 w-3 rounded-full inline-block shrink-0" style={{ background: famColor(f) }} />}  {/* p625: نقطة ملونة عند غياب الصورة */}
+                ? <img src={familyImgs[f]} alt="" className="h-8 w-8 rounded-full object-cover border" loading="lazy" />
+                : <span className="h-4 w-4 rounded-full inline-block shrink-0" style={{ background: famColor(f) }} />}  {/* p625: نقطة ملونة عند غياب الصورة */}
               {(isAr && familyAr[f]) ? familyAr[f] : f}
             </button>
           ))}
+          {/* p642: تحديد العائلات المسموح ظهورها في POS */}
+          <button onClick={() => { setVisSel(Object.fromEntries(families.map(f => [f, !visFamIds.length || visFamIds.includes(famIdOf[f])]))); setVisDlgOpen(true); }}
+            data-testid="resto-fam-vis-btn" title={isAr ? 'تحديد العائلات الظاهرة في POS' : 'Familles visibles dans le POS'}
+            className="flex items-center justify-center h-9 w-9 rounded-full border-2 border-slate-400 text-muted-foreground hover:bg-accent active:scale-95 transition-transform">
+            <SlidersHorizontal className="h-4 w-4" />
+          </button>
         </div>
 
         {/* p588b: ديسكتوب — المنتجات يمينًا ولوحة الطلب الحالي يسارًا */}
@@ -1312,7 +1352,7 @@ export default function RestaurantPOSPage() {
                 </span>
               )}
               <div className="p-1 flex-1 flex flex-col justify-between">  {/* p628: مضغوط */}
-                <div className="text-xs font-extrabold leading-tight line-clamp-2">{g.base}</div>  {/* p625: خط أخشن */}
+                <div className="text-sm font-extrabold leading-snug line-clamp-2">{g.base}</div>  {/* p642: خط اسم المنتج أكبر للوضوح — حجم الصورة ثابت */}
                 <div className="text-primary font-extrabold text-sm">
                   {g.variants.length > 1
                     ? `${fmt(g.variants[0].retail_price)}+`
@@ -1509,6 +1549,42 @@ export default function RestaurantPOSPage() {
               <Monitor className="h-5 w-5 ml-2" />{isAr ? 'فتح شاشة الزبون' : "Ouvrir l'ecran client"}
             </Button>
             <p className="text-[11px] text-muted-foreground text-center leading-relaxed">{isAr ? 'افتح النافذة ثم اسحبها إلى الشاشة المقابلة للزبون واضغط F11 لملء الشاشة — تعمل على نفس الجهاز والمتصفح.' : 'Glissez la fenetre sur l ecran client puis F11 — meme appareil et navigateur.'}</p>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* p642: تحديد العائلات المسموح ظهورها في POS المطعم */}
+      <Dialog open={visDlgOpen} onOpenChange={setVisDlgOpen}>
+        <DialogContent dir="rtl" className="max-w-md" data-testid="fam-vis-dialog">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2"><SlidersHorizontal className="h-5 w-5" />{isAr ? 'العائلات الظاهرة في POS' : 'Familles visibles dans le POS'}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-2">
+            <p className="text-sm text-muted-foreground">{isAr ? 'حدّد عائلات المنتجات التي تظهر في واجهة POS المطعم — العائلة غير المحددة تُخفى مع منتجاتها. تحديد الكل = إظهار كل العائلات.' : 'Cochez les familles autorisees — une famille decochee est masquee avec ses produits.'}</p>
+            <div className="flex gap-2">
+              <Button variant="outline" size="sm" onClick={() => setVisSel(Object.fromEntries(families.map(f => [f, true])))} data-testid="fam-vis-all">{isAr ? 'تحديد الكل' : 'Tout cocher'}</Button>
+              <Button variant="outline" size="sm" onClick={() => setVisSel(Object.fromEntries(families.map(f => [f, false])))} data-testid="fam-vis-none">{isAr ? 'إلغاء تحديد الكل' : 'Tout decocher'}</Button>
+            </div>
+            <div className="max-h-[50vh] overflow-y-auto space-y-1.5">
+              {families.map(f => (
+                <label key={f} className="flex items-center justify-between border rounded-lg px-3 py-2 cursor-pointer" data-testid={`fam-vis-row-${f}`}>
+                  <span className="flex items-center gap-2 font-bold text-sm">
+                    {familyImgs[f]
+                      ? <img src={familyImgs[f]} alt="" className="h-7 w-7 rounded-full object-cover border" loading="lazy" />
+                      : <span className="h-3.5 w-3.5 rounded-full inline-block shrink-0" style={{ background: famColor(f) }} />}
+                    {(isAr && familyAr[f]) ? familyAr[f] : f}
+                  </span>
+                  <input type="checkbox" className="h-5 w-5" checked={!!visSel[f]}
+                    onChange={(e) => setVisSel(prev => ({ ...prev, [f]: e.target.checked }))} />
+                </label>
+              ))}
+            </div>
+            {!families.some(f => visSel[f]) && (
+              <p className="text-[11px] text-red-600 font-bold">{isAr ? 'تنبيه: إلغاء تحديد كل العائلات يخفي كل المنتجات من الشاشة' : 'Attention: tout decocher masque tous les produits'}</p>
+            )}
+            <Button className="w-full min-h-[48px] text-base" onClick={saveVisibleFamilies} data-testid="fam-vis-save">
+              {isAr ? 'حفظ' : 'Enregistrer'}
+            </Button>
           </div>
         </DialogContent>
       </Dialog>

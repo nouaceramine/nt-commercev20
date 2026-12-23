@@ -89,6 +89,7 @@ export default function EditProductPage() {
     wholesale_price: '0',
     super_wholesale_price: '0',
     retail_price: '0',
+    estimated_margin_pct: '',  // p642: نسبة الربح التقديرية % — فارغة = الافتراضي 25%
     tariff_a: '0',
     tariff_b: '0',
     tariff_c: '0',
@@ -145,6 +146,7 @@ export default function EditProductPage() {
           wholesale_price: p.wholesale_price?.toString() || '0',
           super_wholesale_price: p.super_wholesale_price?.toString() || '0',
           retail_price: p.retail_price?.toString() || '0',
+          estimated_margin_pct: (p.estimated_margin_pct != null) ? p.estimated_margin_pct.toString() : '',  // p642
           tariff_a: p.tariff_a?.toString() || '0',
           tariff_b: p.tariff_b?.toString() || '0',
           tariff_c: p.tariff_c?.toString() || '0',
@@ -540,6 +542,7 @@ export default function EditProductPage() {
         wholesale_price: parseFloat(formData.wholesale_price) || 0,
         super_wholesale_price: parseFloat(formData.super_wholesale_price) || 0,
         retail_price: parseFloat(formData.retail_price) || 0,
+        ...(formData.estimated_margin_pct !== '' ? { estimated_margin_pct: Math.max(0, Math.min(95, parseFloat(formData.estimated_margin_pct) || 0)) } : {}),  // p642: فارغة = يبقى الافتراضي 25%
         tariff_a: parseFloat(formData.tariff_a) || 0,
         tariff_b: parseFloat(formData.tariff_b) || 0,
         tariff_c: parseFloat(formData.tariff_c) || 0,
@@ -768,6 +771,12 @@ export default function EditProductPage() {
                     <div className="space-y-1">
                       <Label className="text-xs">{t.retailPrice}</Label>
                       <Input name="retail_price" type="number" step="0.01" min="0" value={formData.retail_price} onChange={handleChange} className="h-9" data-testid="retail-price-input" />
+                    </div>
+                    {/* p642: نسبة الربح التقديرية — تُقدَّر بها التكلفة عند غياب سعر الشراء (وصفة ناقصة/لا بيانات) */}
+                    <div className="space-y-1">
+                      <Label className="text-xs">{isAr ? 'نسبة الربح التقديرية %' : 'Marge estimee %'}</Label>
+                      <Input name="estimated_margin_pct" type="number" step="1" min="0" max="95" value={formData.estimated_margin_pct} onChange={handleChange} className="h-9" placeholder="25" data-testid="estimated-margin-input" />
+                      <p className="text-[10px] text-muted-foreground leading-tight">{isAr ? 'تُستخدم لحساب الأرباح بالتقريب إذا لم توجد وصفة/سعر شراء — فارغة = 25%' : 'Utilisee si pas de recette/prix d achat — vide = 25%'}</p>
                     </div>
                   </div>
 
