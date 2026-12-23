@@ -48,6 +48,7 @@ export default function TablesMapPage() {
   const [social, setSocial] = useState({ instagram: '', facebook: '', tiktok: '', google_maps: '', whatsapp: '', website: '' });  // p334
   const [savingSocial, setSavingSocial] = useState(false);  // p334
   const [payMode, setPayMode] = useState('postpaid');  // p336
+  const [autoServe, setAutoServe] = useState('0');  // p643: جاهزية تلقائية بعد N دقيقة من طبع الوصل (0 = يدوي) — للمطبخ بلا شاشة
   const [kiosk, setKiosk] = useState({ enabled: false, counter_name: 'كشك', require_phone: false });  // p360
   const [savingKiosk, setSavingKiosk] = useState(false);  // p360
   // p337: خصومات + طلبيات مجدولة
@@ -97,7 +98,7 @@ export default function TablesMapPage() {
   // p334: تحميل/حفظ روابط التواصل
   useEffect(() => {
     apiClient.get('/restaurant/settings/social').then(r => setSocial(prev => ({ ...prev, ...(r.data || {}) }))).catch(() => {});
-    apiClient.get('/restaurant/settings/orders').then(r => setPayMode(r.data?.payment_mode || 'postpaid')).catch(() => {});  // p336
+    apiClient.get('/restaurant/settings/orders').then(r => { setPayMode(r.data?.payment_mode || 'postpaid'); setAutoServe(String(r.data?.auto_serve_minutes || 0)); }).catch(() => {});  // p336+p643
     apiClient.get('/restaurant/settings/kiosk').then(r => setKiosk(prev => ({ ...prev, ...(r.data || {}) }))).catch(() => {});  // p360
   }, []);
 
@@ -626,6 +627,19 @@ export default function TablesMapPage() {
     } catch (e) { toast.error(errText(e)); }
   };
 
+  // p643: جاهزية تلقائية — الطلب «قيد التحضير» يصبح «جاهز» بعد N دقيقة من طبع وصل المطبخ
+  // يغني عن شاشة المطبخ إلى حين اقتناء حاسوب (PUT يتطلب payment_mode دائمًا)
+  const saveAutoServe = async (v) => {
+    const n = Math.max(0, Math.min(720, parseInt(v, 10) || 0));
+    try {
+      await apiClient.put('/restaurant/settings/orders', { payment_mode: payMode, auto_serve_minutes: n });
+      setAutoServe(String(n));
+      toast.success(isAr
+        ? (n > 0 ? `الطلب يصبح «جاهز» تلقائيًا بعد ${n} دقيقة من الطبع` : 'الجاهزية التلقائية موقوفة — وسم «جاهز» يدوي')
+        : 'Enregistre');
+    } catch (e) { toast.error(errText(e)); }
+  };
+
   // p360: حفظ إعدادات الكشك الذاتي
   const saveKiosk = async (patch) => {
     const next = { ...kiosk, ...patch };
@@ -643,7 +657,7 @@ export default function TablesMapPage() {
   const [moveTarget, setMoveTarget] = useState('');  // p396: وجهة نقل الطلب
   const [splitSel, setSplitSel] = useState([]);
   const [receipt, setReceipt] = useState(null);  // p372: فاتورة الزبون للطباعة
-  const [printMode, setPrintMode] = useState(null);  // p375: receipt | z — أي منطقة طباعة تظهر
+  const [printMode, setPrintMode] = useState(null);  // p375: receipt | z | qrsheet — أي منطقة طباعة تظهر  (p643: qrsheet)
   const [soundOn, setSoundOn] = useState(() => localStorage.getItem('waiter_sound') !== '0');  // p378
   const [splitMethod, setSplitMethod] = useState('cash');
   // p396: نقل الطلب النشط إلى طاولة أخرى — يحرّر الحالية ويشغل الهدف
@@ -850,6 +864,11 @@ export default function TablesMapPage() {
               onClick={() => { const v = !soundOn; setSoundOn(v); localStorage.setItem('waiter_sound', v ? '1' : '0'); toast.success(v ? (isAr ? 'التنبيه الصوتي مفعّل' : 'Son active') : (isAr ? 'التنبيه الصوتي متوقف' : 'Son coupe')); }}>
               {soundOn ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
             </Button>
+            <Button variant="outline" size="sm" data-testid="qr-sheet-print"
+              title={isAr ? 'طباعة ورقة QR — المنيو العام + رمز كل طاولة' : 'Imprimer les QR'}
+              onClick={() => { setPrintMode('qrsheet'); setTimeout(() => { try { window.print(); } catch (_e) {} }, 300); }}>
+              <QrCode className="h-4 w-4 ml-1" />{isAr ? 'طباعة QR' : 'QR'}
+            </Button>
             <Button variant="outline" size="sm" onClick={fetchAll} data-testid="tables-refresh">
               <RefreshCw className="h-4 w-4 ml-1" /> {isAr ? 'تحديث' : 'Rafraichir'}
             </Button>
@@ -899,6 +918,14 @@ export default function TablesMapPage() {
                 <SelectItem value="prepaid" data-testid="payment-mode-prepaid">{isAr ? 'الدفع مسبقًا — لا يدخل المطبخ إلا بعد تأكيد الدفع' : 'Paiement anticipe'}</SelectItem>
               </SelectContent>
             </Select>
+            {/* p643: جاهزية تلقائية بلا شاشة مطبخ — الوصل المطبوع يكفي، وبعد N دقيقة يُوسم «جاهز» */}
+            <div className="flex items-center gap-2 border-r pr-3 mr-1" data-testid="auto-serve-row">
+              <label className="text-xs font-bold text-muted-foreground whitespace-nowrap" htmlFor="auto-serve-minutes">{isAr ? 'وسم «جاهز» تلقائيًا بعد' : 'Pret auto apres'}</label>
+              <Input id="auto-serve-minutes" value={autoServe} onChange={e => setAutoServe(e.target.value)}
+                onBlur={() => saveAutoServe(autoServe)} onKeyDown={e => { if (e.key === 'Enter') e.target.blur(); }}
+                inputMode="numeric" dir="ltr" className="h-9 w-16 text-center font-bold" data-testid="auto-serve-minutes" />
+              <span className="text-xs text-muted-foreground whitespace-nowrap">{isAr ? 'دقيقة من الطبع (0 = يدوي — للمطبخ بلا حاسوب)' : 'min (0 = manuel)'}</span>
+            </div>
           </CardContent>
         </Card>
 
@@ -1841,6 +1868,34 @@ export default function TablesMapPage() {
                 ))}
               </div>
             )}
+          </div>
+        )}
+        {/* p643: ورقة طباعة QR — المنيو العام أولًا ثم رمز دائم لكل طاولة (تُطبع مرة واحدة) */}
+        {printMode === 'qrsheet' && (
+          <div id="qr-print" className="hidden print:block" dir="rtl" data-testid="qr-print">
+            <style>{`@media print { body * { visibility: hidden; } #qr-print, #qr-print * { visibility: visible; } #qr-print { position: absolute; inset: 0; background: #fff; color: #000; padding: 16px; font-family: sans-serif; } .qr-cell { break-inside: avoid; } }`}</style>
+            <div style={{ textAlign: 'center', borderBottom: '2px solid #000', paddingBottom: 10, marginBottom: 14 }}>
+              <div style={{ fontSize: 24, fontWeight: 900 }}>{isAr ? 'رموز QR للزبائن' : 'QR clients'}</div>
+              <div style={{ fontSize: 13, color: '#444' }}>{isAr ? 'امسح الرمز بهاتفك — الرموز دائمة ولا تتغير' : 'Scannez avec votre telephone'}</div>
+            </div>
+            <div className="qr-cell" style={{ textAlign: 'center', border: '3px solid #000', borderRadius: 16, padding: 14, marginBottom: 18, maxWidth: 420, marginInline: 'auto' }}>
+              <div style={{ fontSize: 20, fontWeight: 900, marginBottom: 6 }}>{isAr ? 'المنيو العام — تصفح قائمتنا' : 'Menu general'}</div>
+              <div style={{ display: 'flex', justifyContent: 'center' }}>
+                <QRCodeCanvas value={`${window.location.origin}/tv/menu/${user?.tenant_id}`} size={200} />
+              </div>
+              <div style={{ fontSize: 11, color: '#555', marginTop: 6, wordBreak: 'break-all' }} dir="ltr">{`${window.location.origin}/tv/menu/${user?.tenant_id}`}</div>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 14 }}>
+              {(tables || []).map(t => (
+                <div key={t.id} className="qr-cell" style={{ textAlign: 'center', border: '2px dashed #000', borderRadius: 12, padding: 10 }}>
+                  <div style={{ fontSize: 18, fontWeight: 900, marginBottom: 4 }}>{isAr ? 'طاولة' : 'Table'} {t.name}{t.zone ? ` · ${t.zone}` : ''}</div>
+                  <div style={{ display: 'flex', justifyContent: 'center' }}>
+                    <QRCodeCanvas value={`${window.location.origin}/r/${user?.tenant_id}/${t.id}`} size={150} />
+                  </div>
+                  <div style={{ fontSize: 12, fontWeight: 700, marginTop: 4 }}>{isAr ? 'امسح واطلب من طاولتك' : 'Scannez et commandez'}</div>
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </div>

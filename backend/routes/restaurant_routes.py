@@ -52,6 +52,7 @@ class KitchenItem(BaseModel):
     unit_price: Optional[float] = None  # p311: server-side price snapshot (QR orders)
     modifiers: Optional[List[dict]] = None  # p311: structured modifier choices
     removed_ingredients: Optional[List[dict]] = None  # p621: «بدون» — مكوّنات يحذفها الزبون
+    takeaway: Optional[bool] = False  # p643: سفري — صنف يُؤخذ مع الزبون؛ يُفصل في وصل المطبخ عن أصناف الطاولة
 
 
 class ExtrasManagerUpdate(BaseModel):
@@ -139,6 +140,7 @@ class OrderSettingsIn(BaseModel):
     payment_mode: str  # prepaid | postpaid
     require_open_session: Optional[bool] = None  # p637: منع البيع بدون حصة عمل مفتوحة
     visible_family_ids: Optional[List[str]] = None  # p642: العائلات الظاهرة في POS المطعم (فارغة/None = الكل)
+    auto_serve_minutes: Optional[int] = None  # p643: جاهزية تلقائية بعد طبع وصل المطبخ بـ N دقيقة (0/None = يدوي)
 
 
 class PayBody(BaseModel):
@@ -146,6 +148,7 @@ class PayBody(BaseModel):
     receipt: Optional[bool] = True  # p642: طبع وصل الكاشير عند الدفع — اختياري
     method: str = "cash"  # cash | card | debt
     customer_phone: Optional[str] = None  # p356: ولاء — هاتف الزبون عند الدفع
+    received: Optional[float] = None  # p643: المبلغ المستلم من الزبون نقدًا — يُحسب منه الباقي المُرجَع
     item_indexes: Optional[List[int]] = (
         None  # p366: تقسيم الفاتورة — فهارس العناصر في هذه الدفعة (None = كل غير المدفوع)
     )
@@ -737,6 +740,23 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             )
             d["status"] = "pending"
             await _publish("kitchen_order.created", d, user)
+        # p643: جاهزية تلقائية بلا شاشة مطبخ — الطلب المطبوع (preparing) يُعلَّم
+        # «جاهز» (served) بعد auto_serve_minutes من آخر تحديث/طبع
+        _as = (
+            await db.restaurant_settings.find_one(
+                {"_id": "order_settings"}, {"_id": 0, "auto_serve_minutes": 1}
+            )
+            or {}
+        )
+        _asm = int(_as.get("auto_serve_minutes") or 0)
+        if _asm > 0:
+            from datetime import timedelta as _td
+
+            _cut = _now() - _td(minutes=_asm)
+            await _orders().update_many(
+                {"status": "preparing", "updated_at": {"$lte": _cut}},
+                {"$set": {"status": "served", "updated_at": _now()}},
+            )
         q = {}
         if status:
             q["status"] = status
@@ -7946,6 +7966,24 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 round(final_total - paid_so_far, 2) if last_part else round(sub * ratio, 2),
             )
             part_disc = round(max(0.0, sub - part), 2)
+            # p643: حساب الباقي المُرجَع للزبون — المستلم نقدًا يجب أن يغطي الدفعة
+            received = None
+            change = None
+            if data.received is not None:
+                if data.method != "cash":
+                    raise HTTPException(
+                        status_code=400,
+                        detail="المبلغ المستلم يُقبل مع الدفع النقدي فقط",
+                    )
+                received = round(float(data.received), 2)
+                if received < 0 or received > 1e9 or received != received:  # noqa: PLR0124 — NaN wall
+                    raise HTTPException(status_code=400, detail="مبلغ مستلم غير صالح")
+                if received + 1e-9 < part:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"المبلغ المستلم أقل من المطلوب — الناقص {round(part - received, 2)} دج",
+                    )
+                change = round(received - part, 2)
             who = user.get("username") or user.get("email")
             set_fields = {"updated_at": _now(), "paid_at": _now(), "paid_by": who}
             for i in sel:
@@ -7966,6 +8004,9 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 "paid_by": who,
                 "paid_at": _now(),
             }
+            if received is not None:  # p643: يُسجَّل في السجلات والمبيعات
+                payment_rec["received"] = received
+                payment_rec["change_returned"] = change
             sale_id = None
             # p362: الدفع النقدي/بالبطاقة يُنشئ فاتورة بيع حقيقية لكل دفعة (مخزون + صندوق + محاسبة)
             # — الآجل debt يبقى بلا قيد (يحتاج حساب زبون)
@@ -8013,6 +8054,12 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                         sale_id = sale["id"]
                         payment_rec["sale_id"] = sale_id
                         payment_rec["invoice_number"] = sale.get("invoice_number")
+                        if received is not None:  # p643: توثيق المستلم/الباقي على الفاتورة نفسها
+                            await db.sales.update_one(
+                                {"id": sale_id},
+                                {"$set": {"cash_received": received,
+                                          "change_returned": change}},
+                            )
                         if sale.get("loyalty_earned"):
                             payment_rec["loyalty_earned"] = sale["loyalty_earned"]
                 except HTTPException:
@@ -9751,6 +9798,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             "payment_mode": doc.get("payment_mode") or "postpaid",
             "require_open_session": bool(doc.get("require_open_session")),  # p637
             "visible_family_ids": doc.get("visible_family_ids") or [],  # p642
+            "auto_serve_minutes": int(doc.get("auto_serve_minutes") or 0),  # p643
         }
 
     @router.put("/settings/orders")
@@ -9768,6 +9816,8 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             _set["visible_family_ids"] = [
                 str(f) for f in data.visible_family_ids if f
             ]
+        if data.auto_serve_minutes is not None:  # p643: جاهزية تلقائية — 0 يعني يدوي
+            _set["auto_serve_minutes"] = max(0, min(int(data.auto_serve_minutes), 720))
         await db.restaurant_settings.update_one(
             {"_id": "order_settings"},
             {"$set": _set},

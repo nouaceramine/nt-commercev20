@@ -39,7 +39,8 @@ import {
   Square,
   AlertTriangle,
   Store,
-  Globe
+  Globe,
+  Printer
 } from 'lucide-react';
 import {
   Select,
@@ -547,6 +548,13 @@ export default function ProductsPage() {
                 <Button variant="outline" onClick={quickExportToExcel} className="gap-2" data-testid="quick-export-excel-btn">
                   <FileSpreadsheet className="h-5 w-5 text-green-600" />
                   <span className="hidden sm:inline">Excel</span>
+                </Button>
+                {/* p643: مصمم المنيو المطبوع — تحديد المنتجات وتنسيق المنيو للطباعة */}
+                <Button variant="outline" onClick={() => navigate('/menu-print')} className="gap-2"
+                  title={language === 'ar' ? 'مصمم المنيو المطبوع — حدد المنتجات ونسّق منيوك للطباعة' : 'Menu imprimable'}
+                  data-testid="menu-print-btn">
+                  <Printer className="h-5 w-5 text-indigo-600" />
+                  <span className="hidden sm:inline">{language === 'ar' ? 'منيو للطباعة' : 'Menu'}</span>
                 </Button>
                 <Link to="/products/add">
                   <Button className="gap-2" data-testid="add-product-btn">

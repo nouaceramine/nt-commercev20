@@ -106,6 +106,7 @@ const ProductionPage = lazy(() => import("./pages/ProductionPage"));  // p273  /
 const ExtrasManagerPage = lazy(() => import("./pages/ExtrasManagerPage"));  // p621: الإضافات والمحذوفات
 const KitchenDisplayPage = lazy(() => import("./pages/KitchenDisplayPage"));  // p306
 const TablesMapPage = lazy(() => import("./pages/TablesMapPage"));  // p310
+const MenuPrintPage = lazy(() => import("./pages/MenuPrintPage"));  // p643: مصمم المنيو المطبوع
 const QrMenuPage = lazy(() => import("./pages/QrMenuPage"));  // p311
 const OrderBoardPage = lazy(() => import("./pages/OrderBoardPage"));  // p314
 const TvMenuPage = lazy(() => import("./pages/TvMenuPage"));  // p320
@@ -1360,6 +1361,14 @@ function AppRoutes() {
         element={
           <ProtectedRoute featureKey="restaurant">
             <TablesMapPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/menu-print"
+        element={
+          <ProtectedRoute>
+            <MenuPrintPage />
           </ProtectedRoute>
         }
       />

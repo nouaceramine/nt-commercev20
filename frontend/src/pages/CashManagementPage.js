@@ -55,7 +55,7 @@ export default function CashManagementPage() {
     try {
       const [boxesRes, transRes, usersRes] = await Promise.all([
         apiClient.get(`/cash-boxes`),
-        apiClient.get(`/transactions`),
+        apiClient.get(`/cash/transactions`),
         apiClient.get(`/users`).catch(() => ({ data: [] }))
       ]);
       setCashBoxes(boxesRes.data);

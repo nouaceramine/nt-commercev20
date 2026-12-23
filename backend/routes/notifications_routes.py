@@ -70,6 +70,15 @@ def create_notifications_routes(db, require_tenant, get_tenant_admin, get_curren
             {"channel": {"$ne": "smart"}, "$or": [{"user_id": user["id"]}, {"user_id": None}]},
             {"_id": 0}
         ).sort("created_at", -1).to_list(50)
+        # p643: توحيد المخطط القديم (message_ar/read) مع الجديد (title/message/is_read)
+        # كي لا تظهر أسطر فارغة في جرس الإشعارات
+        for n in notifications:
+            if not n.get("title") and (n.get("message_ar") or n.get("message_en")):
+                n["title"] = n.get("message_ar") or n.get("message_en")
+            if not n.get("message"):
+                n["message"] = n.get("title") or ""
+            if "is_read" not in n:
+                n["is_read"] = bool(n.get("read"))
         return notifications
 
     @router.post("/notifications")
@@ -126,7 +135,7 @@ def create_notifications_routes(db, require_tenant, get_tenant_admin, get_curren
             raise HTTPException(status_code=403, detail="هذا الإشعار موجه لمستخدم آخر")
         await db.notifications.update_one(
             {"id": notification_id},
-            {"$set": {"is_read": True, "read_at": datetime.now(timezone.utc).isoformat()}}
+            {"$set": {"is_read": True, "read": True, "read_at": datetime.now(timezone.utc).isoformat()}}  # p643: مخططان معًا
         )
         return {"message": "تم تحديد الإشعار كمقروء"}
 
@@ -166,8 +175,10 @@ def create_notifications_routes(db, require_tenant, get_tenant_admin, get_curren
     @router.put("/notifications/read-all")
     async def mark_all_notifications_read(user: dict = Depends(require_tenant)):
         await db.notifications.update_many(
-            {"read": False, "channel": {"$ne": "smart"}, "$or": [{"user_id": user["id"]}, {"user_id": {"$exists": False}}]},
-            {"$set": {"read": True}}
+            {"channel": {"$ne": "smart"},
+             "$and": [{"$or": [{"user_id": user["id"]}, {"user_id": {"$exists": False}}]},
+                      {"$or": [{"read": False}, {"is_read": False}]}]},  # p643: مخططان
+            {"$set": {"read": True, "is_read": True}}
         )
         return {"message": "All notifications marked as read"}
 

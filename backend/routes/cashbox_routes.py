@@ -309,6 +309,7 @@ def create_cashbox_routes(db, get_current_user, get_tenant_admin, require_tenant
         return {"message": "تم إعادة تعيين جميع الصناديق إلى صفر"}
 
     @router.get("/transactions")
+    @router.get("/cash/transactions")  # p643: بديل يتجاوز تعارض مسار المحفظة /transactions (feature_disabled)
     async def get_transactions(cash_box_id: Optional[str] = None, type: Optional[str] = None, admin: dict = Depends(require_permission("pos"))):
         query = {}
         if cash_box_id:

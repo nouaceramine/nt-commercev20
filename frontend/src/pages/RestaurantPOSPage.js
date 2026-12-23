@@ -10,7 +10,7 @@ import { Badge } from '../components/ui/badge';
 import { Input } from '../components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../components/ui/select';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '../components/ui/dialog';
-import { UtensilsCrossed, Plus, Minus, Send, Trash2, RefreshCw, Search, Banknote, Zap, Percent, ReceiptText, Flame, Wallet, TrendingUp, TrendingDown, Scale, Pencil, Truck, Monitor, Eraser, ShoppingCart, Users, ListPlus, SlidersHorizontal, Ban, ClipboardList, Clock, BarChart3, ArrowLeftRight } from 'lucide-react';  // p625+p633
+import { UtensilsCrossed, Plus, Minus, Send, Trash2, RefreshCw, Search, Banknote, Zap, Percent, ReceiptText, Flame, Wallet, TrendingUp, TrendingDown, Scale, Pencil, Truck, Monitor, Eraser, ShoppingCart, Users, ListPlus, SlidersHorizontal, Ban, ClipboardList, Clock, BarChart3, ArrowLeftRight, ShoppingBag, Printer } from 'lucide-react';  // p625+p633+p643
 import { toast } from 'sonner';
 import { startRealtime, onEvent, stopRealtime } from '../lib/realtime';
 
@@ -84,6 +84,8 @@ export default function RestaurantPOSPage() {
   const [visDlgOpen, setVisDlgOpen] = useState(false);  // p642: حوار تحديد العائلات الظاهرة
   const [visSel, setVisSel] = useState({});  // p642: تحديد مؤقت داخل الحوار {family_name: bool}
   const [printTicket, setPrintTicket] = useState(true);  // p642: طبع الوصل عند تأكيد الطلب/الدفع — اختياري
+  const [payDlg, setPayDlg] = useState(null);  // p643: حوار الدفع النقدي — {flow:'send'|'bill', orderId?, total}
+  const [cashRecv, setCashRecv] = useState('');  // p643: المبلغ المستلم من الزبون — يُحسب منه الباقي
   const [selTable, setSelTable] = useState(null);
   const [cart, setCart] = useState([]); // {key, product_id, name, price, qty, mods}
   const [search, setSearch] = useState('');
@@ -455,6 +457,7 @@ export default function RestaurantPOSPage() {
     });
   };
   const setQty = (key, q) => setCart(prev => q <= 0 ? prev.filter(o => o.key !== key) : prev.map(o => o.key === key ? { ...o, qty: q } : o));
+  const setTakeaway = (key) => setCart(prev => prev.map(o => o.key === key ? { ...o, takeaway: !o.takeaway } : o));  // p643: سفري — يُجهَّز في كيس يأخذه الزبون
   // p589: تعديل سعر الوحدة يدويًا من سطر الطلب
   const setPrice = (key, v) => setCart(prev => prev.map(o => o.key === key ? { ...o, price: Math.max(0, Number(v) || 0) } : o));
   // p589: فتح حوار الصنف لتعديل سطر موجود (حجم + إضافات + سعر مخصص معبأة مسبقًا)
@@ -543,6 +546,7 @@ export default function RestaurantPOSPage() {
     table_id: mode === 'tables' ? selTable?.id : null,
     items: cart.map(o => ({
       product_id: o.product_id, unit_price: o.price, product_name: o.name, quantity: o.qty,
+      takeaway: !!o.takeaway,  // p643: سفري — يُطبع في جزء مستقل بوصل المطبخ
       modifiers: o.mods.length ? o.mods : null,
       removed_ingredients: (o.removed || []).length ? o.removed : null,  // p621: «بدون»
       note: [o.mods.length ? o.mods.map(m => m.option).join(' + ') : null,
@@ -575,25 +579,45 @@ export default function RestaurantPOSPage() {
     finally { setSending(false); }
   };
 
-  const sendAndPay = async () => {
-    playCashSound();  // p629: صوت علبة النقود عند الضغط على دفع كاش
-    const ord = await sendToKitchen();
-    if (!ord) return;
-    try {
-      const _pr = await apiClient.post(`/restaurant/kitchen-orders/${ord.id}/pay`, { method: 'cash', receipt: printTicket });  // p642: طبع وصل الكاشير اختياري
-      toast.success(isAr ? 'دُفع كاش — الطلب في المطبخ' : 'Paye cash');
-      if (_pr.data?.loyalty_earned) toast.success(isAr ? `كسب الزبون ${_pr.data.loyalty_earned} نقطة ولاء` : `+${_pr.data.loyalty_earned} pts`);
-      fetchAll();
-    } catch (e) { toast.error(errText(e)); }
+  // p643: الدفع يمر عبر حوار المبلغ المستلم — الباقي يُحسب ويُسجَّل تلقائيًا
+  const sendAndPay = () => {
+    if (!cart.length || sending) return;
+    playCashSound();  // p629: صوت علبة النقود عند فتح حوار الدفع
+    setCashRecv(String(total));
+    setPayDlg({ flow: 'send', orderId: null, total });
   };
 
-  const payOrder = async (oid) => {
-    playCashSound();  // p629: صوت علبة النقود — تأكيد دفع كاش من الفاتورة
+  const payOrder = (oid) => {
+    playCashSound();  // p629: صوت علبة النقود — فتح حوار دفع الفاتورة
+    const ord = orders.find(o => o.id === oid) || bill || {};
+    const t = Number(ord.final_total ?? ord.total ?? 0);
+    setCashRecv(String(t));
+    setPayDlg({ flow: 'bill', orderId: oid, total: t });
+  };
+
+  // p643: تأكيد الدفع من الحوار — يرسل received للخادم الذي يحسب الباقي ويوثقه في الفاتورة
+  const confirmPay = async () => {
+    if (!payDlg || sending) return;
+    const recv = Math.round((Number(String(cashRecv).replace(',', '.')) || 0) * 100) / 100;
+    if (recv + 1e-9 < payDlg.total) { toast.error(isAr ? 'المبلغ المستلم أقل من الإجمالي' : 'Montant insuffisant'); return; }
+    const payBody = { method: 'cash', receipt: printTicket, received: recv };  // p642: طبع الوصل اختياري
     try {
-      const _pr = await apiClient.post(`/restaurant/kitchen-orders/${oid}/pay`, { method: 'cash', receipt: printTicket });  // p642: طبع وصل الكاشير اختياري
-      toast.success(isAr ? 'أُكّد الدفع' : 'Paiement confirme');
-      if (_pr.data?.loyalty_earned) toast.success(isAr ? `كسب الزبون ${_pr.data.loyalty_earned} نقطة ولاء` : `+${_pr.data.loyalty_earned} pts`);
-      setBill(null);
+      let _pr;
+      if (payDlg.flow === 'send') {
+        const ord = await sendToKitchen();
+        if (!ord) { setPayDlg(null); return; }
+        _pr = await apiClient.post(`/restaurant/kitchen-orders/${ord.id}/pay`, payBody);
+        const changeTxt = _pr.data?.change_returned > 0 ? ` — ${isAr ? 'الباقي' : 'Monnaie'} ${fmt(_pr.data.change_returned)} ${isAr ? 'دج' : 'DA'}` : '';
+        toast.success((isAr ? 'دُفع كاش — الطلب في المطبخ' : 'Paye cash') + changeTxt);
+        if (_pr.data?.loyalty_earned) toast.success(isAr ? `كسب الزبون ${_pr.data.loyalty_earned} نقطة ولاء` : `+${_pr.data.loyalty_earned} pts`);
+      } else {
+        _pr = await apiClient.post(`/restaurant/kitchen-orders/${payDlg.orderId}/pay`, payBody);
+        const changeTxt = _pr.data?.change_returned > 0 ? ` — ${isAr ? 'الباقي' : 'Monnaie'} ${fmt(_pr.data.change_returned)} ${isAr ? 'دج' : 'DA'}` : '';
+        toast.success((isAr ? 'أُكّد الدفع' : 'Paiement confirme') + changeTxt);
+        if (_pr.data?.loyalty_earned) toast.success(isAr ? `كسب الزبون ${_pr.data.loyalty_earned} نقطة ولاء` : `+${_pr.data.loyalty_earned} pts`);
+        setBill(null);
+      }
+      setPayDlg(null);
       fetchAll();
     } catch (e) { toast.error(errText(e)); }
   };
@@ -742,7 +766,9 @@ export default function RestaurantPOSPage() {
     finally { setTodayBusy(false); }
   };
 
-  const orderTypeInfo = (o) => o.table_id
+  const orderTypeInfo = (o) => o.source === 'qr'  // p643: طلبات QR من هواتف الزبائن — تمييز بلون بنفسجي
+    ? { kind: 'qr', label: (isAr ? 'QR طاولة ' : 'QR table ') + (o.table_name || ''), cls: 'bg-violet-600' }
+    : o.table_id
     ? { kind: 'tables', label: (isAr ? 'طاولة ' : 'Table ') + (o.table_name || ''), cls: 'bg-amber-500' }
     : (o.source === 'delivery'
       ? { kind: 'delivery', label: isAr ? 'توصيل' : 'Livraison', cls: 'bg-orange-600' }
@@ -756,6 +782,15 @@ export default function RestaurantPOSPage() {
   }[s] || { label: s, cls: 'bg-slate-500' });
   // p634: كل الطلبات النشطة قابلة للتعديل — المدفوع منها تُعكس فاتورته وتُصحح تلقائيًا في الخادم
   const isEditableOrder = (o) => ['pending', 'preparing', 'pending_payment'].includes(o.status);
+  // p643: موافقة الكاشير على طلب QR — يُطبع وصل المطبخ ثم يصبح «قيد التحضير» تلقائيًا عند تأكيد الطابعة
+  const approveQr = async (o) => {
+    try {
+      await apiClient.post(`/kitchen-print/ticket/${o.id}`, {});
+      toast.success(isAr ? 'وُافق وطُبع في المطبخ' : 'Approuve + imprime');
+      fetchTodayOrders();
+      fetchAll();
+    } catch (e) { toast.error(errText(e)); }
+  };
   const hhmm = (v) => { try { const d = new Date(v); return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'); } catch (_e) { return ''; } };
 
   // ─── p633: حصة العمل — فتح وغلق في أي وقت ───
@@ -857,10 +892,17 @@ export default function RestaurantPOSPage() {
             onClick={() => setSelLine(selLine === o.key ? null : o.key)}
             data-testid={`resto-line-${o.product_id}`}>
             <div className="flex-1 min-w-0">
-              <p className="font-semibold text-sm truncate">{prodById.get(o.product_id) ? dn(prodById.get(o.product_id)) : o.name}</p>
+              <p className="font-semibold text-sm truncate">{prodById.get(o.product_id) ? dn(prodById.get(o.product_id)) : o.name}
+                {o.takeaway && <span className="mr-1 text-[10px] font-extrabold text-orange-700 bg-orange-100 border border-orange-300 rounded px-1 align-middle" data-testid={`resto-takeaway-chip-${o.product_id}`}>{isAr ? 'سفري' : 'EMPORTER'}</span>}</p>
               {o.mods.length > 0 && <p className="text-sm text-muted-foreground truncate">{o.mods.map(m => (m.product_id && prodById.get(m.product_id)) ? dn(prodById.get(m.product_id)) : m.option).join(' + ')}</p>}
               {(o.removed || []).length > 0 && <p className="text-xs text-red-600 font-semibold truncate" data-testid={`resto-removed-${o.product_id}`}>{isAr ? 'بدون: ' : 'Sans: '}{o.removed.map(x => (x.product_id && prodById.get(x.product_id)) ? dn(prodById.get(x.product_id)) : x.name).join('، ')}</p>}{/* p621 */}
             </div>
+            {/* p643: سفري — الصنف يُجهَّز في كيس منفصل ويُطبع في جزء «سفري» بوصل المطبخ */}
+            <Button size="sm" variant="ghost" className={`h-8 w-8 p-0 shrink-0 ${o.takeaway ? 'text-white bg-orange-500 hover:bg-orange-600' : 'text-muted-foreground'}`}
+              onClick={(e) => { e.stopPropagation(); setTakeaway(o.key); }} data-testid={`resto-takeaway-${o.product_id}`}
+              title={isAr ? 'سفري — يأخذه الزبون معه (يُفصل في وصل المطبخ)' : 'A emporter'}>
+              <ShoppingBag className="h-4 w-4" />
+            </Button>
             <Button size="sm" variant="ghost" className="h-8 w-8 p-0 shrink-0" onClick={(e) => { e.stopPropagation(); setDlgFocus(null); openEditLine(o); }} data-testid={`resto-edit-${o.product_id}`}
               title={isAr ? 'تعديل الإضافات والحجم' : 'Modifier les options'}>
               <Pencil className="h-4 w-4" />
@@ -1669,6 +1711,52 @@ export default function RestaurantPOSPage() {
           </DialogContent>
         </Dialog>
 
+        {/* p643: حوار الدفع النقدي — المبلغ المستلم والباقي المُرجَع للزبون يُحسب مباشرة ويُسجَّل */}
+        <Dialog open={!!payDlg} onOpenChange={(o) => !o && setPayDlg(null)}>
+          <DialogContent className="max-w-sm" dir="rtl" data-testid="resto-pay-dialog">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2"><Banknote className="h-5 w-5" />{isAr ? 'الدفع النقدي' : 'Paiement cash'}</DialogTitle>
+            </DialogHeader>
+            {payDlg && (() => {
+              const recv = Number(String(cashRecv).replace(',', '.')) || 0;
+              const change = Math.round((recv - payDlg.total) * 100) / 100;
+              return (
+                <div className="space-y-3">
+                  <div className="text-center border rounded-xl p-3 bg-muted/40">
+                    <div className="text-xs text-muted-foreground">{isAr ? 'إجمالي الطلب' : 'Total'}</div>
+                    <div className="text-2xl font-extrabold" dir="ltr">{fmt(payDlg.total)} {isAr ? 'دج' : 'DA'}</div>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <Button variant="outline" size="sm" className="col-span-3 min-h-[40px] font-extrabold"
+                      onClick={() => setCashRecv(String(payDlg.total))} data-testid="pay-exact">
+                      {isAr ? `المبلغ بالضبط — ${fmt(payDlg.total)} دج` : `Montant exact — ${fmt(payDlg.total)}`}
+                    </Button>
+                    {[500, 1000, 2000, 5000].map(v => (
+                      <Button key={v} variant={recv === v ? 'default' : 'outline'} size="sm" className="min-h-[44px] font-bold" dir="ltr"
+                        onClick={() => setCashRecv(String(v))} data-testid={`pay-quick-${v}`}>{fmt(v)}</Button>
+                    ))}
+                  </div>
+                  <div>
+                    <label className="text-xs font-bold text-muted-foreground">{isAr ? 'المبلغ المستلم من الزبون' : 'Montant recu du client'}</label>
+                    <Input value={cashRecv} onChange={e => setCashRecv(e.target.value)} inputMode="decimal" dir="ltr"
+                      className="text-center text-xl font-extrabold h-12" data-testid="pay-received" />
+                  </div>
+                  <div className={`text-center border rounded-xl p-3 ${change >= 0 ? 'bg-emerald-50 border-emerald-300' : 'bg-red-50 border-red-300'}`} data-testid="pay-change">
+                    <div className="text-xs font-bold">{isAr ? 'الباقي المُرجَع للزبون' : 'Monnaie a rendre'}</div>
+                    <div className={`text-2xl font-extrabold ${change >= 0 ? 'text-emerald-700' : 'text-red-700'}`} dir="ltr">
+                      {change >= 0 ? `${fmt(change)} ${isAr ? 'دج' : 'DA'}` : (isAr ? 'المبلغ ناقص' : 'Insuffisant')}
+                    </div>
+                  </div>
+                  <Button className="w-full min-h-[52px] text-base" disabled={sending || recv + 1e-9 < payDlg.total}
+                    onClick={confirmPay} data-testid="pay-confirm">
+                    <Banknote className="h-5 w-5 ml-1" />{isAr ? 'تأكيد الدفع' : 'Confirmer le paiement'}
+                  </Button>
+                </div>
+              );
+            })()}
+          </DialogContent>
+        </Dialog>
+
         {/* p633: حوار طلبات اليوم — عرض + استدعاء للتعديل + تحويل النوع */}
         <Dialog open={todayOpen} onOpenChange={(v) => { setTodayOpen(v); if (!v) setTypeFor(null); }}>
           <DialogContent dir="rtl" className="max-w-2xl max-h-[90vh] overflow-y-auto" data-testid="today-orders-dialog">
@@ -1701,6 +1789,12 @@ export default function RestaurantPOSPage() {
                     <div className="text-xs text-muted-foreground truncate">
                       {(o.items || []).map(it => `${it.product_name} ×${it.quantity}`).join(' · ')}
                     </div>
+                    {o.source === 'qr' && o.status === 'pending' && (
+                      <Button size="sm" className="w-full min-h-[44px] bg-violet-600 hover:bg-violet-700 text-white font-extrabold"
+                        data-testid={`today-approve-${o.id}`} onClick={() => approveQr(o)}>
+                        <Printer className="h-4 w-4 ml-1" />{isAr ? 'موافقة وطبع للمطبخ' : 'Approuver + imprimer'}
+                      </Button>
+                    )}
                     {editable ? (
                       <>
                         <div className="flex gap-2">

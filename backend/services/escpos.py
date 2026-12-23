@@ -168,8 +168,20 @@ async def _insert_job(db, order: dict, payload: dict, trigger: str,
 async def enqueue_kitchen_ticket(db, order: dict, trigger: str = "auto") -> dict:
     """p623: queue a KOT for the LAN print agent (cloud server cannot reach
     the restaurant's private 192.168.x.x printer). The agent polls
-    /kitchen-print/agent/jobs, prints, and ACKs."""
-    job = await _insert_job(db, order, order, trigger, role="kitchen", kind="kot")
+    /kitchen-print/agent/jobs, prints, and ACKs.
+    p643: أصناف «سفري» تُعلَّم بادئة على الاسم كي تُجهَّز في كيس منفصل."""
+    payload = order
+    items = order.get("items") or []
+    if any(it.get("takeaway") for it in items) and not all(
+        it.get("takeaway") for it in items
+    ):
+        payload = dict(order)
+        payload["items"] = [
+            dict(it, product_name=("⏏ سفري: " + (it.get("product_name") or ""))
+                 if it.get("takeaway") else it.get("product_name"))
+            for it in items
+        ]
+    job = await _insert_job(db, order, payload, trigger, role="kitchen", kind="kot")
     return {"ok": True, "error": None, "sent": True, "queued": True, "job_id": job["id"]}
 
 
@@ -185,10 +197,17 @@ async def enqueue_routed_tickets(db, order: dict, trigger: str = "auto") -> dict
     ]
     if not printers:
         return await enqueue_kitchen_ticket(db, order, trigger=trigger)
+    # p643: أصناف «سفري» تنفصل في جزء مستقل أخير — تُجهَّز في كيس منفصل
+    takeaway_items = [
+        it for it in (order.get("items") or []) if it.get("takeaway")
+    ]
+    dinein_items = [
+        it for it in (order.get("items") or []) if not it.get("takeaway")
+    ]
     # عائلة كل صنف من كتالوج المنتجات
     pids = [
         it.get("product_id")
-        for it in (order.get("items") or [])
+        for it in dinein_items
         if it.get("product_id")
     ]
     fam_of = {}
@@ -199,7 +218,7 @@ async def enqueue_routed_tickets(db, order: dict, trigger: str = "auto") -> dict
             fam_of[p["id"]] = p.get("family_id")
     buckets = {}   # printer_id -> (printer, items)
     fallback = []
-    for it in order.get("items") or []:
+    for it in dinein_items:
         fid = fam_of.get(it.get("product_id"))
         target = None
         if fid:
@@ -211,7 +230,9 @@ async def enqueue_routed_tickets(db, order: dict, trigger: str = "auto") -> dict
             buckets.setdefault(target["id"], (target, []))[1].append(it)
         else:
             fallback.append(it)
-    total_parts = len(buckets) + (1 if fallback else 0)
+    total_parts = (
+        len(buckets) + (1 if fallback else 0) + (1 if takeaway_items else 0)
+    )
     job_ids, idx = [], 0
     for pr, items in buckets.values():
         idx += 1
@@ -228,6 +249,16 @@ async def enqueue_routed_tickets(db, order: dict, trigger: str = "auto") -> dict
         payload = dict(order)
         payload["items"] = fallback
         payload["section_printer"] = ""  # الطابعة الافتراضية (إعدادات الوكيل)
+        job = await _insert_job(
+            db, order, payload, trigger, role="kitchen", kind="kot",
+            printer=None, part=(idx, total_parts),
+        )
+        job_ids.append(job["id"])
+    if takeaway_items:
+        idx += 1
+        payload = dict(order)
+        payload["items"] = takeaway_items
+        payload["section_printer"] = "سفري"  # p643: جزء مستقل لطلبات «يأخذه معه»
         job = await _insert_job(
             db, order, payload, trigger, role="kitchen", kind="kot",
             printer=None, part=(idx, total_parts),
@@ -256,6 +287,8 @@ async def enqueue_receipt_tickets(db, order: dict, payment: dict,
         "invoice_number": (sale or {}).get("invoice_number") or payment.get("invoice_number"),
         "method": payment.get("method"),
         "amount": payment.get("amount"),
+        "received": payment.get("received"),              # p643: المستلم نقدًا — يُطبع على الوصل
+        "change_returned": payment.get("change_returned"),  # p643: الباقي المُرجَع للزبون
         "paid_at": payment.get("paid_at"),
         "paid_by": payment.get("paid_by"),
     }

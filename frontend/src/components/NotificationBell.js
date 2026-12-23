@@ -47,7 +47,7 @@ export function NotificationBell() {
     if (isSuperAdmin) return;
     setLoading(true);
     try {
-      const res = await apiClient.get(`/notifications/?limit=20`, { headers: getHeaders() });
+      const res = await apiClient.get(`/notifications?limit=20`, { headers: getHeaders() });
       setNotifications(res.data);
     } catch (_err) {
       // silent

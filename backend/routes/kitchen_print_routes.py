@@ -300,6 +300,27 @@ def create_kitchen_print_routes(db, get_current_user, get_tenant_admin) -> dict:
         )
         if r.matched_count == 0:
             raise HTTPException(status_code=404, detail="job not found")
+        # p643: وصل المطبخ طُبع فعلًا → الطلب «قيد التحضير» (قبل الجاهزية التلقائية)
+        if ok:
+            try:
+                job = await db.print_jobs.find_one(
+                    {"id": job_id}, {"_id": 0, "role": 1, "kind": 1, "order_id": 1}
+                )
+                if (
+                    job
+                    and job.get("role") == "kitchen"
+                    and job.get("kind") == "kot"
+                    and job.get("order_id")
+                ):
+                    await db.kitchen_orders.update_one(
+                        {"id": job["order_id"], "status": "pending"},
+                        {"$set": {
+                            "status": "preparing",
+                            "updated_at": datetime.now(timezone.utc),
+                        }},
+                    )
+            except Exception:  # noqa: BLE001
+                pass
         try:
             await db.print_logs.insert_one({
                 "type": "kitchen_ticket_agent_ack",
