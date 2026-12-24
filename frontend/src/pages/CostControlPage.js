@@ -6,6 +6,7 @@ import {
   Database, RefreshCw, Save, Settings, ShieldAlert,
 } from 'lucide-react';
 import apiClient from '../lib/apiClient';
+import ProfitabilityPanel from './ProfitabilityPanel';
 import { errText } from '../lib/errorText';
 import { useLanguage } from '../contexts/LanguageContext';
 import { Layout } from '../components/Layout';
@@ -33,6 +34,7 @@ export default function CostControlPage() {
   const { language } = useLanguage();
   const ar = language === 'ar';
   const [periodType, setPeriodType] = useState('daily');
+  const [activeView, setActiveView] = useState('inventory');
   const [anchorDate, setAnchorDate] = useState(new Date().toISOString().slice(0, 10));
   const [reports, setReports] = useState([]);
   const [report, setReport] = useState(null);
@@ -90,8 +92,15 @@ export default function CostControlPage() {
 
   const changePeriod = async (value) => {
     setPeriodType(value);
-    setReport(null);
-    await loadData(value);
+    if (activeView === 'inventory') {
+      setReport(null);
+      await loadData(value);
+    }
+  };
+
+  const changeView = async (value) => {
+    setActiveView(value);
+    if (value === 'inventory') await loadData(periodType);
   };
 
   const generate = async () => {
@@ -165,8 +174,10 @@ export default function CostControlPage() {
           </div>
           <div className="flex flex-wrap gap-2">
             <Link to="/inventory-count"><Button variant="outline" className="gap-2"><ClipboardList className="h-4 w-4" />{ar ? 'بدء جرد' : 'Inventaire'}</Button></Link>
-            <Button variant="outline" size="icon" onClick={() => setShowSettings(!showSettings)} data-testid="cost-settings-btn"><Settings className="h-4 w-4" /></Button>
-            <Button onClick={generate} disabled={generating} className="gap-2" data-testid="generate-cost-report-btn"><RefreshCw className={`h-4 w-4 ${generating ? 'animate-spin' : ''}`} />{ar ? 'إنشاء التقرير' : 'Générer'}</Button>
+            {activeView === 'inventory' && <>
+              <Button variant="outline" size="icon" onClick={() => setShowSettings(!showSettings)} data-testid="cost-settings-btn"><Settings className="h-4 w-4" /></Button>
+              <Button onClick={generate} disabled={generating} className="gap-2" data-testid="generate-cost-report-btn"><RefreshCw className={`h-4 w-4 ${generating ? 'animate-spin' : ''}`} />{ar ? 'إنشاء التقرير' : 'Générer'}</Button>
+            </>}
           </div>
         </div>
 
@@ -181,6 +192,13 @@ export default function CostControlPage() {
             </div>
           </CardContent>
         </Card>
+
+        <div className="flex flex-wrap gap-2 rounded-lg border bg-card p-2" data-testid="cost-control-view-tabs">
+          <Button variant={activeView === 'inventory' ? 'default' : 'ghost'} onClick={() => changeView('inventory')} data-testid="cost-view-inventory">{ar ? 'المخزون وFood Cost' : 'Stocks & Food Cost'}</Button>
+          <Button variant={activeView === 'profitability' ? 'default' : 'ghost'} onClick={() => changeView('profitability')} data-testid="cost-view-profitability">{ar ? 'الربحية ونقطة التعادل' : 'Rentabilité & seuil'}</Button>
+        </div>
+
+        {activeView === 'profitability' ? <ProfitabilityPanel periodType={periodType} anchorDate={anchorDate} /> : <>
 
         {showSettings && settingsForm && (
           <Card data-testid="cost-settings-panel">
@@ -284,6 +302,7 @@ export default function CostControlPage() {
           <CardHeader><CardTitle>{ar ? 'التقارير المحفوظة' : 'Rapports enregistrés'}</CardTitle></CardHeader>
           <CardContent className="flex flex-wrap gap-2">{reports.map(item => <Button key={item.id} variant={report?.id === item.id ? 'default' : 'outline'} size="sm" onClick={() => loadReport(item.id)}>{item.anchor_date} · {statusLabel(item.status)} · v{item.version}</Button>)}</CardContent>
         </Card>
+        </>}
       </div>
     </Layout>
   );

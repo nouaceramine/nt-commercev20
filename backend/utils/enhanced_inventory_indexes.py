@@ -55,6 +55,16 @@ INVENTORY_INDEXES = {
          "opts": {"unique": True, "name": "p650_usage_report_period"}},
         {"keys": [("created_at", -1)], "opts": {"name": "p650_usage_report_created"}},
     ],
+    "cost_fixed_entries": [
+        {"keys": [("id", 1)], "opts": {"unique": True, "name": "p651_fixed_cost_id"}},
+        {"keys": [("is_active", 1), ("start_date", 1)], "opts": {"name": "p651_fixed_cost_active"}},
+    ],
+    "profitability_reports": [
+        {"keys": [("id", 1)], "opts": {"unique": True, "name": "p651_profitability_id"}},
+        {"keys": [("period_type", 1), ("period_start", 1), ("period_end", 1)],
+         "opts": {"unique": True, "name": "p651_profitability_period"}},
+        {"keys": [("created_at", -1)], "opts": {"name": "p651_profitability_created"}},
+    ],
 }
 
 async def create_enhanced_inventory_indexes(db):

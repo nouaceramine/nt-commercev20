@@ -1,7 +1,6 @@
-"""Administrative API for phase-1 cost control."""
+"""Administrative API for cost control phases 1 and 2."""
 import asyncio
 import uuid
-from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pymongo.errors import DuplicateKeyError, PyMongoError
@@ -11,11 +10,35 @@ from models.schemas.cost_control import (
     CostControlSettings, CostControlSettingsUpdate, GapClassificationUpdate,
     UsageReportGenerate,
 )
+from models.schemas.profitability import (
+    FixedCostCreate, FixedCostUpdate, ProfitabilityReportGenerate,
+    ProfitabilitySettings, ProfitabilitySettingsUpdate,
+)
+from services.profitability import (
+    build_profitability_report, ensure_profitability_indexes,
+    get_profitability_settings, save_profitability_report,
+)
 from services.cost_control import (
     _iso, _utc_now, build_usage_report, ensure_cost_control_indexes,
     get_cost_control_settings, get_purchase_price_quality, resolve_period,
     save_usage_report,
 )
+
+
+async def run_transaction(operation):
+    """Commit both the business document and its audit record, or neither."""
+    for attempt in range(5):
+        try:
+            async with await client.start_session() as tx_session:
+                async with tx_session.start_transaction():
+                    return await operation(tx_session)
+        except (DuplicateKeyError, PyMongoError) as exc:
+            if attempt == 4 or (
+                not isinstance(exc, DuplicateKeyError)
+                and not exc.has_error_label("TransientTransactionError")
+            ):
+                raise
+            await asyncio.sleep(0.02 * (2 ** attempt))
 
 
 def create_cost_control_routes(db, get_current_user, get_tenant_admin):
@@ -171,5 +194,176 @@ def create_cost_control_routes(db, get_current_user, get_tenant_admin):
                 "completed": bool(completed), "last_session": completed,
             }
         return result
+
+    @router.get("/profitability/settings")
+    async def read_profitability_settings(admin: dict = Depends(get_tenant_admin)):
+        return await get_profitability_settings(db)
+
+    @router.put("/profitability/settings")
+    async def update_profitability_settings(
+        data: ProfitabilitySettingsUpdate, admin: dict = Depends(get_tenant_admin),
+    ):
+        changes = data.model_dump(exclude_unset=True, exclude_none=True)
+        now = _utc_now().isoformat()
+
+        async def operation(tx_session):
+            current = await get_profitability_settings(db, session=tx_session)
+            try:
+                validated = ProfitabilitySettings(**{**current, **changes}).model_dump()
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc))
+            await db.settings.update_one({"id": "profitability"}, {"$set": {
+                "id": "profitability", **validated, "updated_at": now,
+                "updated_by_id": admin.get("id", ""), "updated_by_name": admin.get("name", ""),
+            }}, upsert=True, session=tx_session)
+            await db.audit_log.insert_one({
+                "id": str(uuid.uuid4()), "action": "profitability_settings_updated",
+                "entity_type": "settings", "entity_id": "profitability",
+                "performed_by_id": admin.get("id", ""), "performed_by": admin.get("name", ""),
+                "before": current, "after": validated, "created_at": now,
+            }, session=tx_session)
+            return validated
+
+        return await run_transaction(operation)
+
+    @router.get("/fixed-costs")
+    async def list_fixed_costs(
+        include_inactive: bool = Query(default=False),
+        admin: dict = Depends(get_tenant_admin),
+    ):
+        query = {} if include_inactive else {"is_active": {"$ne": False}}
+        return await db.cost_fixed_entries.find(query, {"_id": 0}).sort(
+            [("is_active", -1), ("name_ar", 1)],
+        ).to_list(10000)
+
+    @router.post("/fixed-costs", status_code=201)
+    async def create_fixed_cost(data: FixedCostCreate, admin: dict = Depends(get_tenant_admin)):
+        await ensure_profitability_indexes(db)
+        now = _utc_now().isoformat()
+        doc = {
+            "id": str(uuid.uuid4()), **data.model_dump(), "is_active": True, "version": 1,
+            "created_at": now, "created_by_id": admin.get("id", ""),
+            "created_by_name": admin.get("name", ""), "updated_at": now,
+            "updated_by_id": admin.get("id", ""), "updated_by_name": admin.get("name", ""),
+        }
+
+        async def operation(tx_session):
+            await db.cost_fixed_entries.insert_one(doc, session=tx_session)
+            await db.audit_log.insert_one({
+                "id": str(uuid.uuid4()), "action": "fixed_cost_created",
+                "entity_type": "cost_fixed_entry", "entity_id": doc["id"],
+                "performed_by_id": admin.get("id", ""), "performed_by": admin.get("name", ""),
+                "after": data.model_dump(), "created_at": now,
+            }, session=tx_session)
+            return {key: value for key, value in doc.items() if key != "_id"}
+
+        return await run_transaction(operation)
+
+    @router.put("/fixed-costs/{entry_id}")
+    async def update_fixed_cost(
+        entry_id: str, data: FixedCostUpdate, admin: dict = Depends(get_tenant_admin),
+    ):
+        changes = data.model_dump(exclude_unset=True)
+        now = _utc_now().isoformat()
+
+        async def operation(tx_session):
+            existing = await db.cost_fixed_entries.find_one(
+                {"id": entry_id, "is_active": {"$ne": False}}, {"_id": 0}, session=tx_session,
+            )
+            if not existing:
+                raise HTTPException(status_code=404, detail="التكلفة الثابتة غير موجودة")
+            base = {key: existing.get(key) for key in FixedCostCreate.model_fields}
+            try:
+                validated = FixedCostCreate(**{**base, **changes}).model_dump()
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc))
+            result = await db.cost_fixed_entries.update_one(
+                {"id": entry_id, "version": existing.get("version", 1)},
+                {"$set": {
+                    **validated, "updated_at": now, "updated_by_id": admin.get("id", ""),
+                    "updated_by_name": admin.get("name", ""),
+                }, "$inc": {"version": 1}}, session=tx_session,
+            )
+            if result.matched_count != 1:
+                raise HTTPException(status_code=409, detail="تغيرت التكلفة بالتزامن — أعد المحاولة")
+            await db.audit_log.insert_one({
+                "id": str(uuid.uuid4()), "action": "fixed_cost_updated",
+                "entity_type": "cost_fixed_entry", "entity_id": entry_id,
+                "performed_by_id": admin.get("id", ""), "performed_by": admin.get("name", ""),
+                "before": base, "after": validated, "created_at": now,
+            }, session=tx_session)
+            return await db.cost_fixed_entries.find_one(
+                {"id": entry_id}, {"_id": 0}, session=tx_session,
+            )
+
+        return await run_transaction(operation)
+
+    @router.delete("/fixed-costs/{entry_id}")
+    async def deactivate_fixed_cost(entry_id: str, admin: dict = Depends(get_tenant_admin)):
+        now = _utc_now().isoformat()
+
+        async def operation(tx_session):
+            existing = await db.cost_fixed_entries.find_one(
+                {"id": entry_id, "is_active": {"$ne": False}}, {"_id": 0}, session=tx_session,
+            )
+            if not existing:
+                raise HTTPException(status_code=404, detail="التكلفة الثابتة غير موجودة")
+            result = await db.cost_fixed_entries.update_one(
+                {"id": entry_id, "version": existing.get("version", 1)},
+                {"$set": {
+                    "is_active": False, "deleted_at": now, "deleted_by_id": admin.get("id", ""),
+                    "deleted_by_name": admin.get("name", ""),
+                }, "$inc": {"version": 1}}, session=tx_session,
+            )
+            if result.matched_count != 1:
+                raise HTTPException(status_code=409, detail="تغيرت التكلفة بالتزامن — أعد المحاولة")
+            await db.audit_log.insert_one({
+                "id": str(uuid.uuid4()), "action": "fixed_cost_deactivated",
+                "entity_type": "cost_fixed_entry", "entity_id": entry_id,
+                "performed_by_id": admin.get("id", ""), "performed_by": admin.get("name", ""),
+                "before": existing, "created_at": now,
+            }, session=tx_session)
+            return {"ok": True, "id": entry_id, "is_active": False}
+
+        return await run_transaction(operation)
+
+    @router.post("/profitability/reports/generate")
+    async def generate_profitability_report(
+        data: ProfitabilityReportGenerate, admin: dict = Depends(get_tenant_admin),
+    ):
+        await ensure_profitability_indexes(db)
+        for attempt in range(5):
+            try:
+                async with await client.start_session() as tx_session:
+                    async with tx_session.start_transaction():
+                        calculated = await build_profitability_report(
+                            db, data.period_type, data.anchor_date, admin, session=tx_session,
+                        )
+                        return await save_profitability_report(db, calculated, admin, session=tx_session)
+            except (DuplicateKeyError, PyMongoError) as exc:
+                if attempt == 4 or (
+                    not isinstance(exc, DuplicateKeyError)
+                    and not exc.has_error_label("TransientTransactionError")
+                ):
+                    raise
+                await asyncio.sleep(0.02 * (2 ** attempt))
+
+    @router.get("/profitability/reports")
+    async def list_profitability_reports(
+        period_type: str | None = Query(default=None, pattern="^(daily|weekly|monthly)$"),
+        limit: int = Query(default=30, ge=1, le=100),
+        admin: dict = Depends(get_tenant_admin),
+    ):
+        query = {"period_type": period_type} if period_type else {}
+        return await db.profitability_reports.find(query, {"_id": 0, "dishes": 0}).sort(
+            "period_start", -1,
+        ).to_list(limit)
+
+    @router.get("/profitability/reports/{report_id}")
+    async def read_profitability_report(report_id: str, admin: dict = Depends(get_tenant_admin)):
+        report = await db.profitability_reports.find_one({"id": report_id}, {"_id": 0})
+        if not report:
+            raise HTTPException(status_code=404, detail="تقرير الربحية غير موجود")
+        return report
 
     return router
