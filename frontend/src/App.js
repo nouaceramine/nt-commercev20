@@ -204,6 +204,8 @@ const LandingPage = lazy(() => import("./pages/landing/LandingPage"));  // p273
 const SaasRegisterPage = lazy(() => import("./pages/landing/RegisterPage"));  // p273
 const VerifyEmailPage = lazy(() => import("./pages/landing/VerifyEmailPage"));  // p273 // p156
 const PricingPage = lazy(() => import("./pages/landing/PricingPage"));  // p273
+const PrivacyPage = lazy(() => import("./pages/landing/PrivacyPage"));
+const TermsPage = lazy(() => import("./pages/landing/TermsPage"));
 const SaasAdminPage = lazy(() => import("./pages/admin/SaasAdminPage"));  // p273
 const FeatureFlagsPage = lazy(() => import("./pages/admin/FeatureFlagsPage"));  // p273
 const SystemLogsPage = lazy(() => import("./pages/SystemLogsPage"));  // p273
@@ -395,6 +397,8 @@ function AppRoutes() {
       <Route path="/register" element={<SaasRegisterPage />} />
       <Route path="/verify-email" element={<VerifyEmailPage />} /> {/* p156 */}
       <Route path="/pricing" element={<PricingPage />} />
+      <Route path="/privacy" element={<PrivacyPage />} />
+      <Route path="/terms" element={<TermsPage />} />
       <Route path="/shop/:slug" element={<PublicStorePage />} />
       <Route path="/shop/:slug/product/:productId" element={<ProductDetailPage />} />
       <Route path="/shop/:slug/lp/:productId" element={<StoreLandingPage />} />

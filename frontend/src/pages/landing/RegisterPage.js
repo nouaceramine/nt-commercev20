@@ -477,9 +477,9 @@ export default function RegisterPage() {
 
                   <p className="text-center text-sm text-gray-500">
                     بالتسجيل أنت توافق على{' '}
-                    <a href="#" className="text-blue-600 hover:underline">شروط الاستخدام</a>
+                    <a href="/terms" target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline">شروط الاستخدام</a>
                     {' '}و{' '}
-                    <a href="#" className="text-blue-600 hover:underline">سياسة الخصوصية</a>
+                    <a href="/privacy" target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline">سياسة الخصوصية</a>
                   </p>
                 </form>
               </CardContent>

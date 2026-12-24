@@ -1045,7 +1045,7 @@ export default function POSPage() {
             <POSSessionBar {...session} language={language} formatCurrency={formatCurrency} t={t} isRTL={isRTL} compact />
           </div>
           <div className="bg-primary text-primary-foreground text-base sm:text-xl font-bold px-3 py-1.5 rounded-lg shadow whitespace-nowrap">
-            {formatCurrency(total)} {t.currency}
+            {formatCurrency(total)}
           </div>
         </div>
 

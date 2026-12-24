@@ -8828,3 +8828,20 @@ short_id للمستأجر الناشر). يُسحب مرة واحدة عند أ�
 - `frontend/src/pages/DashboardPage.js`: restricted `showCostControl` strictly to `['restaurant', 'production'].includes(user?.business_type)`.
 - `frontend/src/pages/admin/FeatureFlagsPage.js`: added `dir="ltr"` on `<Switch>` to fix RTL knob alignment.
 - Built cleanly with `GENERATE_SOURCEMAP=false` (`0` `.map` files) and deployed.
+
+## 2026-12-24 — Audit Wave B Fixes
+- **Backup:** `/opt/ntcommerce/backups/audit_wave_b_20261224/`
+- **Backend & Tests:**
+  - `backend/tests/test_p479_security.py`: updated `payment_transactions` mock with `count_documents` (`pytest` now **45/45 passed**).
+  - `backend/routes/ai_routes.py` & `families_permissions_routes.py`: fixed `ASYNC230` blocking file writes using `asyncio.to_thread`.
+  - `backend/services/ecom/algerian_couriers.py`: fixed typo `وورل إكسبريس` -> `وورلد إكسبريس`.
+- **Frontend:**
+  - Added `/privacy` (`PrivacyPage.js`) and `/terms` (`TermsPage.js`) routes in `App.js` and linked from `LandingPage`, `RegisterPage`, `PublicStorePage`.
+  - `UnifiedLoginPage.js`: logical `end-3` for password eye icon (fixes FR/LTR overlap).
+  - `POSPage.js`: removed duplicate currency suffix (`{formatCurrency(total)}`).
+  - `DashboardPage.js`: gated `رصيد المحفظة — متوفر لشحن الجوال` card by `isFeatureEnabled('recharge')`.
+  - `BulkPriceUpdatePage.js`: replaced `<DollarSign />` with `دج`/`DA` next to `±`.
+  - `IntegrationsHubPage.js`: masked webhook URL token/secret visually (full URL preserved for copy).
+  - `ProductionPage.js`: adapted restaurant labels for non-restaurant production tenants.
+  - `ecomConstants.js` & `EcomShippingTab.js`: fixed `وورلد إكسبريس` typo.
+- **Verification:** `ruff` clean, `pytest` 45/45 passed, build `0` `.map` files, deployed cleanly.

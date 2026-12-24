@@ -332,7 +332,7 @@ export default function EcomShippingTab() {
     colex: { ar: 'كوليكس إكسبريس', fr: 'Colex Express', fields: [['api_token', 'API Token'], ['base_url', 'Base URL (رابط API)']] },
     easy_speed: { ar: 'إيزي آند سبيد', fr: 'Easy & Speed', fields: [['api_token', 'API Token'], ['base_url', 'Base URL (رابط API)']] },
     nord_ouest: { ar: 'نورد ويست إكسبريس', fr: 'Nord Ouest Express', fields: [['api_token', 'API Token'], ['base_url', 'Base URL (رابط API)']] },
-    worlexpress: { ar: 'وورل إكسبريس', fr: 'Worl Express', fields: [['api_token', 'API Token'], ['base_url', 'Base URL (رابط API)']] },
+    worlexpress: { ar: 'وورلد إكسبريس', fr: 'Worl Express', fields: [['api_token', 'API Token'], ['base_url', 'Base URL (رابط API)']] },
     sogex: { ar: 'سوجيكس', fr: 'Sogex', fields: [['api_token', 'API Token'], ['base_url', 'Base URL (رابط API)']] },
   };
   const [courierIntg, setCourierIntg] = useState({});    // channel -> integration

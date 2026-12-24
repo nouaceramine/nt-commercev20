@@ -103,8 +103,9 @@ async def upload_image(file: UploadFile = File(...), user: dict = Depends(requir
         )
         if not _sig:
             raise HTTPException(status_code=400, detail="محتوى الملف ليس صورة حقيقية")
-        with open(file_path, "wb") as buffer:
-            buffer.write(content)
+        import asyncio as _aio
+        from pathlib import Path as _P
+        await _aio.to_thread(_P(file_path).write_bytes, content)
 
         # Return URL (relative to static)
         return {"url": f"/api/static/uploads/{unique_filename}", "filename": unique_filename}

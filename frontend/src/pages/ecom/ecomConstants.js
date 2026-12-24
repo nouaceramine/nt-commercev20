@@ -110,7 +110,7 @@ export const SHIPPING_PROVIDERS = {
   colex         : { labelAr: 'كوليكس إكسبريس' },
   easy_speed    : { labelAr: 'إيزي آند سبيد' },
   nord_ouest    : { labelAr: 'نورد ويست إكسبريس' },
-  worlexpress   : { labelAr: 'وورل إكسبريس' },
+  worlexpress   : { labelAr: 'وورلد إكسبريس' },
   sogex         : { labelAr: 'سوجيكس' },
   other:         { labelAr: 'أخرى' },
 };

@@ -844,7 +844,13 @@ export default function LandingPage() {
             </div>
           </div>
           <div className="border-t border-gray-800 mt-8 pt-8 text-center text-sm">
-            © {new Date().getFullYear()} NT Commerce. جميع الحقوق محفوظة.
+            <div className="flex flex-wrap items-center justify-center gap-4">
+              <span>© {new Date().getFullYear()} NT Commerce — جميع الحقوق محفوظة</span>
+              <span>•</span>
+              <Link to="/terms" className="hover:text-white transition">شروط الاستخدام</Link>
+              <span>•</span>
+              <Link to="/privacy" className="hover:text-white transition">سياسة الخصوصية</Link>
+            </div>
           </div>
         </div>
       </footer>

@@ -310,7 +310,7 @@ export default function BulkPriceUpdatePage() {
                       %
                     </TabsTrigger>
                     <TabsTrigger value="fixed" className="gap-1">
-                      <DollarSign className="h-4 w-4" />
+                      <span className="text-xs font-bold">{language === 'ar' ? 'دج' : 'DA'}</span>
                       ±
                     </TabsTrigger>
                     <TabsTrigger value="set" className="gap-1">

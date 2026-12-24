@@ -72,6 +72,6 @@ EXTRA_COURIERS = [
     {"id": "colex",          "name": "Colex Express",         "name_ar": "كوليكس إكسبريس"},
     {"id": "easy_speed",     "name": "Easy & Speed",          "name_ar": "إيزي آند سبيد"},
     {"id": "nord_ouest",     "name": "Nord Ouest Express",    "name_ar": "نورد ويست إكسبريس"},
-    {"id": "worlexpress",    "name": "Worl Express",          "name_ar": "وورل إكسبريس"},
+    {"id": "worlexpress",    "name": "Worl Express",          "name_ar": "وورلد إكسبريس"},
     {"id": "sogex",          "name": "Sogex",                 "name_ar": "سوجيكس"},
 ]

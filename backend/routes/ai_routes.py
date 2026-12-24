@@ -252,8 +252,8 @@ async def generate_product_image(data: dict, admin: dict = Depends(get_tenant_ad
     upload_dir = _Path(__file__).resolve().parent.parent / "static" / "uploads"
     upload_dir.mkdir(parents=True, exist_ok=True)
     fname = f"{_uuid.uuid4()}.{extension}"
-    with open(upload_dir / fname, "wb") as f:
-        f.write(content)
+    import asyncio as _aio
+    await _aio.to_thread((upload_dir / fname).write_bytes, content)
     return {"success": True, "url": f"/api/static/uploads/{fname}", "filename": fname}
 
 

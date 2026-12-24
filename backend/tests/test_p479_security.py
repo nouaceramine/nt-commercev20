@@ -140,7 +140,7 @@ def test_gzip_read_limit_is_enforced():
 
 def _stripe_app():
     from routes.stripe_routes import create_stripe_routes
-    main_db = SimpleNamespace(payment_transactions=SimpleNamespace(insert_one=AsyncMock(), update_one=AsyncMock(), find_one=AsyncMock()))
+    main_db = SimpleNamespace(payment_transactions=SimpleNamespace(count_documents=AsyncMock(return_value=0), insert_one=AsyncMock(), update_one=AsyncMock(), find_one=AsyncMock()))
     user = {"id": "tenant-a", "tenant_id": "tenant-a", "role": "admin", "user_type": "tenant"}
     router = create_stripe_routes(None, main_db, lambda: user, lambda: user, lambda: None, lambda: None)
     app = FastAPI()

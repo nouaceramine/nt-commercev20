@@ -1503,9 +1503,9 @@ export default function PublicStorePage({ overrideSlug } = {}) {
           <div>
             <h4>سياسات المتجر</h4>
             <ul className="nc-footer-links">
-              <li><a href="#">شروط الاستخدام</a></li>
+              <li><a href="/terms" target="_blank" rel="noopener noreferrer">شروط الاستخدام</a></li>
               <li><a href="#">سياسة الإرجاع</a></li>
-              <li><a href="#">سياسة الخصوصية</a></li>
+              <li><a href="/privacy" target="_blank" rel="noopener noreferrer">سياسة الخصوصية</a></li>
             </ul>
           </div>
           <div>

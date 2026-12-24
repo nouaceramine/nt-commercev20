@@ -2,6 +2,7 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import apiClient from '../lib/apiClient';
 import { errText } from '../lib/errorText';
+import { useAuth } from '../contexts/AuthContext';
 import { useLanguage } from '../contexts/LanguageContext';
 import { Layout } from '../components/Layout';
 import { Card, CardContent } from '../components/ui/card';
@@ -21,6 +22,8 @@ import { toast } from 'sonner';
 
 const ProductionPage = () => {
   const { language } = useLanguage();
+  const { user } = useAuth();
+  const isRestaurant = user?.business_type === 'restaurant';
   const isAr = language === 'ar';
 
   const [recipes, setRecipes] = useState([]);
@@ -324,7 +327,7 @@ const ProductionPage = () => {
             <TabsTrigger value="orders">{isAr ? 'أوامر الإنتاج' : 'Ordres'}</TabsTrigger>
             <TabsTrigger value="foodcost" data-testid="foodcost-tab-trigger">{isAr ? 'تكلفة الطعام' : 'Food Cost'}</TabsTrigger>
             <TabsTrigger value="forecast" data-testid="forecast-tab-trigger">{isAr ? 'توقع الطلب' : 'Prevision'}</TabsTrigger>
-          <TabsTrigger value="menueng" data-testid="menueng-tab-trigger">{isAr ? 'هندسة القائمة' : 'Menu Engineering'}</TabsTrigger>
+          <TabsTrigger value="menueng" data-testid="menueng-tab-trigger">{isRestaurant ? (isAr ? 'هندسة القائمة' : 'Menu Engineering') : (isAr ? 'تحليل الربحية' : 'Rentabilité')}</TabsTrigger>
           </TabsList>
 
           <TabsContent value="recipes" className="space-y-2 mt-3">
@@ -415,7 +418,7 @@ const ProductionPage = () => {
               <>
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
                   <Card><CardContent className="p-3 text-center"><div className="text-xs text-muted-foreground">{isAr ? 'إيراد الأطباق' : 'Revenus'}</div><div className="font-bold" data-testid="fc-revenue">{fcReport.summary.revenue}</div></CardContent></Card>
-                  <Card><CardContent className="p-3 text-center"><div className="text-xs text-muted-foreground">{isAr ? 'تكلفة الطعام' : 'Cout'}</div><div className="font-bold" data-testid="fc-cost">{fcReport.summary.cost}</div></CardContent></Card>
+                  <Card><CardContent className="p-3 text-center"><div className="text-xs text-muted-foreground">{isRestaurant ? (isAr ? 'تكلفة الطعام' : 'Coût alimentaire') : (isAr ? 'تكلفة الإنتاج' : 'Coût production')}</div><div className="font-bold" data-testid="fc-cost">{fcReport.summary.cost}</div></CardContent></Card>
                   <Card><CardContent className="p-3 text-center"><div className="text-xs text-muted-foreground">Food Cost %</div><div className="font-bold" data-testid="fc-pct">{fcReport.summary.food_cost_pct ?? '—'}%</div></CardContent></Card>
                   <Card><CardContent className="p-3 text-center"><div className="text-xs text-muted-foreground">{isAr ? 'الهالك' : 'Dechets'}</div><div className="font-bold" data-testid="fc-waste">{fcReport.summary.waste_total}</div></CardContent></Card>
                 </div>
@@ -701,7 +704,7 @@ const ProductionPage = () => {
         {/* p309: combo meal wizard */}
         <Dialog open={showComboDialog} onOpenChange={setShowComboDialog}>
           <DialogContent className="max-w-md" data-testid="combo-dialog">
-            <DialogHeader><DialogTitle>{isAr ? 'وجبة Combo جديدة' : 'Nouveau combo'}</DialogTitle></DialogHeader>
+            <DialogHeader><DialogTitle>{isRestaurant ? (isAr ? 'وجبة Combo جديدة' : 'Nouveau combo') : (isAr ? 'حزمة إنتاج جديدة' : 'Nouveau lot/pack')}</DialogTitle></DialogHeader>
             <div className="space-y-3">
               <div>
                 <Label>{isAr ? 'اسم الوجبة' : 'Nom du combo'}</Label>
