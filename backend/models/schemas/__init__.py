@@ -11,5 +11,6 @@ from .trading import *  # noqa: F401,F403
 from .inventory import *  # noqa: F401,F403
 from .cost_control import *  # noqa: F401,F403
 from .profitability import *  # noqa: F401,F403
+from .operations import *  # noqa: F401,F403
 from .hr import *  # noqa: F401,F403
 from .integrations import *  # noqa: F401,F403

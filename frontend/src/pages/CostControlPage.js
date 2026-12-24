@@ -7,6 +7,8 @@ import {
 } from 'lucide-react';
 import apiClient from '../lib/apiClient';
 import ProfitabilityPanel from './ProfitabilityPanel';
+import OperationsPanel from './OperationsPanel';
+import DailyOperationsPanel from './DailyOperationsPanel';
 import { errText } from '../lib/errorText';
 import { useLanguage } from '../contexts/LanguageContext';
 import { Layout } from '../components/Layout';
@@ -195,10 +197,12 @@ export default function CostControlPage() {
 
         <div className="flex flex-wrap gap-2 rounded-lg border bg-card p-2" data-testid="cost-control-view-tabs">
           <Button variant={activeView === 'inventory' ? 'default' : 'ghost'} onClick={() => changeView('inventory')} data-testid="cost-view-inventory">{ar ? 'المخزون وFood Cost' : 'Stocks & Food Cost'}</Button>
+          <Button variant={activeView === 'daily' ? 'default' : 'ghost'} onClick={() => changeView('daily')} data-testid="cost-view-daily">{ar ? 'لوحة اليوم' : 'Aujourd’hui'}</Button>
           <Button variant={activeView === 'profitability' ? 'default' : 'ghost'} onClick={() => changeView('profitability')} data-testid="cost-view-profitability">{ar ? 'الربحية ونقطة التعادل' : 'Rentabilité & seuil'}</Button>
+          <Button variant={activeView === 'operations' ? 'default' : 'ghost'} onClick={() => changeView('operations')} data-testid="cost-view-operations">{ar ? 'التخطيط والمشتريات' : 'Planification & achats'}</Button>
         </div>
 
-        {activeView === 'profitability' ? <ProfitabilityPanel periodType={periodType} anchorDate={anchorDate} /> : <>
+        {activeView === 'profitability' ? <ProfitabilityPanel periodType={periodType} anchorDate={anchorDate} /> : activeView === 'operations' ? <OperationsPanel /> : activeView === 'daily' ? <DailyOperationsPanel /> : <>
 
         {showSettings && settingsForm && (
           <Card data-testid="cost-settings-panel">
@@ -240,10 +244,11 @@ export default function CostControlPage() {
 
             {report.status === 'incomplete' && <div className="flex gap-3 rounded-lg border border-amber-200 bg-amber-50 p-4 text-amber-900" data-testid="cost-incomplete-explanation"><ShieldAlert className="mt-0.5 h-5 w-5 shrink-0" /><p className="text-sm">{ar ? 'لا توجد لقطتا افتتاح وإغلاق تغطيان كل العناصر. لم يُحتسب استهلاك فعلي أو Food Cost من الرصيد الحالي؛ أنشئ جردًا ثم أعد التقرير.' : 'Les bornes d’inventaire sont insuffisantes. Aucun coût réel n’est inventé à partir du stock courant.'}</p></div>}
 
-            <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+            <div className="grid grid-cols-2 gap-3 lg:grid-cols-6">
               <Card><CardContent className="p-4"><p className="text-xs text-muted-foreground">Food Cost</p><p className="mt-2 text-2xl font-bold" data-testid="food-cost-percentage">{food?.percentage == null ? '—' : `${number(food.percentage)}%`}</p><p className="text-xs text-muted-foreground">{ar ? 'الهدف' : 'Cible'} {number(settings?.food_cost_target_pct)}%</p></CardContent></Card>
               <Card><CardContent className="p-4"><p className="text-xs text-muted-foreground">{ar ? 'التكلفة الفعلية' : 'Coût réel'}</p><p className="mt-2 text-2xl font-bold">{food?.actual_cost == null ? '—' : number(food.actual_cost)}</p><p className="text-xs text-muted-foreground">{ar ? 'دج' : 'DZD'}</p></CardContent></Card>
               <Card><CardContent className="p-4"><p className="text-xs text-muted-foreground">{ar ? 'صافي المبيعات' : 'Ventes nettes'}</p><p className="mt-2 text-2xl font-bold">{number(food?.sales_total)}</p><p className="text-xs text-muted-foreground">{ar ? 'دج' : 'DZD'}</p></CardContent></Card>
+              <Card><CardContent className="p-4"><p className="text-xs text-muted-foreground">{ar ? 'الهالك المسجل' : 'Pertes enregistrées'}</p><p className="mt-2 text-2xl font-bold" data-testid="usage-waste-value">{number(report.waste?.value)}</p><p className="text-xs text-muted-foreground">{report.waste?.percentage == null ? '—' : `${number(report.waste.percentage)}%`} · {report.waste?.entry_count || 0} {ar ? 'سجل' : 'entrées'}</p></CardContent></Card>
               <Card><CardContent className="p-4"><p className="text-xs text-muted-foreground">{ar ? 'تنبيهات الفجوة' : 'Alertes d’écart'}</p><p className="mt-2 text-2xl font-bold text-amber-700">{report.summary.warning_count + report.summary.critical_count}</p><p className="text-xs text-muted-foreground">{report.summary.critical_count} {ar ? 'حرج' : 'critiques'}</p></CardContent></Card>
               <Card><CardContent className="p-4"><p className="text-xs text-muted-foreground">{ar ? 'أسعار شراء صفرية' : 'Prix d’achat nuls'}</p><p className="mt-2 text-2xl font-bold text-red-700">{quality.count}</p><p className="text-xs text-muted-foreground">{ar ? 'تحتاج مراجعة' : 'À vérifier'}</p></CardContent></Card>
             </div>
@@ -262,10 +267,12 @@ export default function CostControlPage() {
               <CardHeader><CardTitle className="flex items-center gap-2"><BarChart3 className="h-5 w-5" />{ar ? 'فروقات الاستهلاك وتصنيف السبب' : 'Écarts de consommation & causes'}</CardTitle></CardHeader>
               <CardContent className="p-0">
                 <div className="overflow-x-auto">
-                  <table className="w-full min-w-[1120px] text-sm">
+                  <table className="w-full min-w-[1320px] text-sm">
                     <thead className="bg-muted/50 text-xs"><tr>{[
                       ar ? 'المكوّن' : 'Composant', ar ? 'افتتاح' : 'Initial', ar ? 'مشتريات' : 'Achats', ar ? 'إغلاق' : 'Final',
-                      ar ? 'نظري' : 'Théorique', ar ? 'فعلي' : 'Réel', ar ? 'الفجوة' : 'Écart', '%', ar ? 'السبب' : 'Cause', ar ? 'ملاحظة' : 'Note', '',
+                      ar ? 'نظري' : 'Théorique', ar ? 'فعلي' : 'Réel', ar ? 'الفجوة' : 'Écart', '%',
+                      ar ? 'هالك مفسر' : 'Perte expliquée', ar ? 'فجوة غير مفسرة' : 'Écart non expliqué',
+                      ar ? 'السبب' : 'Cause', ar ? 'ملاحظة' : 'Note', '',
                     ].map((label, index) => <th key={index} className="p-3 text-start font-medium">{label}</th>)}</tr></thead>
                     <tbody>
                       {(report.rows || []).map(row => {
@@ -275,6 +282,8 @@ export default function CostControlPage() {
                           {[row.opening_qty, row.confirmed_purchases_qty, row.closing_qty, row.theoretical_qty, row.actual_qty].map((value, index) => <td key={index} className="p-3 font-mono">{value == null ? '—' : number(value, 4)}</td>)}
                           <td className="p-3 font-mono">{row.gap_qty == null ? '—' : number(row.gap_qty, 4)}</td>
                           <td className="p-3"><Badge variant={row.alert_level === 'critical' ? 'destructive' : 'outline'}>{row.gap_pct == null ? '—' : `${number(row.gap_pct)}%`}</Badge></td>
+                          <td className="p-3 font-mono" data-testid={`cost-waste-${row.product_id}`}>{number(row.waste_qty, 4)}<p className="text-xs text-muted-foreground">{number(row.waste_value)} {ar ? 'دج' : 'DZD'}</p></td>
+                          <td className="p-3 font-mono" data-testid={`cost-unexplained-${row.product_id}`}>{row.unexplained_gap_qty == null ? '—' : number(row.unexplained_gap_qty, 4)}</td>
                           <td className="p-3"><Select value={row.gap_reason || 'unclassified'} onValueChange={reason => classify(row, reason)} disabled={classifying === key}><SelectTrigger className="w-40"><SelectValue /></SelectTrigger><SelectContent>{REASONS.map(reason => <SelectItem key={reason} value={reason}>{(ar ? REASON_AR : REASON_FR)[reason]}</SelectItem>)}</SelectContent></Select></td>
                           <td className="p-3"><Input value={notes[row.product_id] ?? ''} onChange={event => setNotes({ ...notes, [row.product_id]: event.target.value })} placeholder={ar ? 'تفاصيل السبب' : 'Détails'} className="w-48" /></td>
                           <td className="p-3"><Button size="icon" variant="ghost" onClick={() => classify(row, row.gap_reason || 'other')} disabled={classifying === key} title={ar ? 'حفظ الملاحظة' : 'Enregistrer'}><Save className="h-4 w-4" /></Button></td>

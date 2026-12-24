@@ -283,3 +283,131 @@ optimistic `version` checks. Report generation and its audit record are also
 transactional. Unit coverage is in `backend/tests/test_profitability.py`; the
 staging browser/API audit uses only disposable `TEST-P651` tenants and removes
 them after verification.
+
+## Cost Control — Phase 3 (P652)
+
+Phase 3 adds procurement planning, demand forecasts, suggested labor schedules,
+a 14-day analytical cash forecast, expanded waste evidence, and a read-only
+daily dashboard. It reuses the official purchase and waste workflows; it does
+not create a second stock-confirmation or stock-deduction path.
+
+### Purchase recommendations and inert drafts
+
+A recommendation report uses a saved, non-incomplete Phase-1 usage report for
+the configured `daily|weekly|monthly` period. An explicit `source_report_id`
+can also be supplied. The report stores the source ID/hash, effective measuring
+window, settings snapshot, current stock, existing draft quantities, supplier
+history, estimated prices, alerts, and a SHA-256 `input_hash`.
+
+```text
+daily_usage_qty = actual_qty / measurement_days
+coverage_target_qty =
+    daily_usage_qty × coverage_days × (1 + safety_pct / 100)
+suggested_qty =
+    max(coverage_target_qty - current_stock_qty - on_order_qty, 0)
+```
+
+`on_order_qty` is the quantity already present in purchases with
+`stock_status="draft"` and `financial_status="inactive"`; it prevents repeated
+ordering of the same requirement. Invalid measurement windows and non-positive
+actual usage return an explicit status and `suggested_qty=null`, never a fake
+zero recommendation.
+
+Creating purchase documents is a separate, explicit manager action on selected
+rows. Rows are grouped by supplier, so one draft can contain multiple products.
+The official purchase semantics are preserved: draft/inactive, `paid_amount=0`,
+empty `stock_events`, and no stock, product-price, supplier-balance, cash,
+expense, or accounting effects. Confirmation remains exclusively in the
+existing `/purchases` workflow. Missing suppliers and non-positive estimated
+purchase prices block conversion with HTTP 409. A unique
+`(recommendation_id, product_id)` link makes row conversion idempotent; the
+`purchase_id` link index is deliberately non-unique for multi-product drafts.
+
+Supplier price-increase alerts come from `price_history` entries with
+`price_type="purchase_price"`, joined to the referenced purchase for supplier
+evidence. The alert threshold is configurable.
+
+### Demand, weather/events, and suggested staffing
+
+Forecasts use complete historical local days only; the partial current day is
+excluded. The default lookback is 28 days (configurable 7–90). Created sales,
+returns, and audited sale deletions are signed events. Dish quantities and
+revenue, and ingredient quantities from stored `recipe_consumption`, are
+averaged by weekday. Current recipes are never used to reconstruct history.
+Missing historical consumption and sparse/no sales history are explicit flags.
+
+Forecast dates must be future dates, with 1–14 detailed days. Weather and local
+events are bounded manual inputs, not an external weather API or AI dependency:
+
+```text
+factor = (1 + weather_impact_pct / 100)
+         × (1 + event_impact_pct / 100)
+forecast = weekday_average × factor
+```
+
+Suggested staffing is planning output only:
+
+```text
+required_labor_hours = predicted_revenue / target_revenue_per_labor_hour
+suggested_staff = clamp(ceil(required_labor_hours / shift_hours),
+                        min_staff, max_staff)
+```
+
+No attendance, employee shift, payroll, or salary document is written.
+
+### Fourteen-day estimated cash flow
+
+The cash forecast starts from current cash-box balances and uses weekday POS
+revenue averages. Existing inert purchase drafts are shown as a conservative
+possible outflow on the first day. Phase-2 fixed costs and base labor are daily
+accruals, not recorded payments. The response distinguishes inflows, draft
+purchases, fixed/labor accruals, daily net, closing estimate, and negative-cash
+days. It is an analytical estimate, not an accounting treasury statement.
+
+### Waste linkage and daily dashboard
+
+The official `POST /api/production/waste` remains the only new waste entry path
+in the UI. It performs the existing transactional stock claim/deduction,
+warehouse mirror, waste log, and official accounting behavior.
+
+Phase-1 reports now additionally store per-row `waste_qty`, `waste_value`,
+`waste_ids`, and:
+
+```text
+unexplained_gap_qty = gap_qty - recorded_waste_qty
+```
+
+Recorded waste already forms part of actual stock consumption; it explains the
+original gap and is **not** added to Food Cost a second time. The original
+`actual_qty`, `gap_qty`, `gap_pct`, Food Cost formulas, and report status rules
+are unchanged. A per-product waste section preserves entry references.
+
+`GET /api/cost-control/daily-dashboard` is read-only. It never calls the open
+usage-report builder and therefore cannot capture a system stock snapshot. It
+shows current net sales, contribution margin, accrued labor percentage, live
+waste, negative-margin dishes, zero purchase prices, supplier alerts, and low
+stock from actual usage. Food Cost and the top five gaps come from the saved
+daily usage report, with its ID/hash and timestamp; if that report is absent or
+incomplete, the dashboard says so rather than fabricating values.
+
+### API, transactions, indexes, and tests
+
+- `GET/PUT /api/cost-control/operations/settings`
+- `POST /api/cost-control/purchase-recommendations/generate`
+- `GET /api/cost-control/purchase-recommendations` and `GET .../{id}`
+- `POST /api/cost-control/purchase-recommendations/{id}/create-drafts`
+- `POST /api/cost-control/forecasts/generate`
+- `GET /api/cost-control/forecasts` and `GET .../{id}`
+- `GET /api/cost-control/daily-dashboard`
+
+Settings updates, recommendation/forecast generation plus audit, and draft
+conversion plus purchase/link/audit writes use MongoDB transactions with the
+established transient retry. Startup indexes mirror the runtime P652 indexes.
+The `/cost-control` UI has separate daily, profitability, and planning views;
+planning includes settings, recommendations, explicit draft conversion,
+forecast adjustments, schedules, cash estimates, and official waste entry.
+
+Unit coverage is in `backend/tests/test_operations.py`. The browser/API audit
+uses only disposable `TEST-P652` tenants, checks formulas, multi-product and
+idempotent drafts, tenant isolation, anonymous guards, and side effects, then
+removes the test tenants, identities, and databases.

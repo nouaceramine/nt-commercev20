@@ -65,6 +65,19 @@ INVENTORY_INDEXES = {
          "opts": {"unique": True, "name": "p651_profitability_period"}},
         {"keys": [("created_at", -1)], "opts": {"name": "p651_profitability_created"}},
     ],
+    "purchase_recommendations": [
+        {"keys": [("id", 1)], "opts": {"unique": True, "name": "p652_recommendation_id"}},
+        {"keys": [("created_at", -1)], "opts": {"name": "p652_recommendation_created"}},
+    ],
+    "purchase_recommendation_drafts": [
+        {"keys": [("recommendation_id", 1), ("product_id", 1)],
+         "opts": {"unique": True, "name": "p652_recommendation_product_draft"}},
+        {"keys": [("purchase_id", 1)], "opts": {"name": "p652_draft_purchase_link"}},
+    ],
+    "demand_forecasts": [
+        {"keys": [("id", 1)], "opts": {"unique": True, "name": "p652_forecast_id"}},
+        {"keys": [("created_at", -1)], "opts": {"name": "p652_forecast_created"}},
+    ],
 }
 
 async def create_enhanced_inventory_indexes(db):

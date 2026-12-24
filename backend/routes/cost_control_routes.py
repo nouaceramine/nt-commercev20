@@ -1,4 +1,4 @@
-"""Administrative API for cost control phases 1 and 2."""
+"""Administrative API for cost control phases 1, 2 and 3."""
 import asyncio
 import uuid
 
@@ -13,6 +13,15 @@ from models.schemas.cost_control import (
 from models.schemas.profitability import (
     FixedCostCreate, FixedCostUpdate, ProfitabilityReportGenerate,
     ProfitabilitySettings, ProfitabilitySettingsUpdate,
+)
+from models.schemas.operations import (
+    ForecastGenerate, OperationsSettings, OperationsSettingsUpdate,
+    PurchaseDraftCreate, PurchaseRecommendationGenerate,
+)
+from services.operations import (
+    build_daily_dashboard, build_demand_forecast, build_purchase_recommendations,
+    create_purchase_drafts, ensure_operations_indexes, get_operations_settings,
+    save_demand_forecast, save_purchase_recommendations,
 )
 from services.profitability import (
     build_profitability_report, ensure_profitability_indexes,
@@ -365,5 +374,134 @@ def create_cost_control_routes(db, get_current_user, get_tenant_admin):
         if not report:
             raise HTTPException(status_code=404, detail="تقرير الربحية غير موجود")
         return report
+
+    @router.get("/operations/settings")
+    async def read_operations_settings(admin: dict = Depends(get_tenant_admin)):
+        return await get_operations_settings(db)
+
+    @router.put("/operations/settings")
+    async def update_operations_settings(
+        data: OperationsSettingsUpdate, admin: dict = Depends(get_tenant_admin),
+    ):
+        changes = data.model_dump(exclude_unset=True, exclude_none=True)
+        now = _utc_now().isoformat()
+
+        async def operation(tx_session):
+            current = await get_operations_settings(db, session=tx_session)
+            try:
+                validated = OperationsSettings(**{**current, **changes}).model_dump()
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc))
+            await db.settings.update_one({"id": "operations"}, {"$set": {
+                "id": "operations", **validated, "updated_at": now,
+                "updated_by_id": admin.get("id", ""), "updated_by_name": admin.get("name", ""),
+            }}, upsert=True, session=tx_session)
+            await db.audit_log.insert_one({
+                "id": str(uuid.uuid4()), "action": "operations_settings_updated",
+                "entity_type": "settings", "entity_id": "operations",
+                "performed_by_id": admin.get("id", ""), "performed_by": admin.get("name", ""),
+                "before": current, "after": validated, "created_at": now,
+            }, session=tx_session)
+            return validated
+
+        return await run_transaction(operation)
+
+    @router.post("/purchase-recommendations/generate")
+    async def generate_purchase_recommendations(
+        data: PurchaseRecommendationGenerate, admin: dict = Depends(get_tenant_admin),
+    ):
+        await ensure_operations_indexes(db)
+
+        async def operation(tx_session):
+            calculated = await build_purchase_recommendations(
+                db, source_report_id=data.source_report_id, admin=admin, session=tx_session,
+            )
+            return await save_purchase_recommendations(db, calculated, admin, session=tx_session)
+
+        return await run_transaction(operation)
+
+    @router.get("/purchase-recommendations")
+    async def list_purchase_recommendations(
+        limit: int = Query(default=30, ge=1, le=100),
+        admin: dict = Depends(get_tenant_admin),
+    ):
+        return await db.purchase_recommendations.find(
+            {}, {"_id": 0, "rows": 0},
+        ).sort("created_at", -1).to_list(limit)
+
+    @router.get("/purchase-recommendations/{recommendation_id}")
+    async def read_purchase_recommendation(
+        recommendation_id: str, admin: dict = Depends(get_tenant_admin),
+    ):
+        report = await db.purchase_recommendations.find_one(
+            {"id": recommendation_id}, {"_id": 0},
+        )
+        if not report:
+            raise HTTPException(status_code=404, detail="تقرير توصيات الشراء غير موجود")
+        links = await db.purchase_recommendation_drafts.find(
+            {"recommendation_id": recommendation_id}, {"_id": 0},
+        ).to_list(5000)
+        purchases = await db.purchases.find(
+            {"id": {"$in": sorted({link["purchase_id"] for link in links})}},
+            {"_id": 0, "id": 1, "invoice_number": 1, "stock_status": 1, "financial_status": 1},
+        ).to_list(len(links)) if links else []
+        purchase_map = {purchase["id"]: purchase for purchase in purchases}
+        link_by_product = {link.get("product_id"): link for link in links}
+        for row in report.get("rows") or []:
+            link = link_by_product.get(row.get("product_id")) or {}
+            purchase = purchase_map.get(link.get("purchase_id")) or {}
+            row["draft_purchase_id"] = purchase.get("id")
+            row["draft_invoice_number"] = purchase.get("invoice_number")
+            row["draft_stock_status"] = purchase.get("stock_status")
+        return report
+
+    @router.post("/purchase-recommendations/{recommendation_id}/create-drafts")
+    async def convert_recommendation_to_drafts(
+        recommendation_id: str, data: PurchaseDraftCreate,
+        admin: dict = Depends(get_tenant_admin),
+    ):
+        await ensure_operations_indexes(db)
+
+        async def operation(tx_session):
+            return await create_purchase_drafts(
+                db, recommendation_id, data, admin, session=tx_session,
+            )
+
+        return await run_transaction(operation)
+
+    @router.post("/forecasts/generate")
+    async def generate_demand_forecast(
+        data: ForecastGenerate, admin: dict = Depends(get_tenant_admin),
+    ):
+        await ensure_operations_indexes(db)
+
+        async def operation(tx_session):
+            calculated = await build_demand_forecast(db, data, admin=admin, session=tx_session)
+            return await save_demand_forecast(db, calculated, admin, session=tx_session)
+
+        return await run_transaction(operation)
+
+    @router.get("/forecasts")
+    async def list_demand_forecasts(
+        limit: int = Query(default=30, ge=1, le=100),
+        admin: dict = Depends(get_tenant_admin),
+    ):
+        return await db.demand_forecasts.find({}, {
+            "_id": 0, "dish_forecasts": 0, "ingredient_forecasts": 0,
+            "fixed_cost_snapshots": 0, "employee_snapshots": 0,
+        }).sort("created_at", -1).to_list(limit)
+
+    @router.get("/forecasts/{forecast_id}")
+    async def read_demand_forecast(
+        forecast_id: str, admin: dict = Depends(get_tenant_admin),
+    ):
+        forecast = await db.demand_forecasts.find_one({"id": forecast_id}, {"_id": 0})
+        if not forecast:
+            raise HTTPException(status_code=404, detail="تقرير التنبؤ غير موجود")
+        return forecast
+
+    @router.get("/daily-dashboard")
+    async def daily_dashboard(admin: dict = Depends(get_tenant_admin)):
+        return await build_daily_dashboard(db)
 
     return router

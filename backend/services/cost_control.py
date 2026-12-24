@@ -523,6 +523,35 @@ async def build_usage_report(db, period_type, anchor_date, admin, session=None):
         if used:
             purchase_refs.append(purchase.get("id"))
 
+    # Recorded waste is already part of actual stock consumption. It explains
+    # the gap additively; it is never added to Food Cost a second time.
+    waste_value = 0.0
+    waste_refs = []
+    waste_qty = defaultdict(float)
+    waste_details = {}
+    waste_docs = await db.waste_log.find(
+        {"created_at": {"$gte": effective_start, "$lt": effective_end}}, {"_id": 0}, session=session,
+    ).to_list(None)
+    for waste in waste_docs:
+        value = _finite(waste.get("total_cost"))
+        waste_value += value
+        waste_refs.append(waste.get("id"))
+        pid = waste.get("product_id")
+        if not pid:
+            continue
+        quantity = _finite(waste.get("quantity"))
+        waste_qty[pid] += quantity
+        detail = waste_details.setdefault(pid, {
+            "product_id": pid, "product_name": waste.get("product_name") or pid,
+            "name": "", "unit_of_measure": "", "waste_qty": 0.0,
+            "waste_value": 0.0, "waste_ids": [], "entry_count": 0,
+        })
+        detail["waste_qty"] += quantity
+        detail["waste_value"] += value
+        detail["entry_count"] += 1
+        if waste.get("id"):
+            detail["waste_ids"].append(waste["id"])
+
     opening_items = (opening or {}).get("items") or {}
     closing_items = (closing or {}).get("items") or {}
     rows = []
@@ -565,6 +594,10 @@ async def build_usage_report(db, period_type, anchor_date, admin, session=None):
             "opening_unit_cost": _money(open_doc.get("unit_cost")) if open_doc else None,
             "closing_unit_cost": _money(close_doc.get("unit_cost")) if close_doc else None,
             "purchases_value": _money(purchase_value[pid]),
+            "waste_qty": _q(waste_qty[pid]),
+            "waste_value": _money(waste_details.get(pid, {}).get("waste_value")),
+            "waste_ids": sorted(waste_details.get(pid, {}).get("waste_ids") or []),
+            "unexplained_gap_qty": None,
         }
         if open_doc and close_doc:
             calculated = calculate_usage_row(
@@ -576,6 +609,7 @@ async def build_usage_report(db, period_type, anchor_date, admin, session=None):
                 if flag not in row["data_flags"]:
                     row["data_flags"].append(flag)
             gap_pct = row["gap_pct"]
+            row["unexplained_gap_qty"] = _q(_finite(row["gap_qty"]) - waste_qty[pid])
             row["alert_level"] = (
                 "critical" if gap_pct is not None and abs(gap_pct) >= settings["gap_critical_pct"]
                 else "warning" if gap_pct is not None and abs(gap_pct) >= settings["gap_warning_pct"]
@@ -598,14 +632,21 @@ async def build_usage_report(db, period_type, anchor_date, admin, session=None):
         food_cost["percentage"] is not None and food_cost["percentage"] > settings["food_cost_target_pct"]
     )
 
-    waste_value = 0.0
-    waste_refs = []
-    waste_docs = await db.waste_log.find(
-        {"created_at": {"$gte": effective_start, "$lt": effective_end}}, {"_id": 0}, session=session,
-    ).to_list(None)
-    for waste in waste_docs:
-        waste_value += _finite(waste.get("total_cost"))
-        waste_refs.append(waste.get("id"))
+    row_map = {row["product_id"]: row for row in rows}
+    waste_by_product = []
+    for pid, detail in waste_details.items():
+        row = row_map.get(pid) or {}
+        product = product_map.get(pid) or {}
+        waste_by_product.append({
+            **detail,
+            "product_name": row.get("product_name") or product.get("name_ar") or detail["product_name"],
+            "name": row.get("name") or product.get("name") or product.get("name_en") or "",
+            "unit_of_measure": row.get("unit_of_measure") or product.get("unit_of_measure") or product.get("unit") or "",
+            "waste_qty": _q(detail["waste_qty"]), "waste_value": _money(detail["waste_value"]),
+            "waste_ids": sorted(detail["waste_ids"]),
+            "unexplained_gap_qty": row.get("unexplained_gap_qty"),
+        })
+    waste_by_product.sort(key=lambda row: (-row["waste_value"], row["product_name"]))
     waste_pct = waste_value / sales_total * 100 if sales_total > 0 else None
 
     opening_snapshot_ids = sorted((opening or {}).get("snapshot_ids") or [])
@@ -633,8 +674,10 @@ async def build_usage_report(db, period_type, anchor_date, admin, session=None):
         "legacy_line_count": legacy_lines,
         "waste": {
             "value": _money(waste_value), "percentage": round(waste_pct, 2) if waste_pct is not None else None,
+            "entry_count": len(waste_docs), "by_product": waste_by_product,
             "target_pct": settings["waste_target_pct"],
             "target_exceeded": waste_pct is not None and waste_pct > settings["waste_target_pct"],
+            "gap_basis": "unexplained_gap_qty = gap_qty - recorded_waste_qty",
         },
         "summary": {
             "warning_count": sum(r["alert_level"] == "warning" for r in rows),
