@@ -411,3 +411,28 @@ Unit coverage is in `backend/tests/test_operations.py`. The browser/API audit
 uses only disposable `TEST-P652` tenants, checks formulas, multi-product and
 idempotent drafts, tenant isolation, anonymous guards, and side effects, then
 removes the test tenants, identities, and databases.
+
+## Inventory Product Detail — P653
+
+The tenant route `/products/:id` is now a real inventory product-detail page;
+it no longer redirects to `/products`. The public storefront component named
+`ProductDetailPage` is unchanged. The new `InventoryProductDetailPage` uses
+only the existing `GET /api/products/{product_id}` and
+`GET /api/products/{product_id}/history` endpoints and introduces no backend
+write route.
+
+The page presents the bilingual product identity, image or designed fallback,
+classification and barcodes, current prices, stock and stock value, units and
+storage attributes, internal notes for administrators only, and creation /
+update / last-purchase / last-sale timestamps. It includes loading, explicit
+not-found/error and retry states. Printing reuses the existing product print
+preview; the edit action is rendered only for administrators and returns to
+the detail page through the existing editor back link.
+
+P653 browser/API verification uses only disposable `TEST-P653` tenants. It
+covers administrator and manager views, anonymous 401s, tenant-B 404 isolation,
+a real print-preview open/Escape-close cycle, the edit/back journey, exact
+price/quantity/stock-value rendering, 375/768/1024/1440 responsive layouts,
+zero browser errors, and before/after database hashes proving that the whole
+journey is read-only. Audit scripts and screenshots are under
+`/mnt/agents/output/p653_work/`.

@@ -38,6 +38,7 @@ const GlobalTrackingPage = lazy(() => import("./pages/store/GlobalTrackingPage")
 const DriverPage = lazy(() => import("./pages/store/DriverPage"));  // p273
 const AddProductPage = lazy(() => import("./pages/AddProductPage"));  // p273
 const EditProductPage = lazy(() => import("./pages/EditProductPage"));  // p273
+const InventoryProductDetailPage = lazy(() => import("./pages/InventoryProductDetailPage"));  // P653
 const UsersPage = lazy(() => import("./pages/UsersPage"));  // p273
 const WorkersPage = lazy(() => import("./pages/WorkersPage"));  // p597
 const POSPage = lazy(() => import("./pages/POSPage"));  // p273
@@ -836,7 +837,7 @@ function AppRoutes() {
         path="/products/:id"
         element={
           <ProtectedRoute featureKey="inventory">
-            <Navigate to="/products" replace />
+            <InventoryProductDetailPage />
           </ProtectedRoute>
         }
       />
