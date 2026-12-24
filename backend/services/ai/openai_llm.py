@@ -28,7 +28,7 @@ def _client():
     from openai import AsyncOpenAI
     from services.ai.platform_ai_settings import current  # p296
     cfg = current()
-    return AsyncOpenAI(api_key=cfg["api_key"], base_url=cfg["base_url"])
+    return AsyncOpenAI(api_key=cfg["api_key"], base_url=cfg["base_url"], timeout=25.0, max_retries=1)
 
 
 def _model() -> str:

@@ -165,7 +165,7 @@ export default function WholesaleServicesPage() {
                       {language === 'ar' ? 'الإلكتروني' : 'En ligne'}
                     </h2>
                     <p className="text-purple-700 dark:text-purple-300 mb-6">
-                      {language === 'ar' ? 'إضغط على الصورة للتسوق' : 'Cliquez pour faire vos achats'}
+                      {language === 'ar' ? 'اضغط على الصورة للتسوق' : 'Cliquez pour faire vos achats'}
                     </p>
                     <Button className="bg-purple-600 hover:bg-purple-700">
                       <ShoppingBag className="h-4 w-4 me-2" />
@@ -269,7 +269,7 @@ export default function WholesaleServicesPage() {
                 <Card className="hover:shadow-lg transition-shadow cursor-pointer">
                   <CardContent className="p-4 text-center">
                     <Wallet className="h-8 w-8 mx-auto text-teal-500 mb-2" />
-                    <p className="text-sm font-medium">{language === 'ar' ? 'الإستهلاك' : 'Consommation'}</p>
+                    <p className="text-sm font-medium">{language === 'ar' ? 'الاستهلاك' : 'Consommation'}</p>
                   </CardContent>
                 </Card>
               </Link>

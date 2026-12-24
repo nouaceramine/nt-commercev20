@@ -7,7 +7,7 @@ import { Badge } from '../../components/ui/badge';
 import { useDocumentMeta } from '../../hooks/useDocumentMeta';
 import { 
   Check, Star, Zap as _Zap, Shield, BarChart3, Users, Package,
-  ShoppingCart, Globe as _Globe, Clock as _Clock, Headphones as _Headphones, ChevronRight,
+  ShoppingCart, Globe as _Globe, Clock as _Clock, Headphones as _Headphones, ChevronRight, ChevronLeft, Plus,
   Smartphone as _Smartphone, Cloud, Lock as _Lock, TrendingUp as _TrendingUp, Award as _Award, Sparkles,
   Menu, X, AlertCircle as _AlertCircle, XCircle, MessageCircle, Mail, Phone, Send,
   FileText as _FileText, Truck, Wallet as _Wallet, CreditCard
@@ -230,7 +230,7 @@ export default function LandingPage() {
               <Link to="/register" data-testid="nav-register-btn">
                 <Button className="bg-gradient-to-r from-blue-600 to-indigo-600">
                   ابدأ مجاناً
-                  <ChevronRight className="h-4 w-4 mr-1" />
+                  <ChevronLeft className="h-4 w-4 mr-1" />
                 </Button>
               </Link>
             </div>
@@ -271,7 +271,7 @@ export default function LandingPage() {
             جرب مجاناً لمدة 14 يوم
           </Badge>
           
-          <h1 className="text-4xl sm:text-5xl lg:text-6xl font-bold text-gray-900 mb-6 leading-tight">
+          <h1 className="text-4xl sm:text-5xl lg:text-6xl font-bold text-gray-900 mb-6 leading-snug">
             أدر نشاطك التجاري
             <br />
             <span className="bg-gradient-to-r from-blue-600 to-indigo-600 bg-clip-text text-transparent">
@@ -288,7 +288,7 @@ export default function LandingPage() {
             <Link to="/register">
               <Button size="lg" className="bg-gradient-to-r from-blue-600 to-indigo-600 text-lg px-8 py-6 shadow-lg shadow-blue-500/30 hover:shadow-xl hover:shadow-blue-500/40 transition-all">
                 ابدأ تجربتك المجانية
-                <ChevronRight className="h-5 w-5 mr-2" />
+                <ChevronLeft className="h-5 w-5 mr-2" />
               </Button>
             </Link>
             <a href="#features">
@@ -458,7 +458,7 @@ export default function LandingPage() {
                   {cycle === 'monthly' ? 'شهري' : cycle === '6months' ? '6 أشهر' : 'سنوي'}
                   {cycle !== 'monthly' && (
                     <Badge variant="secondary" className="mr-1 text-xs bg-green-100 text-green-700">
-                      وفر {cycle === '6months' ? '15%' : '25%'}
+                      وفر حتى {plans.length ? Math.max(...plans.map(p => cycle === '6months' ? Math.round((1 - (p.six_month_price || p.monthly_price * 6) / (p.monthly_price * 6)) * 100) : Math.round((1 - (p.yearly_price || p.monthly_price * 12) / (p.monthly_price * 12)) * 100))) : (cycle === '6months' ? 16 : 22)}%
                     </Badge>
                   )}
                 </button>
@@ -489,7 +489,7 @@ export default function LandingPage() {
                     <div className="absolute top-4 left-4">
                       <Badge className="bg-blue-500 text-white">
                         <Star className="h-3 w-3 ml-1" />
-                        الأكثر شعبية
+                        {plan.badge_ar || 'الأكثر شعبية'}
                       </Badge>
                     </div>
                   )}
@@ -641,7 +641,7 @@ export default function LandingPage() {
                   <span className={`flex-shrink-0 w-8 h-8 rounded-full flex items-center justify-center transition-all ${
                     openFaq === i ? 'bg-blue-600 text-white rotate-45' : 'bg-slate-100 text-slate-600'
                   }`}>
-                    <X className="h-4 w-4" />
+                    <Plus className="h-4 w-4" />
                   </span>
                 </button>
                 {openFaq === i && (
@@ -798,7 +798,7 @@ export default function LandingPage() {
           <Link to="/register">
             <Button size="lg" variant="secondary" className="text-lg px-8">
               ابدأ مجاناً - 14 يوم تجربة
-              <ChevronRight className="h-5 w-5 mr-2" />
+              <ChevronLeft className="h-5 w-5 mr-2" />
             </Button>
           </Link>
         </div>
@@ -838,8 +838,8 @@ export default function LandingPage() {
             <div>
               <h4 className="font-semibold text-white mb-4">تواصل معنا</h4>
               <ul className="space-y-2 text-sm">
-                <li>support@nt.dz</li>
-                <li dir="ltr">+213 XXX XXX XXX</li>
+                <li><a href="mailto:contact@nt.dz" className="hover:text-white transition">contact@nt.dz</a></li>
+                <li><a href="tel:+213550552912" className="hover:text-white transition" dir="ltr">+213 550 55 29 12</a></li>
               </ul>
             </div>
           </div>

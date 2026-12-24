@@ -388,7 +388,7 @@ export default function FeatureFlagsPage() {
                   <span>
                     {language === 'ar' ? 'السعر الشهري:' : 'Monthly:'}
                     <span className="font-semibold text-foreground ms-1">
-                      {selectedPlan.price_monthly} {language === 'ar' ? 'دج' : 'DZD'}
+                      {selectedPlan.monthly_price ?? selectedPlan.price_monthly ?? 0} {language === 'ar' ? 'دج' : 'DZD'}
                     </span>
                   </span>
                   <Badge variant={selectedPlan.is_active ? 'default' : 'secondary'}>

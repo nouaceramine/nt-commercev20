@@ -8783,3 +8783,31 @@ short_id للمستأجر الناشر). يُسحب مرة واحدة عند أ�
 - **عوائق بيئة موثقة لا انحدار منتج:** جولة live الأولى استخدمت مستأجر TEST-P650 الحاضر كقالب نسخ، فتعارض مستودعه بلا `code` مع فهرس قديم؛ بعد cleanup عاد 242/243، والفشل الوحيد `ReadTimeout` خارجي في RAG؛ بعد تنظيف نهائي اجتازت الحزمة الكاملة مرتين. بقايا TEST-P650 النهائية: tenants=0، identity=0، dbs=0 في staging والإنتاج.
 - **النشر:** نسخ احتياطية `p650_pre_20261224_003113_{code,frontend_build,webroot}.tar.gz`؛ نسخ المصادر والبناء بلا حذف الحزم القديمة؛ restart للإنتاج وجاهزية health بعد 73ث؛ health=200 محليًا وعبر `https://nt-commerce.net`؛ OpenAPI المحلي يعرض 9 مسارات cost-control؛ حراسات مجهول **401 ×6**؛ `/cost-control` والحزمة `main.cea8ac60.js` تعودان 200؛ SHA-256 للمصادر repo≡staging≡حاوية الإنتاج وفهارس GostoFood الجديدة موجودة. لم تُنشأ أو تُعدّل أي طلبات في `nt_rs_2327`.
 - **المصفوفة:** 2889 ← **2892** (+UI `/cost-control` +API `/api/cost-control` +AUDIT للمرحلة الأولى)، مع تحديث دليل `/inventory-count` والاحتفاظ بمراجع P492 التاريخية.
+
+## 2026-12-24 — Audit Fix Wave (P0 + P1 + P2)
+- **Backup:** `/opt/ntcommerce/backups/audit_fix_20261224/` (configs, touched files, mongodump `saas_plans`).
+- **P0 Security & Stability:**
+  - Nginx prod & staging: blocked `*.map` (`404`), added `/api/events/stream` SSE block to staging.
+  - `frontend/package.json`: enabled `GENERATE_SOURCEMAP=false` (`0` `.map` files in new build).
+  - `backend/main.py`: tightened `allow_origin_regex` to `^https://([a-zA-Z0-9-]+\.)*nt-commerce\.net$`; fixed stale `fail-open` comment.
+  - `backend/utils/auth.py` & `backend/main.py`: allowed expired tenant access for verified active impersonation sessions (`impersonation_session_id`).
+  - `backend/routes/saas/database_mgmt_routes.py`: parallel `estimated_document_count()` with `Semaphore(12)` instead of sequential `count_documents({})`.
+  - `backend/services/ai/openai_llm.py`: explicit `timeout=25.0, max_retries=1`.
+  - Server: added 2 GiB swapfile (`/swapfile`).
+- **P1 Operational & Logic:**
+  - `backend/routes/saas/monitoring_routes.py` + `FinanceReportsSection.js`: implemented `range` filtering and full KPI/payment_methods payload + `?? 0` fallbacks.
+  - `backend/routes/recharge/core_routes.py`: fixed Ruff `B023` closure-in-loop.
+  - `backend/routes/backup_routes.py`: fixed Ruff `PLW1508` env default types.
+  - `backend/routes/system_logs_routes.py`: removed `verify_exp: False` in public ingest JWT decode.
+  - `backend/routes/database_routes.py` & `backend/scripts/convert_access_db.py`: explicit `check=False` (`PLW1510`).
+  - `backend/core/business_profiles.py`: removed stale `(وحدة الكراء — قريباً)` from `car_rental`.
+  - MongoDB `saas_plans`: set `is_popular=false` on `Enterprise` (kept `true` only on `Professional`).
+  - `frontend/src/pages/admin/FeatureFlagsPage.js`: read `monthly_price` instead of undefined `price_monthly`.
+  - `frontend/src/pages/CustomersPage.js`: header displays `totalItems` instead of page size `20`.
+  - `frontend/src/pages/POSPage.js` & `ProductsPage.js`: gated `/loyalty/settings` and `/production/recipes` by `isFeatureEnabled`.
+- **P2 Public Site, Vertical Gating & UX:**
+  - `frontend/public/index.html`: removed blocked Google Fonts `Inter` link (fixes CSP errors), added `<link rel="icon">`, expanded `<title>`.
+  - `LandingPage.js` & `RegisterPage.js`: real footer contact (`contact@nt.dz`, `+213 550 55 29 12`), dynamic `badge_ar`, dynamic max discount %, fixed FAQ `<Plus />` icon, `leading-snug` H1, RTL `ChevronLeft` on CTAs.
+  - `DashboardPage.js` & `CostControlPage.js`: fixed `وFood Cost` spacing (`و Food Cost`) and gated Food Cost card/fetch to `restaurant`/`production`.
+  - Fixed typos in `UnifiedLoginPage.js` (`employé`), `RepairReceptionPage.js` (`ثانٍ`), `WholesaleServicesPage.js` (`اضغط`, `الاستهلاك`).
+- **Verification:** `ruff` clean (`All checks passed!`), `pytest` 44/45 (1 pre-existing stale mock in `test_p479_security.py`), live API/CORS/`.map` checks green, frontend built with 0 `.map` files and deployed cleanly.

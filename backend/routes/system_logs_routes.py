@@ -103,7 +103,7 @@ async def ingest_log(entry: LogEntryIn, request: Request) -> dict:
                 auth[7:],
                 SECRET_KEY,
                 algorithms=["HS256"],
-                options={"verify_exp": False},
+                
             )
             data["user_email"] = payload.get("email")
     except Exception:

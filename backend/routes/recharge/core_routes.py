@@ -25,13 +25,13 @@ def build_core_router(db, main_db, require_tenant, get_tenant_admin, RECHARGE_CO
                 # write walls) blinded every tenant's /recharge/config and the
                 # saga's commission math — fall back to the defaults.
                 import math as _m
-                def _ov(name):
-                    v = override.get(name)
+                def _ov(name, _override=override, _defaults=defaults):
+                    v = _override.get(name)
                     try:
                         f = float(v)
                     except (TypeError, ValueError):
-                        return defaults.get(name, 0)
-                    return f if _m.isfinite(f) else defaults.get(name, 0)
+                        return _defaults.get(name, 0)
+                    return f if _m.isfinite(f) else _defaults.get(name, 0)
                 if "commission" in override:
                     merged["commission"] = _ov("commission")
                 if "platform_commission" in override:

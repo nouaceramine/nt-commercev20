@@ -289,7 +289,7 @@ export default function POSPage() {
     fetchCustomers();
     fetchFamilies();
     fetchDebtsMap();  // p180
-    apiClient.get('/loyalty/settings').then(r => setLoyaltySettings(r.data)).catch(() => {});  // p181
+    if (isFeatureEnabled('loyalty_points')) apiClient.get('/loyalty/settings').then(r => setLoyaltySettings(r.data)).catch(() => {});  // p181
     fetchCustomerFamilies();
     fetchBlacklist();
     fetchWilayas();

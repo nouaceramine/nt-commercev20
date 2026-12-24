@@ -268,7 +268,7 @@ export default function RegisterPage() {
                 >
                   {plan.is_popular && (
                     <div className="absolute -top-3 left-1/2 transform -translate-x-1/2">
-                      <Badge className="bg-blue-500 text-white shadow">الأكثر شعبية</Badge>
+                      <Badge className="bg-blue-500 text-white shadow">{plan.badge_ar || 'الأكثر شعبية'}</Badge>
                     </div>
                   )}
                   <CardContent className="p-6 text-center">

@@ -307,7 +307,7 @@ export default function RepairReceptionPage() {
                 <div className="space-y-2">
                   <Label className="flex items-center gap-1">
                     <Phone className="h-4 w-4" />
-                    {language === 'ar' ? 'رقم هاتف ثاني (اختياري)' : 'Téléphone secondaire'}
+                    {language === 'ar' ? 'رقم هاتف ثانٍ (اختياري)' : 'Téléphone secondaire'}
                   </Label>
                   <Input
                     value={formData.customer_phone2}

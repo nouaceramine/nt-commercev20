@@ -39,7 +39,7 @@ import {
 
 export default function DashboardPage() {
   const { t, isRTL, language } = useLanguage();
-  const { isAdmin, isFeatureEnabled } = useAuth();
+  const { isAdmin, isFeatureEnabled, user } = useAuth();
   // p543: wallet feature gate — skip fetch + cards for tenants with wallet disabled
   // (e.g. restaurant profile, P542); previously /wallet 403 triggered the global
   // "ليس لديك صلاحية للوصول" toast on every dashboard visit.
@@ -72,10 +72,11 @@ export default function DashboardPage() {
   const [loading, setLoading] = useState(true);
   const [costOverview, setCostOverview] = useState(null);
 
+  const showCostControl = isFeatureEnabled?.('production') || isFeatureEnabled?.('restaurant') || ['restaurant', 'production'].includes(user?.business_type);
   useEffect(() => {
-    if (!isAdmin) return;
+    if (!isAdmin || !showCostControl) return;
     apiClient.get('/cost-control/overview').then(response => setCostOverview(response.data)).catch(() => {});
-  }, [isAdmin]);
+  }, [isAdmin, showCostControl]);
 
   useEffect(() => {
     const fetchData = async () => {
@@ -253,13 +254,13 @@ export default function DashboardPage() {
         </div>
         )}
 
-        {isAdmin && costOverview && (
+        {isAdmin && showCostControl && costOverview && (
           <Link to="/cost-control" className="block" data-testid="dashboard-cost-control-card">
             <Card className="border-primary/20 bg-gradient-to-r from-primary/5 to-transparent transition-shadow hover:shadow-md">
               <CardContent className="flex flex-col gap-4 p-4 sm:flex-row sm:items-center">
                 <div className="rounded-xl bg-primary/10 p-3"><BarChart3 className="h-6 w-6 text-primary" /></div>
                 <div className="flex-1">
-                  <p className="font-semibold">{language === 'ar' ? 'ضبط التكاليف وFood Cost' : 'Contrôle des coûts & Food Cost'}</p>
+                  <p className="font-semibold">{language === 'ar' ? 'ضبط التكاليف و Food Cost' : 'Contrôle des coûts & Food Cost'}</p>
                   <p className="text-xs text-muted-foreground">{costOverview.latest_report ? `${costOverview.latest_report.anchor_date} · ${costOverview.latest_report.status}` : (language === 'ar' ? 'أنشئ أول تقرير من لقطات الجرد' : 'Générez un premier rapport')}</p>
                 </div>
                 <div className="text-center"><p className="text-2xl font-bold">{costOverview.latest_report?.food_cost?.percentage == null ? '—' : `${costOverview.latest_report.food_cost.percentage.toFixed(2)}%`}</p><p className="text-xs text-muted-foreground">Food Cost</p></div>

@@ -577,7 +577,7 @@ async def convert_access_database(
         # Run conversion script with safe arguments (no shell=True)
         result = subprocess.run(
             [sys.executable, '/app/scripts/convert_access_db.py', str(temp_db_path), str(output_path)],
-            capture_output=True,
+            check=False, capture_output=True,
             text=True,
             timeout=300  # 5 minutes timeout
         )

@@ -969,7 +969,7 @@ export default function UnifiedLoginPage() {
             className="text-xs text-emerald-200/90 hover:text-white inline-flex items-center gap-1"
             data-testid="worker-login-link"
           >
-            {'👷 ' + (language === 'ar' ? 'دخول عمال المتجر الإلكتروني' : 'Espace employe boutique')}
+            {'👷 ' + (language === 'ar' ? 'دخول عمال المتجر الإلكتروني' : 'Espace employé boutique')}
           </button>
         </p>
         <p className="text-center mt-2">

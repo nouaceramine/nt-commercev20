@@ -133,7 +133,7 @@ export const FinanceReportsSection = ({ tenants, payments }) => {
             <div className="flex items-center justify-between">
               <div>
                 <p className="text-xs opacity-80">إجمالي الإيرادات</p>
-                <p className="text-xl font-bold">{financeData.total_revenue?.toLocaleString()} دج</p>
+                <p className="text-xl font-bold">{(financeData.total_revenue ?? 0).toLocaleString()} دج</p>
               </div>
               <DollarSign className="h-8 w-8 opacity-80" />
             </div>
@@ -144,7 +144,7 @@ export const FinanceReportsSection = ({ tenants, payments }) => {
             <div className="flex items-center justify-between">
               <div>
                 <p className="text-xs opacity-80">إيراد الشهر</p>
-                <p className="text-xl font-bold">{financeData.monthly_revenue?.toLocaleString()} دج</p>
+                <p className="text-xl font-bold">{(financeData.monthly_revenue ?? 0).toLocaleString()} دج</p>
               </div>
               <TrendingUp className="h-8 w-8 opacity-80" />
             </div>
@@ -155,7 +155,7 @@ export const FinanceReportsSection = ({ tenants, payments }) => {
             <div className="flex items-center justify-between">
               <div>
                 <p className="text-xs opacity-80">إيراد السنة</p>
-                <p className="text-xl font-bold">{financeData.yearly_revenue?.toLocaleString()} دج</p>
+                <p className="text-xl font-bold">{(financeData.yearly_revenue ?? 0).toLocaleString()} دج</p>
               </div>
               <Calendar className="h-8 w-8 opacity-80" />
             </div>
@@ -166,7 +166,7 @@ export const FinanceReportsSection = ({ tenants, payments }) => {
             <div className="flex items-center justify-between">
               <div>
                 <p className="text-xs opacity-80">المصاريف</p>
-                <p className="text-xl font-bold">{financeData.expenses?.toLocaleString()} دج</p>
+                <p className="text-xl font-bold">{(financeData.expenses ?? 0).toLocaleString()} دج</p>
               </div>
               <ArrowDownRight className="h-8 w-8 opacity-80" />
             </div>
@@ -177,7 +177,7 @@ export const FinanceReportsSection = ({ tenants, payments }) => {
             <div className="flex items-center justify-between">
               <div>
                 <p className="text-xs opacity-80">صافي الربح</p>
-                <p className="text-xl font-bold">{financeData.net_profit?.toLocaleString()} دج</p>
+                <p className="text-xl font-bold">{(financeData.net_profit ?? 0).toLocaleString()} دج</p>
               </div>
               <PiggyBank className="h-8 w-8 opacity-80" />
             </div>
@@ -188,7 +188,7 @@ export const FinanceReportsSection = ({ tenants, payments }) => {
             <div className="flex items-center justify-between">
               <div>
                 <p className="text-xs opacity-80">مدفوعات معلقة</p>
-                <p className="text-xl font-bold">{financeData.pending_payments?.toLocaleString()} دج</p>
+                <p className="text-xl font-bold">{(financeData.pending_payments ?? 0).toLocaleString()} دج</p>
               </div>
               <Clock className="h-8 w-8 opacity-80" />
             </div>
@@ -266,14 +266,14 @@ export const FinanceReportsSection = ({ tenants, payments }) => {
                 <ArrowUpRight className="h-6 w-6 text-green-500" />
                 <span className="font-medium">إجمالي الإيرادات</span>
               </div>
-              <span className="text-xl font-bold text-green-600">+{financeData.total_revenue?.toLocaleString()} دج</span>
+              <span className="text-xl font-bold text-green-600">+{(financeData.total_revenue ?? 0).toLocaleString()} دج</span>
             </div>
             <div className="flex items-center justify-between p-4 rounded-lg bg-red-50 dark:bg-red-950/30">
               <div className="flex items-center gap-3">
                 <ArrowDownRight className="h-6 w-6 text-red-500" />
                 <span className="font-medium">إجمالي المصاريف (تقديري 30%)</span>
               </div>
-              <span className="text-xl font-bold text-red-600">-{financeData.expenses?.toLocaleString()} دج</span>
+              <span className="text-xl font-bold text-red-600">-{(financeData.expenses ?? 0).toLocaleString()} دج</span>
             </div>
             <div className="border-t pt-4">
               <div className="flex items-center justify-between p-4 rounded-lg bg-primary/10">
@@ -281,7 +281,7 @@ export const FinanceReportsSection = ({ tenants, payments }) => {
                   <PiggyBank className="h-6 w-6 text-primary" />
                   <span className="font-bold text-lg">صافي الربح</span>
                 </div>
-                <span className="text-2xl font-bold text-primary">{financeData.net_profit?.toLocaleString()} دج</span>
+                <span className="text-2xl font-bold text-primary">{(financeData.net_profit ?? 0).toLocaleString()} دج</span>
               </div>
             </div>
             <p className="text-sm text-muted-foreground text-center">

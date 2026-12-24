@@ -172,7 +172,7 @@ export default function CostControlPage() {
         <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
           <div>
             <h1 className="text-3xl font-bold tracking-tight">{ar ? 'ضبط التكاليف والمخزون' : 'Contrôle des coûts & stocks'}</h1>
-            <p className="mt-1 text-muted-foreground">{ar ? 'الاستهلاك النظري والفعلي، الفجوات، وFood Cost من لقطات قابلة للتتبع.' : 'Consommation théorique/réelle, écarts et Food Cost traçable.'}</p>
+            <p className="mt-1 text-muted-foreground">{ar ? 'الاستهلاك النظري والفعلي، الفجوات، و Food Cost من لقطات قابلة للتتبع.' : 'Consommation théorique/réelle, écarts et Food Cost traçable.'}</p>
           </div>
           <div className="flex flex-wrap gap-2">
             <Link to="/inventory-count"><Button variant="outline" className="gap-2"><ClipboardList className="h-4 w-4" />{ar ? 'بدء جرد' : 'Inventaire'}</Button></Link>
@@ -196,7 +196,7 @@ export default function CostControlPage() {
         </Card>
 
         <div className="flex flex-wrap gap-2 rounded-lg border bg-card p-2" data-testid="cost-control-view-tabs">
-          <Button variant={activeView === 'inventory' ? 'default' : 'ghost'} onClick={() => changeView('inventory')} data-testid="cost-view-inventory">{ar ? 'المخزون وFood Cost' : 'Stocks & Food Cost'}</Button>
+          <Button variant={activeView === 'inventory' ? 'default' : 'ghost'} onClick={() => changeView('inventory')} data-testid="cost-view-inventory">{ar ? 'المخزون و Food Cost' : 'Stocks & Food Cost'}</Button>
           <Button variant={activeView === 'daily' ? 'default' : 'ghost'} onClick={() => changeView('daily')} data-testid="cost-view-daily">{ar ? 'لوحة اليوم' : 'Aujourd’hui'}</Button>
           <Button variant={activeView === 'profitability' ? 'default' : 'ghost'} onClick={() => changeView('profitability')} data-testid="cost-view-profitability">{ar ? 'الربحية ونقطة التعادل' : 'Rentabilité & seuil'}</Button>
           <Button variant={activeView === 'operations' ? 'default' : 'ghost'} onClick={() => changeView('operations')} data-testid="cost-view-operations">{ar ? 'التخطيط والمشتريات' : 'Planification & achats'}</Button>

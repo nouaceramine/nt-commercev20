@@ -436,7 +436,7 @@ export default function CustomersPage() {
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
           <div>
             <h1 className="text-3xl font-bold tracking-tight">{t.customers}</h1>
-            <p className="text-muted-foreground mt-1">{customers.length} {t.customers}</p>
+            <p className="text-muted-foreground mt-1">{totalItems || customers.length} {t.customers}</p>
           </div>
           <div className="flex gap-2 items-center">
             <ExportPrintButtons

@@ -102,7 +102,7 @@ BUSINESS_PROFILES = [
         "key": "car_rental",
         "name_ar": "وكالات كراء السيارات", "name_fr": "Location de voitures",
         "icon": "Car",
-        "desc_ar": "عقود كراء وحجوزات (وحدة الكراء — قريباً)",
+        "desc_ar": "عقود كراء وحجوزات",
         "features_off": ["recharge", "iptv", "maintenance", "barcode", "inventory", "loyalty_points"],
         "features_on": ["rental"],
         "families": ["كراء يومي", "كراء طويل المدى", "خدمات إضافية"],

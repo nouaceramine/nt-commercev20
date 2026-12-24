@@ -73,7 +73,7 @@ app = FastAPI(title="NT API")
 from middleware.request_context import RequestContextMiddleware
 app.add_middleware(RequestContextMiddleware)
 
-# p341: per-tenant feature-gate enforcement (registry-based, fail-open)
+# p341: per-tenant feature-gate enforcement (registry-based, fail-closed)
 from middleware.feature_gate import FeatureGateMiddleware
 app.add_middleware(FeatureGateMiddleware)
 
@@ -84,7 +84,7 @@ app.add_middleware(APMMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["https://nt-commerce.net", "https://www.nt-commerce.net", "http://168.231.81.154", "http://168.231.81.154:8001"],
-    allow_origin_regex=r"^https://([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(:\d+)?$",  # p152: subscriber custom domains (https only)
+    allow_origin_regex=r"^https://([a-zA-Z0-9-]+\.)*nt-commerce\.net$",  # audit P0: restrict credentials CORS to platform domain
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -210,7 +210,7 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
         payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=[ALGORITHM])
         await ensure_active_impersonation(payload)
         await ensure_token_not_revoked(payload)
-        allow_expired = expired_subscription_allowed(request)
+        allow_expired = expired_subscription_allowed(request) or bool(payload.get('impersonation_session_id'))
         user_id = payload.get("sub")
         user_type = payload.get("type")
         role = payload.get("role")
@@ -319,7 +319,7 @@ async def get_tenant_user(credentials: HTTPAuthorizationCredentials = Depends(se
         payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=[ALGORITHM])
         await ensure_active_impersonation(payload)
         await ensure_token_not_revoked(payload)
-        allow_expired = expired_subscription_allowed(request)
+        allow_expired = expired_subscription_allowed(request) or bool(payload.get('impersonation_session_id'))
         user_id = payload.get("sub")
         user_type = payload.get("type")
         tenant_id = payload.get("tenant_id")

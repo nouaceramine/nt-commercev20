@@ -335,6 +335,7 @@ export default function ProductsPage() {
         setFamilies(list.filter(f => f && f.id));
       } catch { /* العائلات غير متاحة — يبقى الفلتر فارغاً */ }
       try {
+        if (!isFeatureEnabled('production')) return;
         const rr = await apiClient.get('/production/recipes');
         const list = Array.isArray(rr.data) ? rr.data : (rr.data?.items || []);
         setRecipeIds(new Set(list.map(r => r.product_id).filter(Boolean)));

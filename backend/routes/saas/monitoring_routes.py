@@ -131,21 +131,72 @@ async def get_payments(
 
 
 @router.get("/saas/finance-reports")
-async def get_finance_reports(admin: dict = Depends(get_super_admin)):
+async def get_finance_reports(range: str = "all", admin: dict = Depends(get_super_admin)):
     now = datetime.now(timezone.utc)
+    start_of_today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    start_of_week = start_of_today - timedelta(days=now.weekday())
     start_of_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     start_of_year = now.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
 
-    monthly_revenue = 0
-    yearly_revenue = 0
+    range_starts = {
+        "today": start_of_today.isoformat(),
+        "week": start_of_week.isoformat(),
+        "month": start_of_month.isoformat(),
+        "year": start_of_year.isoformat(),
+    }
+    range_start = range_starts.get(range)
+    q_range = {"created_at": {"$gte": range_start}} if range_start else {}
 
-    async for payment in db.saas_payments.find({"created_at": {"$gte": start_of_month.isoformat()}}, {"_id": 0}):
-        monthly_revenue += finite_or_zero(payment.get("amount"))  # p579-001
+    total_revenue = 0.0
+    monthly_revenue = 0.0
+    yearly_revenue = 0.0
+    pending_payments = 0.0
+    expenses = 0.0
+    payment_methods = {
+        "ccp": {"amount": 0.0, "count": 0},
+        "bank_transfer": {"amount": 0.0, "count": 0},
+        "stripe": {"amount": 0.0, "count": 0},
+        "cash": {"amount": 0.0, "count": 0},
+        "manual": {"amount": 0.0, "count": 0},
+    }
 
-    async for payment in db.saas_payments.find({"created_at": {"$gte": start_of_year.isoformat()}}, {"_id": 0}):
-        yearly_revenue += finite_or_zero(payment.get("amount"))  # p579-001
+    async for payment in db.saas_payments.find({}, {"_id": 0, "amount": 1, "created_at": 1, "status": 1, "method": 1, "payment_method": 1}):
+        amt = finite_or_zero(payment.get("amount"))
+        created = str(payment.get("created_at") or "")
+        status = str(payment.get("status") or "completed").lower()
+        method = str(payment.get("method") or payment.get("payment_method") or "manual").lower()
+        if method not in payment_methods:
+            method = "manual"
+        if status in ("pending", "waiting", "unpaid"):
+            pending_payments += amt
+            continue
+        if created >= start_of_month.isoformat():
+            monthly_revenue += amt
+        if created >= start_of_year.isoformat():
+            yearly_revenue += amt
+        if not range_start or created >= range_start:
+            total_revenue += amt
+            payment_methods[method]["amount"] += amt
+            payment_methods[method]["count"] += 1
 
-    return {"monthly_revenue": monthly_revenue, "yearly_revenue": yearly_revenue, "currency": "دج"}
+    try:
+        async for exp in db.platform_expenses.find(q_range, {"_id": 0, "amount": 1}):
+            expenses += finite_or_zero(exp.get("amount"))
+    except Exception:
+        expenses = 0.0
+
+    net_profit = round(total_revenue - expenses, 2)
+    return {
+        "range": range,
+        "total_revenue": round(total_revenue, 2),
+        "monthly_revenue": round(monthly_revenue, 2),
+        "yearly_revenue": round(yearly_revenue, 2),
+        "expenses": round(expenses, 2),
+        "net_profit": net_profit,
+        "pending_payments": round(pending_payments, 2),
+        "payment_methods": payment_methods,
+        "currency": "دج",
+    }
 
 
 @router.get("/saas/stats")

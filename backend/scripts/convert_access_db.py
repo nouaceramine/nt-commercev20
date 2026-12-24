@@ -28,7 +28,7 @@ def run_mdb_export(db_path: str, table_name: str) -> list:
     try:
         result = subprocess.run(
             [mdb_tool('mdb-export'), db_path, table_name],
-            capture_output=True,
+            check=False, capture_output=True,
             text=True,
             timeout=120
         )
@@ -246,7 +246,7 @@ def convert_database(db_path: str, output_path: str = None) -> dict:
     print(f"Converting database: {db_path}")
     
     # Get all tables
-    result = subprocess.run([mdb_tool('mdb-tables'), '-1', db_path], capture_output=True, text=True, timeout=120)
+    result = subprocess.run([mdb_tool('mdb-tables'), '-1', db_path], check=False, capture_output=True, text=True, timeout=120)
     tables = result.stdout.strip().split('\n')
     print(f"Found {len(tables)} tables: {tables}")
     

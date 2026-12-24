@@ -36,8 +36,8 @@ BACKUP_DIR = os.environ.get("BACKUP_DIR", os.path.join(
 os.makedirs(BACKUP_DIR, exist_ok=True)
 
 SCHEMA_VERSION = "2.0.0"
-MAX_BACKUP_UPLOAD_BYTES = int(os.environ.get("BACKUP_MAX_UPLOAD_BYTES", 100 * 1024 * 1024))
-MAX_BACKUP_JSON_BYTES = int(os.environ.get("BACKUP_MAX_JSON_BYTES", 512 * 1024 * 1024))
+MAX_BACKUP_UPLOAD_BYTES = int(os.environ.get("BACKUP_MAX_UPLOAD_BYTES", str(100 * 1024 * 1024)))
+MAX_BACKUP_JSON_BYTES = int(os.environ.get("BACKUP_MAX_JSON_BYTES", str(512 * 1024 * 1024)))
 
 # p522: bounded per-tenant resource use (anti disk-fill)
 MAX_TENANT_BACKUPS = 30
