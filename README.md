@@ -216,3 +216,70 @@ duplicates.
 
 The admin UI is `/cost-control`; inventory remains `/inventory-count`.
 Unit coverage is in `backend/tests/test_cost_control.py`.
+
+## Cost Control — Phase 2 (P651)
+
+Phase 2 adds analytical profitability without changing sales, recipes, stock,
+cash boxes, expenses, payroll, or the Phase-1 report contract. The
+`/cost-control` page now has separate **Inventory & Food Cost** and
+**Profitability & Break-even** views.
+
+### Variable margin and traceability
+
+Dish revenue and variable cost come only from stored sale-line snapshots:
+
+```text
+line_variable_cost = quantity × item.purchase_price
+contribution_margin = dish_net_revenue − variable_cost
+margin_pct = contribution_margin / dish_net_revenue × 100
+margin_ratio = contribution_margin / dish_net_revenue
+```
+
+The current product price or recipe is never used to recost a historical sale.
+Created sales, returns, and audited deletions are signed events in the period
+where their effect occurs. Missing and zero cost snapshots set explicit data
+quality flags. Reports store sale references, fixed-cost rule/version
+snapshots, employee/salary snapshots, settings, and a SHA-256 `input_hash`.
+Regenerating the same period keeps its report ID and increments `version`.
+
+### Fixed costs and labor
+
+Fixed-cost rules support `daily`, `weekly`, `monthly`, and `yearly` frequencies,
+with inclusive `start_date`/`end_date` validity. Amounts are prorated by their
+exact overlap with each local calendar day in `Africa/Algiers` (or the tenant's
+configured timezone): daily ÷1, weekly ÷7, monthly ÷actual days in that month,
+and yearly ÷365/366. Partial days and leap years are handled explicitly.
+
+Labor can use current base employee salaries, a manual monthly amount, or be
+explicitly excluded. `hire_date` and `termination_date` bound salary activity;
+inactive/terminated/deleted employees are excluded. Advances and commissions
+are not added to base salary cost. These rules are analytical only: they never
+create expenses, payroll entries, cash transactions, or stock movements.
+
+For an open period, `analysis_end = min(period_end, now)`. Accrued-to-date and
+full-period costs and break-even targets are returned separately:
+
+```text
+break_even_revenue = (fixed_cost + base_labor_cost) / margin_ratio
+operating_profit_after_fixed_labor =
+    contribution_margin − accrued_fixed_cost − accrued_base_labor
+```
+
+Break-even is `not_configured` with `revenue=null` when fixed and labor costs
+are absent, and `unreachable` with `revenue=null` when contribution margin is
+not positive. No substitute break-even number is invented.
+
+### API, atomicity, and tests
+
+- `GET/PUT /api/cost-control/profitability/settings`
+- `GET/POST /api/cost-control/fixed-costs`
+- `PUT/DELETE /api/cost-control/fixed-costs/{id}` (DELETE is audited soft deactivation)
+- `POST /api/cost-control/profitability/reports/generate`
+- `GET /api/cost-control/profitability/reports` and `GET .../{id}`
+
+Each settings/fixed-cost write and its audit record commit in one MongoDB
+transaction, with transient-transaction retry. Updates and deactivation use
+optimistic `version` checks. Report generation and its audit record are also
+transactional. Unit coverage is in `backend/tests/test_profitability.py`; the
+staging browser/API audit uses only disposable `TEST-P651` tenants and removes
+them after verification.
