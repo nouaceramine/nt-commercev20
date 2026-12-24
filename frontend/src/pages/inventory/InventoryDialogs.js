@@ -23,6 +23,7 @@ import {
 export default function InventoryDialogs({
   // Start Dialog
   showStartDialog, setShowStartDialog, sessionName, setSessionName,
+  sessionType, setSessionType,
   selectedFamily, setSelectedFamily, families, inventoryCode,
   startNewSession,
   // Finish Dialog
@@ -63,6 +64,23 @@ export default function InventoryDialogs({
                 placeholder={language === 'ar' ? 'مثال: جرد شهر فبراير' : 'Ex: Inventaire février'}
                 className="mt-1"
               />
+            </div>
+            <div>
+              <Label>{language === 'ar' ? 'نوع الجرد' : 'Type d\'inventaire'}</Label>
+              <Select value={sessionType} onValueChange={setSessionType}>
+                <SelectTrigger className="mt-1" data-testid="inventory-session-type"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="manual">{language === 'ar' ? 'جرد يدوي' : 'Inventaire manuel'}</SelectItem>
+                  <SelectItem value="random_daily">{language === 'ar' ? 'عشوائي يومي (8–12 مكوّنًا)' : 'Aléatoire quotidien (8–12)'}</SelectItem>
+                  <SelectItem value="full_weekly">{language === 'ar' ? 'شامل أسبوعي' : 'Complet hebdomadaire'}</SelectItem>
+                  <SelectItem value="full_monthly">{language === 'ar' ? 'شامل شهري' : 'Complet mensuel'}</SelectItem>
+                </SelectContent>
+              </Select>
+              {sessionType === 'random_daily' && (
+                <p className="mt-2 text-xs text-muted-foreground">
+                  {language === 'ar' ? 'يختار النظام المكونات عشوائيًا ويثبت القائمة عند البدء.' : 'Le système fige une sélection aléatoire au démarrage.'}
+                </p>
+              )}
             </div>
             <div>
               <Label>{language === 'ar' ? 'تصفية حسب العائلة' : 'Filtrer par famille'}</Label>

@@ -79,7 +79,7 @@ export function InventoryProductsTable({
                         <Minus className="h-4 w-4" />
                       </Button>
                       <Input
-                        type="number" min="0"
+                        type="number" min="0" step="any" inputMode="decimal"
                         value={counted ?? ''}
                         onChange={(e) => setManualCount(product.id, e.target.value)}
                         className="w-20 text-center h-9 font-mono text-lg"

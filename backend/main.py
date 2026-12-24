@@ -1458,6 +1458,7 @@ _AUTO_REG_MODULES = [
     'routes.display_routes',  # p322: TV display screens (pairing + central control)
     'routes.serials_routes',  # p187: IMEI/serial tracking
     'routes.production_routes',  # p188: BOM / production recipes
+    'routes.cost_control_routes',  # p650: measured usage variance & actual food cost
     'routes.events_routes',  # p191: SSE realtime channel
     'routes.pin_auth_routes',  # p219: PIN quick-login
     'routes.commissions_routes',  # p221: commission engine

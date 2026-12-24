@@ -1,7 +1,7 @@
 import math
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from typing import Optional
+from typing import Literal, Optional
 # ============ WAREHOUSE MODELS ============
 
 class WarehouseCreate(BaseModel):
@@ -105,14 +105,26 @@ def validate_counted_items(value):
 
 
 class InventorySessionCreate(BaseModel):
-    name: str = Field(min_length=1)
+    name: str = Field(min_length=1, max_length=200)
     family_filter: Optional[str] = "all"
     status: str = "active"
     started_at: str
     counted_items: dict[str, float] = Field(default_factory=dict)
     code: Optional[str] = ""  # كود الجرد IN00001
+    session_type: Literal["manual", "random_daily", "full_weekly", "full_monthly"] = "manual"
+    item_ids: list[str] = Field(default_factory=list, max_length=10000)
 
     _counted_items_are_valid = field_validator("counted_items")(validate_counted_items)
+
+    @field_validator("item_ids")
+    @classmethod
+    def _item_ids_are_valid(cls, value):
+        cleaned = sorted({str(v).strip() for v in value if str(v).strip()})
+        if len(cleaned) != len(value):
+            # Duplicates are harmless and are normalized; blank identifiers are not.
+            if any(not str(v).strip() for v in value):
+                raise ValueError("معرف المنتج في خطة الجرد مطلوب")
+        return cleaned
 
     @field_validator("started_at")
     @classmethod
@@ -144,7 +156,16 @@ class InventorySessionResponse(BaseModel):
     code: str = ""
     family_filter: str
     status: str
+    session_type: Literal["manual", "random_daily", "full_weekly", "full_monthly", "system_snapshot"] = "manual"
+    item_ids: list[str] = Field(default_factory=list)
     started_at: str
     completed_at: Optional[str] = None
     applied_changes: bool = False
     counted_items: dict = {}
+    created_by_id: str = ""
+    created_by_name: str = ""
+    approved_by_id: str = ""
+    approved_by_name: str = ""
+    approved_at: Optional[str] = None
+    snapshot_ids: list[str] = Field(default_factory=list)
+    version: int = 1

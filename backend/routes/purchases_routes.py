@@ -400,6 +400,12 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
                         confirm_stock = cs
                         purchase_doc["stock_status"] = "confirmed" if confirm_stock else "draft"
                         purchase_doc["financial_status"] = "active" if confirm_stock else "inactive"
+                        purchase_doc["stock_confirmed_at"] = now if confirm_stock else None
+                        purchase_doc["stock_reversed_at"] = None
+                        purchase_doc["stock_events"] = ([{
+                            "type": "confirmed", "at": now,
+                            "by_id": admin.get("id", ""), "by_name": admin.get("name", ""),
+                        }] if confirm_stock else [])
                         await db.purchases.insert_one(purchase_doc, session=tx_session)
 
                         if confirm_stock:
@@ -619,7 +625,13 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
                         now = datetime.now(timezone.utc).isoformat()
                         purchase_doc = await db.purchases.find_one_and_update(
                             {"id": purchase_id, "stock_status": {"$ne": "confirmed"}},
-                            {"$set": {"stock_status": "confirmed", "updated_at": now}},
+                            {"$set": {
+                                "stock_status": "confirmed", "updated_at": now,
+                                "stock_confirmed_at": now, "stock_reversed_at": None,
+                            }, "$push": {"stock_events": {
+                                "type": "confirmed", "at": now,
+                                "by_id": admin.get("id", ""), "by_name": admin.get("name", ""),
+                            }}},
                             session=tx_session,
                         )
                         if purchase_doc is None:
@@ -688,7 +700,12 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
         now = datetime.now(timezone.utc).isoformat()
         purchase_doc = await db.purchases.find_one_and_update(
             {"id": purchase_id, "stock_status": "confirmed"},
-            {"$set": {"stock_status": "draft", "updated_at": now}, "$inc": {"reopen_count": 1}},
+            {"$set": {
+                "stock_status": "draft", "updated_at": now, "stock_reversed_at": now,
+            }, "$inc": {"reopen_count": 1}, "$push": {"stock_events": {
+                "type": "reversed", "at": now,
+                "by_id": admin.get("id", ""), "by_name": admin.get("name", ""),
+            }}},
             session=session,
         )
         if purchase_doc is None:

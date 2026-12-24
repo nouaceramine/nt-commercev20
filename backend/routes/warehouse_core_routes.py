@@ -223,7 +223,107 @@ def create_warehouse_routes(db, get_current_user, get_tenant_admin, require_tena
         return _docs
 
     # ── Inventory Sessions ──
-    async def _create_inventory_session_impl(s, session):
+    async def _planned_inventory_product_ids(s, session):
+        """Resolve a frozen count plan. Random counts default to recipe
+        ingredients; explicit tracked products/families narrow that pool."""
+        query = {"is_non_stockable": {"$ne": True}}
+        explicit_ids = list(s.item_ids or [])
+        if s.session_type == "manual" and not explicit_ids and not s.counted_items:
+            # Preserve the legacy open manual count. Only planned session types
+            # freeze a product list and capture a full opening system snapshot.
+            return [], []
+        if explicit_ids:
+            query["id"] = {"$in": explicit_ids}
+        if s.family_filter and s.family_filter != "all":
+            query["family_id"] = s.family_filter
+
+        settings = await db.settings.find_one({"id": "cost_control"}, session=session) or {}
+        tracked_products = settings.get("tracked_product_ids") or []
+        tracked_families = settings.get("tracked_family_ids") or []
+        tracking = []
+        if not explicit_ids and (tracked_products or tracked_families):
+            tracking = []
+            if tracked_products:
+                tracking.append({"id": {"$in": tracked_products}})
+            if tracked_families:
+                tracking.append({"family_id": {"$in": tracked_families}})
+            query["$or"] = tracking
+
+        if s.session_type == "random_daily" and not explicit_ids and not tracking:
+            ingredient_ids = set()
+            cursor = db.recipes.find({}, {"_id": 0, "components.product_id": 1}, session=session)
+            async for recipe in cursor:
+                for component in recipe.get("components") or []:
+                    if component.get("product_id"):
+                        ingredient_ids.add(component["product_id"])
+            if ingredient_ids:
+                query["id"] = {"$in": sorted(ingredient_ids)}
+
+        products = await db.products.find(query, {"_id": 0}).sort("id", 1).to_list(10000)
+        if explicit_ids:
+            found = {p.get("id") for p in products}
+            missing = sorted(set(explicit_ids) - found)
+            if missing:
+                raise HTTPException(status_code=404, detail=f"Inventory product not found: {missing[0]}")
+            return explicit_ids, products
+        ids = [p["id"] for p in products]
+        if s.session_type == "random_daily" and ids:
+            minimum = int(settings.get("daily_random_min", 8) or 8)
+            maximum = int(settings.get("daily_random_max", 12) or 12)
+            target = min(len(ids), random.SystemRandom().randint(minimum, maximum))
+            selected = set(random.SystemRandom().sample(ids, target))
+            products = [p for p in products if p["id"] in selected]
+            ids = [p["id"] for p in products]
+        return ids, products
+
+    async def _insert_inventory_snapshots(
+            session_id, session_type, products, quantities, source, counted_at,
+            admin, warehouse_id, session):
+        """Write immutable quantity+cost evidence in the caller's transaction."""
+        product_map = {p["id"]: p for p in products}
+        fallback_costs = {}
+        cursor = db.recipes.find(
+            {"components.product_id": {"$in": list(product_map)}},
+            {"_id": 0, "components": 1}, session=session,
+        )
+        async for recipe in cursor:
+            for component in recipe.get("components") or []:
+                pid = component.get("product_id")
+                if pid in product_map and pid not in fallback_costs:
+                    fallback_costs[pid] = component.get("unit_cost") or 0
+        now = datetime.now(timezone.utc).isoformat()
+        docs = []
+        for product_id, product in product_map.items():
+            quantity = quantities.get(product_id, product.get("quantity", 0))
+            quantity = _stored_quantity_or_409(quantity)
+            raw_cost = product.get("purchase_price", 0)
+            if (not isinstance(raw_cost, (int, float)) or isinstance(raw_cost, bool)
+                    or not math.isfinite(float(raw_cost))):
+                raise HTTPException(status_code=409, detail="سعر شراء المكوّن المخزن تالف موروث")
+            cost_source = "product_purchase_price"
+            unit_cost = float(raw_cost or 0)
+            if unit_cost <= 0 and fallback_costs.get(product_id):
+                unit_cost = float(fallback_costs[product_id])
+                cost_source = "recipe_fallback"
+            elif unit_cost <= 0:
+                cost_source = "zero"
+            docs.append({
+                "id": str(uuid.uuid4()), "session_id": session_id,
+                "product_id": product_id, "warehouse_id": warehouse_id or "",
+                "session_type": session_type, "quantity": quantity,
+                "unit_of_measure": product.get("unit_of_measure") or product.get("unit") or "",
+                "unit_cost": unit_cost, "purchase_price": float(raw_cost or 0),
+                "cost_source": cost_source, "source": source,
+                "counted_at": counted_at,
+                "counted_by_id": admin.get("id", ""),
+                "counted_by_name": admin.get("name", ""),
+                "created_at": now,
+            })
+        if docs:
+            await db.inventory_stock_snapshots.insert_many(docs, session=session)
+        return [d["id"] for d in docs]
+
+    async def _create_inventory_session_impl(s, admin, session):
         existing = await db.inventory_sessions.find_one({"status": "active"}, session=session)
         if existing:
             raise HTTPException(status_code=400, detail="An active inventory session already exists")
@@ -231,11 +331,42 @@ def create_warehouse_routes(db, get_current_user, get_tenant_admin, require_tena
         await db.inventory_session_claims.insert_one(
             {"_id": "active", "session_id": sid}, session=session,
         )
+        planned_ids, planned_products = await _planned_inventory_product_ids(s, session)
+        if s.session_type in ("random_daily", "full_weekly", "full_monthly") and not planned_ids:
+            raise HTTPException(status_code=400, detail="لا توجد منتجات مطابقة لخطة الجرد")
+        if not planned_ids and s.counted_items:
+            planned_ids = sorted(s.counted_items)
+            planned_products = await db.products.find(
+                {"id": {"$in": planned_ids}}, {"_id": 0}, session=session,
+            ).to_list(len(planned_ids))
+        if set(s.counted_items or {}) - set(planned_ids) and planned_ids:
+            raise HTTPException(status_code=400, detail="توجد منتجات خارج خطة الجرد")
+        now = datetime.now(timezone.utc).isoformat()
+        main_warehouse = await db.warehouses.find_one({"is_main": True}, session=session)
+        quantities = {pid: s.counted_items.get(pid) for pid in planned_ids}
+        # For a fresh planned count the system evidence is the CURRENT stock,
+        # not a client-supplied historical quantity or timestamp.
+        for product in planned_products:
+            if quantities.get(product["id"]) is None:
+                quantities[product["id"]] = product.get("quantity", 0)
+        system_snapshot_ids = await _insert_inventory_snapshots(
+            sid, s.session_type, planned_products, quantities, "system", now,
+            admin, (main_warehouse or {}).get("id", ""), session,
+        )
+        settings = await db.settings.find_one({"id": "cost_control"}, session=session) or {}
         doc = {
-            "id": sid, "name": s.name, "code": s.code or "",
+            "id": sid, "name": s.name.strip(), "code": s.code or "",
             "family_filter": s.family_filter, "status": "active", "started_at": s.started_at,
-            "completed_at": None, "applied_changes": False, "counted_items": s.counted_items or {},
+            "created_at": now, "completed_at": None, "applied_changes": False,
+            "counted_items": s.counted_items or {}, "session_type": s.session_type,
+            "item_ids": planned_ids, "count_timestamps": {"started_at": now, "last_saved_at": None, "completed_at": None},
+            "created_by_id": admin.get("id", ""), "created_by_name": admin.get("name", ""),
+            "approved_by_id": "", "approved_by_name": "", "approved_at": None,
+            "system_snapshot_ids": system_snapshot_ids, "snapshot_ids": [], "version": 1,
+            "plan_target_min": int(settings.get("daily_random_min", 8) or 8) if s.session_type == "random_daily" else None,
+            "plan_target_max": int(settings.get("daily_random_max", 12) or 12) if s.session_type == "random_daily" else None,
         }
+        doc["plan_shortfall"] = max(0, doc["plan_target_min"] - len(planned_ids)) if s.session_type == "random_daily" else 0
         await db.inventory_sessions.insert_one(doc, session=session)
         doc.pop("_id", None)
         return doc
@@ -248,7 +379,7 @@ def create_warehouse_routes(db, get_current_user, get_tenant_admin, require_tena
             try:
                 async with await client.start_session() as tx_session:
                     async with tx_session.start_transaction():
-                        return await _create_inventory_session_impl(s, tx_session)
+                        return await _create_inventory_session_impl(s, admin, tx_session)
             except DuplicateKeyError:
                 raise HTTPException(status_code=400, detail="An active inventory session already exists")
             except PyMongoError as exc:
@@ -263,7 +394,7 @@ def create_warehouse_routes(db, get_current_user, get_tenant_admin, require_tena
         # sessions list — sanitize the whole doc tree.
         return [_sft(_d) for _d in _docs]
 
-    async def _update_inventory_session_impl(session_id: str, updates: dict, session):
+    async def _update_inventory_session_impl(session_id: str, updates: dict, admin: dict, session):
         current = await db.inventory_sessions.find_one({"id": session_id}, session=session)
         if not current:
             raise HTTPException(status_code=404, detail="Inventory session not found")
@@ -278,10 +409,24 @@ def create_warehouse_routes(db, get_current_user, get_tenant_admin, require_tena
         completing = update_data.get("status") == "completed"
         apply_changes = completing and update_data.get("applied_changes") is True
         counted_items = update_data.get("counted_items", current.get("counted_items", {}))
+        planned_ids = set(current.get("item_ids") or [])
+        outside_plan = set(counted_items) - planned_ids
+        if planned_ids and outside_plan:
+            raise HTTPException(status_code=400, detail="توجد منتجات خارج خطة الجرد")
+        server_now = datetime.now(timezone.utc).isoformat()
+        if "counted_items" in update_data or completing:
+            update_data["count_timestamps"] = {
+                **(current.get("count_timestamps") or {}),
+                "last_saved_at": server_now,
+                **({"completed_at": server_now} if completing else {}),
+            }
         if completing:
-            update_data["completed_at"] = update_data.get("completed_at") or datetime.now(timezone.utc).isoformat()
+            update_data["completed_at"] = server_now
             update_data["counted_items"] = counted_items
             update_data["applied_changes"] = apply_changes
+            update_data["approved_at"] = server_now
+            update_data["approved_by_id"] = admin.get("id", "")
+            update_data["approved_by_name"] = admin.get("name", "")
 
         if apply_changes:
             now = datetime.now(timezone.utc).isoformat()
@@ -318,9 +463,27 @@ def create_warehouse_routes(db, get_current_user, get_tenant_admin, require_tena
                 })
             update_data["adjustments"] = adjustments
 
+        if completing:
+            if not apply_changes:
+                products_list = await db.products.find(
+                    {"id": {"$in": list(counted_items)}}, {"_id": 0}, session=session,
+                ).to_list(len(counted_items))
+                products = {p["id"]: p for p in products_list}
+                missing = set(counted_items) - set(products)
+                if missing:
+                    raise HTTPException(status_code=404, detail=f"Inventory product not found: {sorted(missing)[0]}")
+                main_warehouse = await db.warehouses.find_one({"is_main": True}, session=session)
+            snapshot_ids = await _insert_inventory_snapshots(
+                session_id, current.get("session_type", "manual"),
+                list(products.values()), counted_items, "physical", server_now,
+                admin, (main_warehouse or {}).get("id", ""), session,
+            )
+            update_data["snapshot_ids"] = snapshot_ids
+
         if update_data:
             result = await db.inventory_sessions.update_one(
-                {"id": session_id, "status": "active"}, {"$set": update_data}, session=session,
+                {"id": session_id, "status": "active"},
+                {"$set": update_data, "$inc": {"version": 1}}, session=session,
             )
             if result.matched_count != 1:
                 raise HTTPException(status_code=409, detail="Inventory session changed concurrently")
@@ -341,7 +504,7 @@ def create_warehouse_routes(db, get_current_user, get_tenant_admin, require_tena
             try:
                 async with await client.start_session() as tx_session:
                     async with tx_session.start_transaction():
-                        return await _update_inventory_session_impl(session_id, updates, tx_session)
+                        return await _update_inventory_session_impl(session_id, updates, admin, tx_session)
             except (DuplicateKeyError, PyMongoError) as exc:
                 if attempt == 4 or (
                     not isinstance(exc, DuplicateKeyError)
@@ -351,9 +514,15 @@ def create_warehouse_routes(db, get_current_user, get_tenant_admin, require_tena
                 await asyncio.sleep(0.02 * (2 ** attempt))
 
     async def _delete_inventory_session_impl(session_id: str, session):
-        result = await db.inventory_sessions.delete_one({"id": session_id}, session=session)
-        if result.deleted_count == 0:
+        current = await db.inventory_sessions.find_one({"id": session_id}, session=session)
+        if not current:
             raise HTTPException(status_code=404, detail="Inventory session not found")
+        if current.get("status") == "completed" or current.get("snapshot_ids"):
+            raise HTTPException(status_code=409, detail="الجرد المعتمد دليل تاريخي غير قابل للحذف")
+        await db.inventory_stock_snapshots.delete_many({"session_id": session_id}, session=session)
+        result = await db.inventory_sessions.delete_one({"id": session_id, "status": "active"}, session=session)
+        if result.deleted_count == 0:
+            raise HTTPException(status_code=409, detail="Inventory session changed concurrently")
         await db.inventory_session_claims.delete_one(
             {"_id": "active", "session_id": session_id}, session=session,
         )

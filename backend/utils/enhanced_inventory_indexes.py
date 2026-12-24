@@ -42,6 +42,19 @@ INVENTORY_INDEXES = {
         {"keys": [("id", 1)], "opts": {"unique": True}},
         {"keys": [("warehouse_id", 1), ("status", 1)], "opts": {}},
     ],
+    "inventory_stock_snapshots": [
+        {"keys": [("id", 1)], "opts": {"unique": True, "name": "p650_snapshot_id"}},
+        {"keys": [("session_id", 1), ("product_id", 1), ("source", 1)],
+         "opts": {"unique": True, "name": "p650_snapshot_session_product_source"}},
+        {"keys": [("product_id", 1), ("counted_at", -1)], "opts": {"name": "p650_snapshot_product_time"}},
+        {"keys": [("session_id", 1), ("source", 1), ("counted_at", -1)], "opts": {"name": "p650_snapshot_boundary"}},
+    ],
+    "usage_variance_reports": [
+        {"keys": [("id", 1)], "opts": {"unique": True, "name": "p650_usage_report_id"}},
+        {"keys": [("period_type", 1), ("period_start", 1), ("period_end", 1)],
+         "opts": {"unique": True, "name": "p650_usage_report_period"}},
+        {"keys": [("created_at", -1)], "opts": {"name": "p650_usage_report_created"}},
+    ],
 }
 
 async def create_enhanced_inventory_indexes(db):

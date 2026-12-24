@@ -9,6 +9,12 @@ export function InventorySessionProgress({ activeSession, progress, countedProdu
         <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
           <div className="md:col-span-2">
             <h3 className="font-semibold text-xl mb-1">{activeSession.name}</h3>
+            <p className="text-xs font-medium text-primary mb-1" data-testid="inventory-active-session-type">
+              {activeSession.session_type === 'random_daily' ? (language === 'ar' ? 'جرد عشوائي يومي' : 'Inventaire aléatoire quotidien')
+                : activeSession.session_type === 'full_weekly' ? (language === 'ar' ? 'جرد شامل أسبوعي' : 'Inventaire complet hebdomadaire')
+                : activeSession.session_type === 'full_monthly' ? (language === 'ar' ? 'جرد شامل شهري' : 'Inventaire complet mensuel')
+                : (language === 'ar' ? 'جرد يدوي' : 'Inventaire manuel')}
+            </p>
             <p className="text-sm text-muted-foreground mb-4">
               {language === 'ar' ? 'بدأ في' : 'Démarré le'}: {formatDate(activeSession.started_at)}
             </p>

@@ -57,6 +57,7 @@ export default function InventoryCountPage() {
   const [showStartDialog, setShowStartDialog] = useState(false);
   const [showFinishDialog, setShowFinishDialog] = useState(false);
   const [sessionName, setSessionName] = useState('');
+  const [sessionType, setSessionType] = useState('manual');
   const [selectedFamily, setSelectedFamily] = useState('all');
   const [families, setFamilies] = useState([]);
   
@@ -158,7 +159,9 @@ export default function InventoryCountPage() {
         family_filter: selectedFamily,
         status: 'active',
         started_at: new Date().toISOString(),
-        counted_items: {}
+        counted_items: {},
+        session_type: sessionType,
+        item_ids: []
       };
       
       const response = await apiClient.post(`/inventory-sessions`, session);
@@ -186,6 +189,11 @@ export default function InventoryCountPage() {
     );
     
     if (product) {
+      if (activeSession?.item_ids?.length && !activeSession.item_ids.includes(product.id)) {
+        toast.error(language === 'ar' ? 'هذا المنتج خارج خطة الجرد الحالية' : 'Produit hors du plan d\'inventaire');
+        setBarcodeInput('');
+        return;
+      }
       if (quickCountMode) {
         // Quick mode: set count to current system quantity
         setManualCount(product.id, product.quantity);
@@ -219,7 +227,8 @@ export default function InventoryCountPage() {
   }, [activeSession]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const setManualCount = useCallback((productId, count) => {
-    const value = Math.max(0, parseInt(count) || 0);
+    const parsed = Number(count);
+    const value = Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
     setCountedItems(prev => {
       saveCountToSession({ ...prev, [productId]: value });
       return { ...prev, [productId]: value };
@@ -411,7 +420,8 @@ export default function InventoryCountPage() {
     let appliedCount = 0;
 
     importPreview.forEach(item => {
-      if (item.status === 'matched' && item.id) {
+      if (item.status === 'matched' && item.id &&
+          (!activeSession?.item_ids?.length || activeSession.item_ids.includes(item.id))) {
         newCounts[item.id] = item.newQty;
         appliedCount++;
       }
@@ -498,6 +508,7 @@ export default function InventoryCountPage() {
   // Filter and sort products
   const filteredProducts = products
     .filter(p => {
+      const matchesPlan = !activeSession?.item_ids?.length || activeSession.item_ids.includes(p.id);
       const matchesSearch = searchQuery === '' || 
         p.name_ar?.toLowerCase().includes(searchQuery.toLowerCase()) ||
         p.name_en?.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -515,7 +526,7 @@ export default function InventoryCountPage() {
       
       const matchesLowStock = !showOnlyLowStock || p.quantity <= (p.min_stock || 5);
       
-      return matchesSearch && matchesFamily && matchesView && matchesLowStock;
+      return matchesPlan && matchesSearch && matchesFamily && matchesView && matchesLowStock;
     })
     .sort((a, b) => {
       let comparison = 0;
@@ -709,6 +720,7 @@ export default function InventoryCountPage() {
         <InventoryDialogs
           showStartDialog={showStartDialog} setShowStartDialog={setShowStartDialog}
           sessionName={sessionName} setSessionName={setSessionName}
+          sessionType={sessionType} setSessionType={setSessionType}
           selectedFamily={selectedFamily} setSelectedFamily={setSelectedFamily}
           families={families} inventoryCode={inventoryCode}
           startNewSession={startNewSession}

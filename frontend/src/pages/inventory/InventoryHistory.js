@@ -31,6 +31,7 @@ export function InventoryHistory({ inventorySessions, formatDate, setShowStartDi
             <TableHeader>
               <TableRow>
                 <TableHead>{language === 'ar' ? 'الاسم' : 'Nom'}</TableHead>
+                <TableHead>{language === 'ar' ? 'النوع' : 'Type'}</TableHead>
                 <TableHead>{language === 'ar' ? 'التاريخ' : 'Date'}</TableHead>
                 <TableHead>{language === 'ar' ? 'الحالة' : 'Statut'}</TableHead>
                 <TableHead>{language === 'ar' ? 'المنتجات' : 'Produits'}</TableHead>
@@ -41,6 +42,11 @@ export function InventoryHistory({ inventorySessions, formatDate, setShowStartDi
               {inventorySessions.map(session => (
                 <TableRow key={session.id}>
                   <TableCell className="font-medium">{session.name}</TableCell>
+                  <TableCell>{session.session_type === 'random_daily' ? (language === 'ar' ? 'عشوائي يومي' : 'Aléatoire')
+                    : session.session_type === 'full_weekly' ? (language === 'ar' ? 'شامل أسبوعي' : 'Hebdo. complet')
+                    : session.session_type === 'full_monthly' ? (language === 'ar' ? 'شامل شهري' : 'Mensuel complet')
+                    : session.session_type === 'system_snapshot' ? (language === 'ar' ? 'لقطة نظام' : 'Système')
+                    : (language === 'ar' ? 'يدوي' : 'Manuel')}</TableCell>
                   <TableCell>{formatDate(session.started_at)}</TableCell>
                   <TableCell>
                     <Badge className={session.status === 'completed' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}>

@@ -25,6 +25,7 @@ import {
   Truck,
   Banknote,
   TrendingUp,
+  BarChart3,
   Calendar,
   CalendarDays,
   Receipt,
@@ -69,6 +70,12 @@ export default function DashboardPage() {
   const [walletDebt, setWalletDebt] = useState(0);
   const [walletOverdue, setWalletOverdue] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [costOverview, setCostOverview] = useState(null);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    apiClient.get('/cost-control/overview').then(response => setCostOverview(response.data)).catch(() => {});
+  }, [isAdmin]);
 
   useEffect(() => {
     const fetchData = async () => {
@@ -244,6 +251,23 @@ export default function DashboardPage() {
             </Link>
           ))}
         </div>
+        )}
+
+        {isAdmin && costOverview && (
+          <Link to="/cost-control" className="block" data-testid="dashboard-cost-control-card">
+            <Card className="border-primary/20 bg-gradient-to-r from-primary/5 to-transparent transition-shadow hover:shadow-md">
+              <CardContent className="flex flex-col gap-4 p-4 sm:flex-row sm:items-center">
+                <div className="rounded-xl bg-primary/10 p-3"><BarChart3 className="h-6 w-6 text-primary" /></div>
+                <div className="flex-1">
+                  <p className="font-semibold">{language === 'ar' ? 'ضبط التكاليف وFood Cost' : 'Contrôle des coûts & Food Cost'}</p>
+                  <p className="text-xs text-muted-foreground">{costOverview.latest_report ? `${costOverview.latest_report.anchor_date} · ${costOverview.latest_report.status}` : (language === 'ar' ? 'أنشئ أول تقرير من لقطات الجرد' : 'Générez un premier rapport')}</p>
+                </div>
+                <div className="text-center"><p className="text-2xl font-bold">{costOverview.latest_report?.food_cost?.percentage == null ? '—' : `${costOverview.latest_report.food_cost.percentage.toFixed(2)}%`}</p><p className="text-xs text-muted-foreground">Food Cost</p></div>
+                <div className="text-center"><p className="text-2xl font-bold text-amber-700">{(costOverview.latest_report?.summary?.warning_count || 0) + (costOverview.latest_report?.summary?.critical_count || 0)}</p><p className="text-xs text-muted-foreground">{language === 'ar' ? 'فجوات' : 'Écarts'}</p></div>
+                <div className="text-center"><p className="text-2xl font-bold text-red-700">{costOverview.zero_purchase_price_count || 0}</p><p className="text-xs text-muted-foreground">{language === 'ar' ? 'سعر صفري' : 'Prix nuls'}</p></div>
+              </CardContent>
+            </Card>
+          </Link>
         )}
 
         {/* Sales Summary - Today/Month/Year */}

@@ -130,3 +130,89 @@ jobs:
 | 5 | CI/CD pipeline docs | 1 | — |
 
 **Total: 66 new files, 7 modified files, 102,930 lines reduced, 90+ tests added.**
+
+## Cost Control — Phase 1 (P650)
+
+The cost-control module measures ingredient consumption without changing the
+sale, recipe, return, or deletion engines. It reads the `recipe_consumption`
+and `purchase_price` snapshots already stored on each sale item. A historical
+sale is never recosted from the recipe's current components. Recipe lines that
+predate `recipe_consumption` set `legacy_sales_missing_consumption`; they are
+not silently estimated.
+
+### Collections and evidence
+
+| Collection | Purpose | Important fields |
+|---|---|---|
+| `inventory_stock_snapshots` | Immutable quantity and unit-cost evidence | `session_id`, `product_id`, `session_type`, `source=system|physical`, `quantity`, `unit_cost`, `cost_source`, `counted_at`, `counted_by_id` |
+| `inventory_sessions` | Existing count workflow, extended with a frozen plan | `session_type=manual|random_daily|full_weekly|full_monthly|system_snapshot`, `item_ids`, `created_by_*`, `approved_by_*`, `system_snapshot_ids`, `snapshot_ids`, `version` |
+| `usage_variance_reports` | Saved calculation, source references and classifications | half-open period, effective measurement window, `status`, `settings_snapshot`, snapshot/purchase/sale references, `input_hash`, `rows`, `food_cost` |
+| `settings` (`id=cost_control`) | Tenant-configurable thresholds and tracking scope | gap warning/critical, Food Cost and waste targets, random count min/max, tracked products/families, timezone |
+
+Snapshot uniqueness is `(session_id, product_id, source)`, allowing one system
+snapshot at count start and one physical snapshot at approval. A completed
+session cannot be edited or deleted. Starting a random daily count selects
+between the configured 8–12 items (or every eligible item when fewer exist);
+the frozen `item_ids` list is enforced again when counts are saved.
+
+Purchases store `stock_confirmed_at`, `stock_reversed_at`, and a `stock_events`
+array. Drafts do not enter usage. Confirmation adds stock quantities/value;
+reopening subtracts them. These timestamps are evidence only and do not alter
+the existing purchase-stock calculations.
+
+### Formulas
+
+For each ingredient, over the shared snapshot window `[effective_start, effective_end)`:
+
+```text
+confirmed_purchases_qty = confirmed purchase events − reopening events
+actual_qty = opening_qty + confirmed_purchases_qty − closing_qty
+gap_qty = actual_qty − theoretical_qty
+gap_pct = gap_qty / abs(theoretical_qty) × 100
+```
+
+`gap_pct` is `null` and the row has `no_theoretical_baseline` when theoretical
+usage is zero. Alerts use `abs(gap_pct)`, so both shortages and surpluses are
+visible. Theoretical usage includes direct stock-line quantities and stored
+recipe/modifier consumption. Sale returns and audited sale deletions apply the
+same stored snapshot with the opposite sign in the period of reversal.
+
+For actual Food Cost:
+
+```text
+opening_value = Σ(opening_qty × opening unit_cost)
+purchases_value = Σ(signed confirmed purchase qty × purchase unit_price)
+closing_value = Σ(closing_qty × closing unit_cost)
+actual_cost = opening_value + purchases_value − closing_value
+sales_total = sales events − return/delete reversal events
+food_cost_pct = actual_cost / sales_total × 100
+```
+
+The percentage is `null` when sales are not positive. Waste value and its
+percentage of net sales are shown separately against the configurable target.
+
+### Report quality states
+
+- `measured`: shared opening and closing boundaries exist for every row and both are physical counts.
+- `provisional`: boundaries exist, but at least one is a system snapshot, a legacy sale lacks consumption evidence, a legacy purchase timestamp is used, or a zero purchase price needs review.
+- `incomplete`: one or both boundaries are missing. Actual row usage and actual Food Cost are withheld; current product stock is never presented as a historical physical close.
+
+Only an open period may acquire a new system closing snapshot. Closed historical
+periods never acquire a fabricated current-stock boundary. Each report stores
+its actual measurement window, source IDs, settings snapshot and SHA-256
+`input_hash`. Regenerating the same calendar period preserves gap classifications
+and increments `version`; alert `reference_id` values remain stable to prevent
+duplicates.
+
+### API and UI
+
+- `GET/PUT /api/cost-control/settings`
+- `POST /api/cost-control/reports/generate` (`daily|weekly|monthly`, `YYYY-MM-DD`)
+- `GET /api/cost-control/reports` and `GET /api/cost-control/reports/{id}`
+- `PATCH /api/cost-control/reports/{id}/rows/{product_id}` (reason + note + audit log)
+- `GET /api/cost-control/data-quality/purchase-prices`
+- `GET /api/cost-control/snapshots?session_id=...`
+- `GET /api/cost-control/inventory-plan` and `GET /api/cost-control/overview`
+
+The admin UI is `/cost-control`; inventory remains `/inventory-count`.
+Unit coverage is in `backend/tests/test_cost_control.py`.
