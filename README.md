@@ -436,3 +436,34 @@ price/quantity/stock-value rendering, 375/768/1024/1440 responsive layouts,
 zero browser errors, and before/after database hashes proving that the whole
 journey is read-only. Audit scripts and screenshots are under
 `/mnt/agents/output/p653_work/`.
+
+## Daily Sales and Restaurant Receipt Accuracy — P654
+
+P654 establishes one reporting contract for the current business day. The
+shared helpers in `backend/services/reporting.py` use Africa/Algiers calendar
+days, half-open UTC bounds, both BSON datetimes and ISO-string `created_at`
+values, active-sale statuses, finite totals, and an upper bound at the current
+time. Dashboard cards, sales statistics/charts, daily-full, analytics, smart
+report previews, the daily email sender, and AI sales context use that contract.
+Returned and cancelled sales remain audit records but are not active revenue;
+future-dated rows do not enter today's KPIs.
+
+Editing a paid restaurant order now synchronizes `payments.0.amount`, its sale
+and invoice references, and traceable edit-refund/change metadata with the
+corrected sale. Existing historical overpayment evidence is not rewritten:
+Z-report and daily-operations aggregation cap non-debt receipts at the current
+net bill after debt, preserve partial receipts, and exclude cancelled orders.
+Family sales exclude returned as well as cancelled sales. The daily report and
+daily sessions pages use browser-local calendar dates; the report sends an
+explicit supported sales range and filters inactive rows.
+
+Verification used only disposable `TEST-P654` staging data. An 18,000 to 540
+paid-order edit plus a cancelled 180 order produced 540 on every tested sales,
+receipt, family, cash-box, and invoice surface. Results: live API/accounting
+72/72 twice, green regression 216/216 twice, and browser checks with zero
+console errors or unexpected failed API responses. Production regression passed
+169/169. A fresh read-only GostoFood reconciliation measured 74,710 DZD from 144
+active sales on every compared surface; six cancelled orders remained excluded
+from revenue. Local/public health returned 200, source/container and built/webroot
+hashes matched, and TEST-P654 residue was zero. Evidence is under
+`/mnt/agents/output/p654_work/`; source commit: `68390fc`.
