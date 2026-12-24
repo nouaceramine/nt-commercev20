@@ -5,6 +5,9 @@ from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, HTTPException
 
 from utils.money import finite_or_zero, sanitize_finite_tree  # p581
+from services.reporting import (
+    active_sales_window, business_day_bounds, created_at_window,
+)  # P654
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/analytics", tags=["analytics"])
@@ -57,8 +60,13 @@ def create_analytics_routes(db, get_current_user, require_tenant):
         # p548: the db handle is already tenant-scoped — the tenant_id
         # filter matched NOTHING (docs never carry it) and zeroed every
         # number; sales exclude returned rows like every other endpoint
-        query = {"created_at": {"$gte": start_date}}
-        sales_query = {**query, "status": {"$ne": "returned"}}
+        if period == "today":
+            today_start, today_end = business_day_bounds(now=now)
+            query = created_at_window(today_start, min(today_end, now))
+            sales_query = active_sales_window(today_start, min(today_end, now))
+        else:
+            query = {"created_at": {"$gte": start_date}}
+            sales_query = {**query, "status": {"$nin": ["returned", "cancelled"]}}  # P654
 
         # Sales data
         # p639: cursor stream — the 1000-doc cap silently truncated the
@@ -145,13 +153,12 @@ def create_analytics_routes(db, get_current_user, require_tenant):
     async def get_summary(admin: dict = Depends(require_permission("reports.view"))):
         """Quick summary for dashboard cards"""
         now = datetime.now(timezone.utc)
-        today_start = now.strftime("%Y-%m-%d")
+        today_start, today_end = business_day_bounds(now=now)  # P654
         month_start = (now - timedelta(days=30)).strftime("%Y-%m-%d")
 
-        # p548: tenant-scoped db (the tenant_id filter zeroed every
-        # number) + returned rows excluded like every other endpoint
-        query_today = {"created_at": {"$gte": today_start}, "status": {"$ne": "returned"}}
-        query_month = {"created_at": {"$gte": month_start}, "status": {"$ne": "returned"}}
+        # P654: today is bounded and local; the rolling month keeps its contract.
+        query_today = active_sales_window(today_start, min(today_end, now))
+        query_month = {"created_at": {"$gte": month_start}, "status": {"$nin": ["returned", "cancelled"]}}
 
         # Today
         sales_today = [s async for s in db.sales.find(query_today, {"_id": 0, "total": 1})]  # p639

@@ -13,8 +13,10 @@ from datetime import datetime, timezone, timedelta
 from utils.inventory_queries import low_stock_filter
 from utils.money import FINITE_BAND, finite_or_zero, sanitize_finite_tree  # p581
 from services.reporting import (
-    sales_chart_rows, top_products_rows, product_price_map, product_docs_map,
-)
+    active_sales_window, business_day_bounds, created_at_window,
+    sales_chart_rows, sum_sales_window, top_products_rows,
+    product_price_map, product_docs_map,
+)  # P654
 
 
 def _sound_number(v) -> bool:
@@ -69,12 +71,10 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         result = await db.products.aggregate(pipeline).to_list(1)
         low_stock = result[0]["count"] if result else 0
 
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        today_sales = await db.sales.aggregate([
-            {"$match": {"created_at": {"$gte": today}, "status": {"$ne": "returned"},
-                        "total": dict(FINITE_BAND)}},  # p581-001
-            {"$group": {"_id": None, "total": {"$sum": "$total"}, "count": {"$sum": 1}}}
-        ]).to_list(1)
+        now = datetime.now(timezone.utc)
+        today = (now + timedelta(hours=1)).strftime("%Y-%m-%d")  # P654: Algeria
+        today_start, today_end = business_day_bounds(today)
+        today_sales = await sum_sales_window(db, today_start, min(today_end, now))
 
         cash_boxes = await db.cash_boxes.find({}, {"_id": 0}).to_list(100)
         total_cash = sum(finite_or_zero(b.get("balance")) for b in cash_boxes if b.get("id") != "personal")  # p68: personal money is outside business capital; p581-001: NaN box balances read as 0
@@ -90,7 +90,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             ]}}}}
         ]).to_list(1)
         stock_value = round(stock_val_agg[0]["total"], 2) if stock_val_agg else 0
-        next_day = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
+        next_day = (datetime.strptime(today, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
         unboxed_exp_agg = await db.expenses.aggregate([
             {"$match": {
                 "date": {"$gte": today, "$lt": next_day},
@@ -158,14 +158,14 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
 
         # p115: today's NEW debt — what went out as debt today
         customer_debt_today_agg = await db.sales.aggregate([
-            {"$match": {"created_at": {"$gte": today}, "debt_amount": {"$gt": 0}, "status": {"$ne": "returned"}}},
+            {"$match": active_sales_window(today_start, min(today_end, now), {"debt_amount": {"$gt": 0}})},
             {"$group": {"_id": None, "total": {"$sum": "$debt_amount"}, "count": {"$sum": 1}}}
         ]).to_list(1)
         customer_debt_today = customer_debt_today_agg[0]["total"] if customer_debt_today_agg else 0
         customer_debt_today_count = customer_debt_today_agg[0]["count"] if customer_debt_today_agg else 0
 
         supplier_debt_today_agg = await db.purchases.aggregate([
-            {"$match": {"created_at": {"$gte": today}, "remaining": {"$gt": 0}}},
+            {"$match": {**created_at_window(today_start, min(today_end, now)), "remaining": {"$gt": 0}}},
             {"$group": {"_id": None, "total": {"$sum": "$remaining"}, "count": {"$sum": 1}}}
         ]).to_list(1)
         supplier_debt_today = supplier_debt_today_agg[0]["total"] if supplier_debt_today_agg else 0
@@ -181,8 +181,8 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             "total_products": total_products, "total_customers": total_customers,
             "total_suppliers": total_suppliers, "total_employees": total_employees,
             "low_stock_count": low_stock,
-            "today_sales_total": today_sales[0]["total"] if today_sales else 0,
-            "today_sales_count": today_sales[0]["count"] if today_sales else 0,
+            "today_sales_total": today_sales["total"],
+            "today_sales_count": today_sales["count"],
             "total_cash": total_cash, "cash_boxes": cash_boxes,
             "stock_value": stock_value,
             "unboxed_expenses_today": unboxed_expenses_today,
@@ -219,43 +219,27 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         if _hit:
             return _hit
         now = datetime.now(timezone.utc)
-        today = now.strftime("%Y-%m-%d")
-        month_start = now.strftime("%Y-%m-01")
-        year_start = now.strftime("%Y-01-01")
+        local_now = now + timedelta(hours=1)  # P654: Africa/Algiers, no DST
+        today_start, today_end = business_day_bounds(local_now.strftime("%Y-%m-%d"))
+        month_start = business_day_bounds(local_now.strftime("%Y-%m-01"))[0]
+        next_month = (local_now.replace(day=1) + timedelta(days=32)).strftime("%Y-%m-01")
+        month_end = business_day_bounds(next_month)[0]
+        year_start = business_day_bounds(local_now.strftime("%Y-01-01"))[0]
+        next_year = f"{local_now.year + 1}-01-01"
+        year_end = business_day_bounds(next_year)[0]
 
         POS_MATCH = {"source": {"$ne": "webstore"}}  # p87: split POS vs webstore halves
-        today_result = await db.sales.aggregate([
-            {"$match": {"created_at": {"$gte": today}, "status": {"$ne": "returned"},
-                        "total": dict(FINITE_BAND), **POS_MATCH}},  # p581-001
-            {"$group": {"_id": None, "total": {"$sum": "$total"}, "count": {"$sum": 1}}}
-        ]).to_list(1)
-        month_result = await db.sales.aggregate([
-            {"$match": {"created_at": {"$gte": month_start}, "status": {"$ne": "returned"},
-                        "total": dict(FINITE_BAND), **POS_MATCH}},  # p581-001
-            {"$group": {"_id": None, "total": {"$sum": "$total"}, "count": {"$sum": 1}}}
-        ]).to_list(1)
-        year_result = await db.sales.aggregate([
-            {"$match": {"created_at": {"$gte": year_start}, "status": {"$ne": "returned"},
-                        "total": dict(FINITE_BAND), **POS_MATCH}},  # p581-001
-            {"$group": {"_id": None, "total": {"$sum": "$total"}, "count": {"$sum": 1}}}
-        ]).to_list(1)
 
-        # p86: merge web-store orders (counted at creation, excluding cancelled)
-        async def _ecom_sum(gte):
-            # p87: web-store orders live in sales as source=webstore docs
-            rows = await db.sales.aggregate([
-                {"$match": {"created_at": {"$gte": gte}, "source": "webstore",
-                            "status": {"$ne": "returned"}, "total": dict(FINITE_BAND)}},  # p581-001
-                {"$group": {"_id": None, "total": {"$sum": "$total"}, "count": {"$sum": 1}}},
-            ]).to_list(1)
-            return {"total": rows[0]["total"] if rows else 0, "count": rows[0]["count"] if rows else 0}
+        async def _sum(start, end, source_match):
+            # P654: one bounded, local-day sales doctrine for POS + webstore.
+            return await sum_sales_window(db, start, min(end, now), source_match)
 
-        store_today = await _ecom_sum(today)
-        store_month = await _ecom_sum(month_start)
-        store_year = await _ecom_sum(year_start)
-        pos_today = {"total": today_result[0]["total"] if today_result else 0, "count": today_result[0]["count"] if today_result else 0}
-        pos_month = {"total": month_result[0]["total"] if month_result else 0, "count": month_result[0]["count"] if month_result else 0}
-        pos_year = {"total": year_result[0]["total"] if year_result else 0, "count": year_result[0]["count"] if year_result else 0}
+        pos_today = await _sum(today_start, today_end, POS_MATCH)
+        pos_month = await _sum(month_start, month_end, POS_MATCH)
+        pos_year = await _sum(year_start, year_end, POS_MATCH)
+        store_today = await _sum(today_start, today_end, {"source": "webstore"})
+        store_month = await _sum(month_start, month_end, {"source": "webstore"})
+        store_year = await _sum(year_start, year_end, {"source": "webstore"})
 
         def _merge(pos, store):
             return {"total": round(pos["total"] + store["total"], 2), "count": pos["count"] + store["count"]}
@@ -741,8 +725,12 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
     # ── p119: Comprehensive Daily Report — every business line, one endpoint ──
     @router.get("/reports/daily-full")
     async def get_daily_full_report(date: Optional[str] = None, admin: dict = Depends(get_tenant_admin)):
-        day = date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        day = date or (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%d")  # P654
         try:
+            day_start, day_end = business_day_bounds(day)
+            now = datetime.now(timezone.utc)
+            local_today = (now + timedelta(hours=1)).strftime("%Y-%m-%d")
+            report_end = min(day_end, now) if day == local_today else day_end  # P654
             next_day = (datetime.strptime(day, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
         except (TypeError, ValueError, OverflowError):
             # p593-001: 9999-12-31 parses fine, then +1 day overflows the
@@ -757,9 +745,9 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             return _hit
 
         # 1) POS / inventory sales (webstore mirror rows are counted in the ecom line)
-        pos_docs = await db.sales.find({"created_at": in_day, "source": {"$ne": "webstore"},
-                                        "type": {"$nin": ["recharge_credit", "recharge_cash", "digital_subscription", "sim_activation", "card_sale"]}}, {"_id": 0}).to_list(5000)
-        pos_active = [s for s in pos_docs if s.get("status") != "returned"]
+        pos_docs = await db.sales.find({**created_at_window(day_start, report_end), "source": {"$ne": "webstore"},
+                                        "type": {"$nin": ["recharge_credit", "recharge_cash", "digital_subscription", "sim_activation", "card_sale"]}}, {"_id": 0}).to_list(5000)  # P654
+        pos_active = [s for s in pos_docs if s.get("status") not in ("returned", "cancelled")]
         pos_returned = [s for s in pos_docs if s.get("status") == "returned"]
         pos_ids = [it.get("product_id") for s in pos_active for it in _item_list(s)]  # p643
         pmap = await product_docs_map(db, pos_ids)
@@ -866,7 +854,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         }
 
         # p166: physical card sales (scratch/idoom/other) sold today
-        card_sale_docs = await db.sales.find({"created_at": in_day, "type": "card_sale", "status": {"$ne": "returned"}},
+        card_sale_docs = await db.sales.find(active_sales_window(day_start, report_end, {"type": "card_sale"}),
                                              {"_id": 0, "total": 1, "items": 1}).to_list(3000)
         cards_profit = 0.0
         for s in card_sale_docs:
@@ -971,7 +959,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             "total_revenue": total_revenue,
         }
         _out = sanitize_finite_tree(_out)  # p581-001
-        _is_today = day == datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        _is_today = day == (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%d")  # P654
         cache.set(_ck, _out, ttl=60 if _is_today else 3600)  # p273: past days are immutable
         return _out
 

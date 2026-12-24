@@ -140,9 +140,14 @@ export default function DailySessionsPage() {
       setCashBoxes(cashRes.data);
       setCurrentSession(currentRes.data || null);
       
-      // Filter today's sales
-      const today = new Date().toISOString().split('T')[0];
-      const todaySalesData = salesRes.data.filter(s => s.created_at?.startsWith(today));
+      // P654: compare real local calendar days, not the UTC ISO prefix, and
+      // never include returned/cancelled rows in the visible session totals.
+      const dayKey = (value) => {
+        const d = value instanceof Date ? value : new Date(value);
+        return Number.isNaN(d.getTime()) ? '' : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      };
+      const today = dayKey(new Date());
+      const todaySalesData = salesRes.data.filter(s => dayKey(s.created_at) === today && !['returned', 'cancelled'].includes(s.status));
       setTodaySales(todaySalesData);
       
       // Set actual cash from cash box

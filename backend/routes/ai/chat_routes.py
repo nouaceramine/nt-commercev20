@@ -215,27 +215,22 @@ def create_ai_routes(db, get_current_user) -> dict:
         try:
             llm = get_llm_service(request.session_id if request.session_id else f"chat_{user['id']}")
             
-            # Get context data
+            from services.reporting import business_day_bounds, sum_sales_window  # P654
+            now = datetime.now(timezone.utc)
+            today_start, today_end = business_day_bounds(now=now)
+            today = (now + timedelta(hours=1)).strftime("%Y-%m-%d")
+
+            # Get context data — the same bounded Algeria day as the dashboard.
             context = {
                 "user_name": user.get("name", ""),
                 "company": user.get("company_name", ""),
                 "role": user.get("role", ""),
-                "date": datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                "date": today,
             }
-            
-            # Add financial summary to context
-            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
             _month_start = today[:7] + "-01"
-            
-            # Get basic stats
-            sales_today = await db.sales.count_documents({"created_at": {"$regex": f"^{today}"}})
-            sales_total = await db.sales.aggregate([
-                {"$match": {"created_at": {"$regex": f"^{today}"}}},
-                {"$group": {"_id": None, "total": {"$sum": "$total"}}}
-            ]).to_list(1)
-            
-            context["today_sales_count"] = sales_today
-            context["today_revenue"] = sales_total[0]["total"] if sales_total else 0
+            today_totals = await sum_sales_window(db, today_start, min(today_end, now))
+            context["today_sales_count"] = today_totals["count"]
+            context["today_revenue"] = today_totals["total"]
             
             # Process query
             result = await llm.process_chat_query(request.message, context)

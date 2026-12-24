@@ -79,8 +79,9 @@ def create_ai_assistant_routes(db, get_current_user, get_tenant_admin, require_t
 
     # ── Local data helpers ──
     async def _store_snapshot():
+        from services.reporting import business_day_bounds, sum_sales_window  # P654
         now = datetime.now(timezone.utc)
-        today = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+        today_start, today_end = business_day_bounds(now=now)
         week = (now - timedelta(days=7)).isoformat()
         month = (now - timedelta(days=30)).isoformat()
 
@@ -97,7 +98,8 @@ def create_ai_assistant_routes(db, get_current_user, get_tenant_admin, require_t
             # the answer text ("nan دج" — display-poison doctrine).
             return (finite_or_zero(agg[0]["t"]), agg[0]["n"]) if agg else (0, 0)
 
-        t_today, n_today = await sum_sales(today)
+        _today = await sum_sales_window(db, today_start, min(today_end, now))
+        t_today, n_today = _today["total"], _today["count"]  # P654
         t_week, n_week = await sum_sales(week)
         t_month, n_month = await sum_sales(month)
         # p628: the old query read $stock/$min_stock — fields that DO NOT EXIST

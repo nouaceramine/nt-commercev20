@@ -2,6 +2,9 @@
 from fastapi import APIRouter, Depends, HTTPException
 from utils.sale_sanitize import finite_or_zero
 from utils.permissions import create_permission_checker
+from services.reporting import (
+    active_sales_window, created_at_window, effective_payment_methods,
+)  # P654
 from pydantic import BaseModel, Field
 from typing import Optional, List
 from datetime import datetime, timezone, timedelta
@@ -519,7 +522,10 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             o["final_total"] = o["total"]
         try:  # p366: تقسيم الفاتورة — المدفوع حتى الآن والمتبقي
             pays = o.get("payments") or []
-            o["paid_amount"] = round(sum(float(p.get("amount") or 0) for p in pays), 2)
+            paid_sum = round(sum(float(p.get("amount") or 0) for p in pays), 2)
+            # P654: stale pre-edit receipts must never display more than the
+            # current net bill; the linked sale/cash/stock were already reversed.
+            o["paid_amount"] = round(min(paid_sum, o["final_total"]), 2)
             if o.get("payment_status") == "paid" and not pays:
                 o["paid_amount"] = o["final_total"]  # طلبات قديمة مدفوعة بلا سجل دفعات
             o["remaining_total"] = round(
@@ -1139,6 +1145,8 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 "old_sale_id": old_sale_id,
                 "old_sale": old_sale,
                 "old_method": old_pay.get("method"),
+                "old_paid": old_paid,
+                "old_received": old_pay.get("received"),
                 "subtotal": new_subtotal,
                 "discount": new_discount,
                 "total": new_total,
@@ -1204,6 +1212,18 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                         "sale_ids": [sale["id"]],
                         "payments.0.sale_id": sale["id"],
                         "payments.0.invoice_number": sale.get("invoice_number"),
+                        # P654: keep the order receipt equal to the corrected
+                        # sale. received stays as originally collected; change
+                        # grows by the edit refund instead of hiding it.
+                        "payments.0.amount": sale_ctx["paid"],
+                        "payments.0.edit_refund_amount": round(
+                            max(0.0, sale_ctx["old_paid"] - sale_ctx["paid"]), 2
+                        ),
+                        **({
+                            "payments.0.change_returned": round(
+                                max(0.0, float(sale_ctx["old_received"]) - sale_ctx["paid"]), 2
+                            )
+                        } if sale_ctx["old_received"] is not None else {}),
                         "payment_status": (
                             "paid"
                             if sale_ctx["paid"] >= sale_ctx["total"] - 1e-9
@@ -1235,6 +1255,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                         }
                     },
                 )
+        updated = await _orders().find_one({"id": order_id})  # P654: return the corrected receipt
         await _publish("kitchen_order.updated", updated, user)
         if data.reprint:  # p640: الافتراضي طبع — «تحديث صامت» يمرّر False
             try:  # إعادة طباعة التذكرة المعدّلة على طابعة المطبخ
@@ -3293,10 +3314,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         }
         pipeline = [
             # p588b: created_at قد تكون مخزنة كسلسلة ISO (المستأجرون الأقدم) أو datetime
-            {"$match": {"$or": [
-                {"created_at": {"$gte": start, "$lt": end}},
-                {"created_at": {"$gte": start.isoformat(), "$lt": end.isoformat()}},
-            ]}},
+            {"$match": created_at_window(start, end)},
             {
                 "$addFields": {
                     "bill": _bill,
@@ -3346,18 +3364,12 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                             }
                         }
                     ],
-                    "methods": [
-                        {"$unwind": "$pay_list"},
-                        {
-                            "$group": {
-                                "_id": "$pay_list.method",
-                                "amount": {
-                                    "$sum": _mnum({"$ifNull": ["$pay_list.amount", 0]})  # p635
-                                },
-                                "count": {"$sum": 1},
-                            }
-                        },
-                        {"$sort": {"amount": -1}},
+                    # P654: keep each order's bill beside its payments. Grouping
+                    # payments globally before applying the current-bill cap was
+                    # the source of the edited-order overstatement.
+                    "payment_rows": [
+                        {"$match": {"cxl": False}},
+                        {"$project": {"_id": 0, "bill": 1, "pay_list": 1, "status": 1}},
                     ],
                     "dishes": [
                         {"$match": {"cxl": False}},
@@ -3392,14 +3404,9 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         rows = await _orders().aggregate(pipeline).to_list(1)
         fac = rows[0] if rows else {}
         ov = (fac.get("overall") or [{}])[0]
-        methods = [
-            {
-                "method": m["_id"],
-                "amount": round(_fnum(m.get("amount")), 2),  # p635
-                "count": m["count"],
-            }
-            for m in (fac.get("methods") or [])
-        ]
+        # P654: cancelled orders were reversed financially; their historical
+        # payment arrays are audit evidence, never current collected revenue.
+        methods = effective_payment_methods(fac.get("payment_rows") or [])
         return {
             "orders": ov.get("orders", 0),
             "cancelled": ov.get("cancelled", 0),
@@ -3453,15 +3460,10 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             timezone.utc
         )
         end = start + timedelta(days=1)
-        s_iso, e_iso = start.isoformat(), end.isoformat()
+        # P654: returned sales are excluded too — cancellation alone still
+        # inflated the family strip after an official sale return.
         sales = await db.sales.find(
-            {
-                "$or": [
-                    {"created_at": {"$gte": start, "$lt": end}},
-                    {"created_at": {"$gte": s_iso, "$lt": e_iso}},
-                ],
-                "status": {"$ne": "cancelled"},
-            },
+            active_sales_window(start, end),
             {"_id": 0, "items": 1},
         ).to_list(5000)
         pids = {

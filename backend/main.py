@@ -1634,8 +1634,9 @@ _block_cashier_dash = create_cashier_block(get_current_user)
 
 @app.get("/api/dashboard/advanced-stats")
 async def dashboard_advanced_stats(user: dict = Depends(_block_cashier_dash)):
+    from services.reporting import business_day_bounds, sum_sales_window  # P654
     now = datetime.now(timezone.utc)
-    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    today_start, today_end = business_day_bounds(now=now)
     week_start = (now - timedelta(days=7)).isoformat()
     month_start = (now - timedelta(days=30)).isoformat()
 
@@ -1662,7 +1663,7 @@ async def dashboard_advanced_stats(user: dict = Depends(_block_cashier_dash)):
         {"$group": {"_id": None, "total": {"$sum": "$remaining_amount"}}},
     ]).to_list(1)
     return sanitize_finite_tree({
-        "todaySales": await _sum_sales(today_start),
+        "todaySales": (await sum_sales_window(db, today_start, min(today_end, now)))["total"],
         "weekSales": await _sum_sales(week_start),
         "monthSales": await _sum_sales(month_start),
         "totalProducts": await db.products.count_documents({}),
@@ -1673,22 +1674,21 @@ async def dashboard_advanced_stats(user: dict = Depends(_block_cashier_dash)):
 
 @app.get("/api/dashboard/sales-chart")
 async def dashboard_sales_chart(user: dict = Depends(_block_cashier_dash)):  # p633-005
+    from services.reporting import active_sales_window, business_day_bounds  # P654
     now = datetime.now(timezone.utc)
     results = []
     ar_days = ["أحد", "اثنين", "ثلا", "أرب", "خمي", "جمع", "سبت"]
+    local_today = (now + timedelta(hours=1)).date()
     for i in range(6, -1, -1):
-        day = now - timedelta(days=i)
-        day_start = day.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
-        day_end = (day + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+        day = local_today - timedelta(days=i)
+        day_start, day_end = business_day_bounds(day)
         agg = await db.sales.aggregate([  # p633-001: banded (P581-001)
-            {"$match": {"created_at": {"$gte": day_start, "$lt": day_end}, "status": {"$ne": "returned"},
-                        "total": dict(FINITE_BAND)}},
+            {"$match": active_sales_window(day_start, min(day_end, now) if day == local_today else day_end, {"total": dict(FINITE_BAND)})},
             {"$group": {"_id": None, "sales": {"$sum": "$total"}, "orders": {"$sum": 1}}},
         ]).to_list(1)
-        # p148: expenses were hardcoded to 0 — aggregate them per day (expense.date is ISO, prefix-match the day)
-        day_prefix = day_start[:10]
+        # P654: chart cells and expenses use the same Algeria calendar day.
+        day_prefix = day.isoformat()
         exp_agg = await db.expenses.aggregate([  # p633-001: one NaN expense
-            # NaN'd this day's cell and 500'd the whole 7-day chart (probed)
             {"$match": {"date": {"$gte": day_prefix, "$lt": (day + timedelta(days=1)).strftime("%Y-%m-%d")},
                         "amount": dict(FINITE_BAND)}},
             {"$group": {"_id": None, "total": {"$sum": "$amount"}}},

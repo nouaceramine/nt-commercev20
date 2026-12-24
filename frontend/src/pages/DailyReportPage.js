@@ -31,14 +31,21 @@ export default function DailyReportPage() {
   const fetchAll = async () => {
     setLoading(true);
     try {
-      const today = new Date().toISOString().split('T')[0];
+      const now = new Date();
+      const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      const dayStart = new Date(now); dayStart.setHours(0, 0, 0, 0);
+      const nextDay = new Date(dayStart); nextDay.setDate(nextDay.getDate() + 1);
+      const salesStart = encodeURIComponent(dayStart.toISOString());
+      const salesEnd = encodeURIComponent(new Date(nextDay.getTime() - 1).toISOString());
+      // P654: browser-local day + an explicit sales range; `date` was not a
+      // supported sales-list parameter and used to return unrelated latest sales.
       const [salesRes, profitRes, cashRes, statsRes, expRes, salesListRes, fullRes] = await Promise.allSettled([
         apiClient.get('/dashboard/sales-stats'),
         apiClient.get('/dashboard/profit-stats'),
         apiClient.get('/cash-boxes'),
         apiClient.get('/stats'),
         apiClient.get(`/expenses?start_date=${today}&end_date=${today}`),
-        apiClient.get(`/sales?date=${today}&limit=10`),
+        apiClient.get(`/sales?start_date=${salesStart}&end_date=${salesEnd}`),
         apiClient.get('/reports/daily-full'),
       ]);
       if (fullRes.status === 'fulfilled' && fullRes.value.data) setDailyFull(fullRes.value.data);
@@ -51,7 +58,9 @@ export default function DailyReportPage() {
         const expenses = expRes.value.data || [];
         setTodayExpenses(expenses.reduce((sum, e) => sum + (e.amount || 0), 0));
       }
-      if (salesListRes.status === 'fulfilled') setTodaySales(salesListRes.value.data || []);
+      if (salesListRes.status === 'fulfilled') {
+        setTodaySales((salesListRes.value.data || []).filter(s => !['returned', 'cancelled'].includes(s.status)).slice(0, 10));
+      }
       setLastUpdated(new Date());
     } catch {
       // silent

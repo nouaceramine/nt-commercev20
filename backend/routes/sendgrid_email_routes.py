@@ -280,9 +280,10 @@ def create_sendgrid_email_routes(db, main_db, get_current_user, get_tenant_admin
         recipient = settings.get("notification_email")
         if not recipient:
             raise HTTPException(status_code=400, detail="يرجى إعداد بريد الإشعارات")
-        today = datetime.now(timezone.utc).date()
-        today_start = datetime.combine(today, datetime.min.time()).replace(tzinfo=timezone.utc)
-        tomorrow = today_start + timedelta(days=1)
+        from services.reporting import active_sales_window, business_day_bounds  # P654
+        now = datetime.now(timezone.utc)
+        today = (now + timedelta(hours=1)).date()
+        today_start, tomorrow = business_day_bounds(today)
         # p573-001: the P554 doctrines reached every report except this sender —
         # returned sales are not revenue (they inflated the emailed total AND
         # the invoice count: proven 4500/4 instead of 1900/2), sale docs carry
@@ -290,10 +291,11 @@ def create_sendgrid_email_routes(db, main_db, get_current_user, get_tenant_admin
         # from sale-line cost snapshots, the P554-008 doctrine), and expenses
         # match the user-facing `date` in a half-open day window (P554-004: a
         # backdated expense belongs to its own day, not to creation day).
-        sales = await db.sales.find({"created_at": {"$gte": today_start.isoformat()},
-                                     "status": {"$ne": "returned"}}).to_list(1000)
+        sales = await db.sales.find(
+            active_sales_window(today_start, min(tomorrow, now))
+        ).to_list(1000)  # P654
         expenses = await db.expenses.find({"date": {"$gte": today.strftime("%Y-%m-%d"),
-                                                    "$lt": tomorrow.strftime("%Y-%m-%d")}}).to_list(1000)
+                                                    "$lt": (today + timedelta(days=1)).strftime("%Y-%m-%d")}}).to_list(1000)
         total_sales = sum(min(_f0(s.get("total", 0)), 1e12) for s in sales)  # p611-001
         from services.reporting import product_price_map
         _pmap = await product_price_map(
@@ -436,16 +438,21 @@ def create_sendgrid_email_routes(db, main_db, get_current_user, get_tenant_admin
 
     @router.get("/smart-reports/preview")
     async def preview_smart_report(user: dict = Depends(block_cashier)):  # p527-003
-        today = datetime.now(timezone.utc).date()
+        from services.reporting import active_sales_window, business_day_bounds  # P654
+        now = datetime.now(timezone.utc)
+        today = (now + timedelta(hours=1)).date()
         yesterday = today - timedelta(days=1)
-        today_start = datetime.combine(today, datetime.min.time()).replace(tzinfo=timezone.utc)
-        yesterday_start = datetime.combine(yesterday, datetime.min.time()).replace(tzinfo=timezone.utc)
+        today_start, today_end = business_day_bounds(today)
+        yesterday_start, yesterday_end = business_day_bounds(yesterday)
         # p554: exclude returned sales (every other report's doctrine) and
         # compute profit from sale-line cost snapshots — sale docs carry no
         # `profit` field, so the old sum was a permanent zero.
-        _not_ret = {"status": {"$ne": "returned"}}
-        today_sales = await db.sales.find({"created_at": {"$gte": today_start.isoformat()}, **_not_ret}).to_list(1000)
-        yesterday_sales = await db.sales.find({"created_at": {"$gte": yesterday_start.isoformat(), "$lt": today_start.isoformat()}, **_not_ret}).to_list(1000)
+        today_sales = await db.sales.find(
+            active_sales_window(today_start, min(today_end, now))
+        ).to_list(1000)  # P654
+        yesterday_sales = await db.sales.find(
+            active_sales_window(yesterday_start, yesterday_end)
+        ).to_list(1000)  # P654
         # p611-001: sanitize legacy-poisoned operands — one TEXT total made
         # sum() raise TypeError (500) and one NaN total poisoned the whole
         # aggregate into a strict-JSON 500 (the P578-001/P591-004 doctrine).
