@@ -72,7 +72,7 @@ export default function DashboardPage() {
   const [loading, setLoading] = useState(true);
   const [costOverview, setCostOverview] = useState(null);
 
-  const showCostControl = isFeatureEnabled?.('production') || isFeatureEnabled?.('restaurant') || ['restaurant', 'production'].includes(user?.business_type);
+  const showCostControl = ['restaurant', 'production'].includes(user?.business_type);
   useEffect(() => {
     if (!isAdmin || !showCostControl) return;
     apiClient.get('/cost-control/overview').then(response => setCostOverview(response.data)).catch(() => {});

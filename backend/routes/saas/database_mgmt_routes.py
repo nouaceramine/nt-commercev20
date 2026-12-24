@@ -19,29 +19,29 @@ router = APIRouter(tags=["SaaS Databases"])
 async def get_databases(admin: dict = Depends(get_super_admin)):
     import asyncio
     tenants = await db.saas_tenants.find({}, {"_id": 0}).to_list(1000)
-    sem = asyncio.Semaphore(12)
+    sem = asyncio.Semaphore(16)
 
     async def _stat_tenant(tenant):
         async with sem:
             db_name = resolve_db_name(tenant["id"])
             tenant_db = client[db_name]
             try:
-                collections = await tenant_db.list_collection_names()
-                counts = await asyncio.gather(
-                    *(tenant_db[c].estimated_document_count() for c in collections),
-                    return_exceptions=True,
-                )
-                total_docs = sum(c for c in counts if isinstance(c, int))
+                st = await tenant_db.command("dbStats")
+                col_count = int(st.get("collections") or 0)
+                doc_count = int(st.get("objects") or 0)
+                size_bytes = float(st.get("dataSize") or 0) + float(st.get("indexSize") or 0)
+                size_mb = round(size_bytes / (1024 * 1024), 2)
             except Exception:
-                collections, total_docs = [], 0
+                col_count, doc_count, size_mb = 0, 0, 0.0
             return {
                 "id": tenant["id"],
                 "name": tenant.get("name", ""),
                 "email": tenant.get("email", ""),
                 "company_name": tenant.get("company_name", ""),
                 "database_name": db_name,
-                "collections_count": len(collections),
-                "documents_count": total_docs,
+                "collections_count": col_count,
+                "documents_count": doc_count,
+                "size_mb": size_mb,
                 "is_active": tenant.get("is_active", True),
                 "is_frozen": tenant.get("is_frozen", False),
                 "created_at": tenant.get("created_at", ""),
@@ -54,27 +54,25 @@ async def get_databases(admin: dict = Depends(get_super_admin)):
 async def get_databases_stats(admin: dict = Depends(get_super_admin)):
     import asyncio
     tenants = await db.saas_tenants.find({}, {"_id": 0, "id": 1}).to_list(1000)
-    sem = asyncio.Semaphore(12)
+    sem = asyncio.Semaphore(16)
 
     async def _count_tenant(tenant):
         async with sem:
             db_name = resolve_db_name(tenant["id"])
             tenant_db = client[db_name]
             try:
-                collections = await tenant_db.list_collection_names()
-                counts = await asyncio.gather(
-                    *(tenant_db[c].estimated_document_count() for c in collections),
-                    return_exceptions=True,
-                )
-                return len(collections), sum(c for c in counts if isinstance(c, int))
+                st = await tenant_db.command("dbStats")
+                size_bytes = float(st.get("dataSize") or 0) + float(st.get("indexSize") or 0)
+                return int(st.get("collections") or 0), int(st.get("objects") or 0), size_bytes / (1024 * 1024)
             except Exception:
-                return 0, 0
+                return 0, 0, 0.0
 
     results = await asyncio.gather(*(_count_tenant(t) for t in tenants))
     return {
         "total_databases": len(tenants),
         "total_collections": sum(r[0] for r in results),
         "total_documents": sum(r[1] for r in results),
+        "total_size": round(sum(r[2] for r in results), 2),
     }
 
 

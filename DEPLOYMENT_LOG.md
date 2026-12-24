@@ -8822,3 +8822,9 @@ short_id للمستأجر الناشر). يُسحب مرة واحدة عند أ�
   - `DashboardPage.js` & `CostControlPage.js`: fixed `وFood Cost` spacing (`و Food Cost`) and gated Food Cost card/fetch to `restaurant`/`production`.
   - Fixed typos in `UnifiedLoginPage.js` (`employé`), `RepairReceptionPage.js` (`ثانٍ`), `WholesaleServicesPage.js` (`اضغط`, `الاستهلاك`).
 - **Verification:** `ruff` clean (`All checks passed!`), `pytest` 44/45 (1 pre-existing stale mock in `test_p479_security.py`), live API/CORS/`.map` checks green, frontend built with 0 `.map` files and deployed cleanly.
+
+## 2026-12-24 — Audit Polish Follow-up
+- `backend/routes/saas/database_mgmt_routes.py`: switched to O(1) `dbStats` returning `size_mb` per DB and `total_size` (`163.53 MB` total, stats endpoint `10.9s -> 431.8ms`, 25x faster).
+- `frontend/src/pages/DashboardPage.js`: restricted `showCostControl` strictly to `['restaurant', 'production'].includes(user?.business_type)`.
+- `frontend/src/pages/admin/FeatureFlagsPage.js`: added `dir="ltr"` on `<Switch>` to fix RTL knob alignment.
+- Built cleanly with `GENERATE_SOURCEMAP=false` (`0` `.map` files) and deployed.

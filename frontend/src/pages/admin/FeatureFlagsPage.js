@@ -442,6 +442,7 @@ export default function FeatureFlagsPage() {
                             : (language === 'ar' ? 'معطل' : 'Disabled')}
                         </Label>
                         <Switch
+                          dir="ltr"
                           checked={isEnabled}
                           onCheckedChange={() => toggleCategoryEnabled(categoryKey)}
                           data-testid={`toggle-${categoryKey}`}
