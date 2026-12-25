@@ -8915,3 +8915,15 @@ short_id للمستأجر الناشر). يُسحب مرة واحدة عند أ�
   - Marked unused zero-data legacy routers `deprecated=True`: `/api/barcodes/*` (`printing_routes.py`), `/api/promotions*` (`promotions_routes.py`), `/api/performance/*` (`performance_routes.py`). Kept `/api/collection-reports` (`179` docs in `main_db`) and `/api/invoices/*` (`90` templates) active.
   - Added FastAPI ASGI RBAC integration tests (`403` vs `200` for opt-in, alias, `super_admin`, cashier core) plus `ConfigDict` & deprecation checks in `backend/tests/test_feature_audit_contracts.py`.
 - **Verification:** `ruff check --no-cache` `All checks passed!`, `pytest` passed cleanly, `OPENAPI_DEPRECATED_OPS=30`, `PROD_HEALTH=200`.
+
+## 2026-12-25 16:27 UTC ? Live QA Polish Fixes & FastAPI Lifespan Migration
+- **Bundle:** `/static/js/main.952c401e.js` (`0` `.map` files)
+- **Backup:** `/opt/ntcommerce/backups/polish_lifespan_20261225/`
+- **Changes:**
+  - `backend/main.py`: merged all 3 deprecated `@app.on_event` handlers (`_apm_flush_task`, `startup_event`, `shutdown_db_client`) into a single `@asynccontextmanager` `lifespan` handler passed to `FastAPI(title="NT API", lifespan=_app_lifespan)`.
+  - `frontend/src/contexts/LanguageContext.js`: synced `document.documentElement.lang = language` alongside `dir`.
+  - `frontend/src/pages/landing/PricingPage.js`: replaced hardcoded `20%` annual discount with dynamic `maxYearlyDiscount` computed from live plans, and synced `document.documentElement.dir`/`lang`.
+  - `frontend/src/pages/UnifiedLoginPage.js`: mirrored `LogIn` icon in RTL (`scale-x-[-1]`) and synced `document.title` with active language.
+  - `frontend/src/pages/landing/LandingPage.js`: wrapped footer copyright (`? year NT Commerce`) in `<bdi dir="ltr">`.
+  - `frontend/src/pages/landing/PrivacyPage.js`: wrapped `AES-256-GCM` in `<bdi dir="ltr" className="inline-block whitespace-nowrap">`.
+- **Verification:** `ruff check --no-cache` `All checks passed!`, `pytest` `215 passed, 1 warning in 17.55s` (down from `7` warnings), 4/4 Uvicorn workers logged `Application startup complete.`, `MAIN_JS_HTTP=200`, `PROD_HEALTH=200`.

@@ -139,6 +139,7 @@ const STR = {
 export default function UnifiedLoginPage() {
   const navigate = useNavigate();
   const { language, toggleLanguage } = useLanguage();
+  useEffect(() => { document.title = language === 'ar' ? 'تسجيل الدخول — NT Commerce' : 'Connexion — NT Commerce'; }, [language]);
   const T = STR[language === 'fr' ? 'fr' : 'ar'];
   const [loading, setLoading] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
@@ -560,7 +561,7 @@ export default function UnifiedLoginPage() {
                   />
                 </div>
                 <Button type="submit" className="w-full h-11 gap-2" disabled={loading} data-testid="worker-login-btn">
-                  {loading ? <Loader2 className="h-5 w-5 animate-spin" /> : <LogIn className="h-5 w-5" />}
+                  {loading ? <Loader2 className="h-5 w-5 animate-spin" /> : <LogIn className={`h-5 w-5 ${language === 'ar' ? 'scale-x-[-1]' : ''}`} />}
                   {language === 'ar' ? 'دخول' : 'Connexion'}
                 </Button>
                 <div className="text-center">
@@ -657,7 +658,7 @@ export default function UnifiedLoginPage() {
                       })}
                     </div>
                     <Button type="button" onClick={handlePinLogin} className="w-full h-11 gap-2" disabled={loading || pinValue.length < 4} data-testid="pin-login-btn">
-                      {loading ? <Loader2 className="h-5 w-5 animate-spin" /> : <LogIn className="h-5 w-5" />}
+                      {loading ? <Loader2 className="h-5 w-5 animate-spin" /> : <LogIn className={`h-5 w-5 ${language === 'ar' ? 'scale-x-[-1]' : ''}`} />}
                       {language === 'ar' ? 'دخول' : 'Connexion'}
                     </Button>
                   </>
@@ -902,7 +903,7 @@ export default function UnifiedLoginPage() {
                     </>
                   ) : (
                     <>
-                      <LogIn className="h-5 w-5" />
+                      <LogIn className={`h-5 w-5 ${language === 'ar' ? 'scale-x-[-1]' : ''}`} />
                       {T.loginBtn}
                     </>
                   )}

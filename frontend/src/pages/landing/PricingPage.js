@@ -97,6 +97,21 @@ export default function PricingPage() {
     return new Intl.NumberFormat('ar-DZ').format(price);
   };
 
+  const maxYearlyDiscount = plans.reduce((best, p) => {
+    const m = Number(p.monthly_price ?? p.price_monthly ?? 0);
+    const y = Number(p.yearly_price ?? p.price_yearly ?? 0);
+    if (m > 0 && y > 0 && y < m * 12) {
+      const pct = Math.round((1 - y / (m * 12)) * 100);
+      return pct > best ? pct : best;
+    }
+    return best;
+  }, 0) || 20;
+
+  useEffect(() => {
+    document.documentElement.dir = language === 'ar' ? 'rtl' : 'ltr';
+    document.documentElement.lang = language;
+  }, [language]);
+
   const getFeatureCount = (features) => {
     if (!features) return 0;
     return Object.entries(features).filter(([_k, v]) => {
@@ -112,7 +127,7 @@ export default function PricingPage() {
       subtitle: 'ابدأ مجاناً واترقِ في أي وقت',
       monthly: 'شهري',
       yearly: 'سنوي',
-      yearlyDiscount: 'وفر 20%',
+      yearlyDiscount: `وفر حتى ${maxYearlyDiscount}%`,
       currency: 'دج',
       perMonth: '/ شهر',
       perYear: '/ سنة',
@@ -140,7 +155,7 @@ export default function PricingPage() {
       subtitle: 'Commencez gratuitement et évoluez à tout moment',
       monthly: 'Mensuel',
       yearly: 'Annuel',
-      yearlyDiscount: 'Économisez 20%',
+      yearlyDiscount: `Économisez jusqu'à ${maxYearlyDiscount}%`,
       currency: 'DZD',
       perMonth: '/ mois',
       perYear: '/ an',

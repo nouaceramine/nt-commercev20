@@ -36,7 +36,7 @@ export default function PrivacyPage() {
             </section>
             <section className="space-y-2">
               <h2 className="text-lg font-semibold text-gray-900">2. عزل البيانات وأمنها</h2>
-              <p>يُخصَّص لكل مشترك قاعدة بيانات مستقلة ومعزولة، مع تشفير الأسرار ومفاتيح التكامل باستخدام AES-256-GCM وحماية الاتصال عبر HTTPS.</p>
+              <p>يُخصَّص لكل مشترك قاعدة بيانات مستقلة ومعزولة، مع تشفير الأسرار ومفاتيح التكامل باستخدام <bdi dir="ltr" className="inline-block whitespace-nowrap">AES-256-GCM</bdi> وحماية الاتصال عبر HTTPS.</p>
             </section>
             <section className="space-y-2">
               <h2 className="text-lg font-semibold text-gray-900">3. استخدام البيانات ومشاركتها</h2>

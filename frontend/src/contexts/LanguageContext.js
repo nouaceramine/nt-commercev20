@@ -887,6 +887,7 @@ export const LanguageProvider = ({ children }) => {
   useEffect(() => {
     localStorage.setItem('language', language);
     document.documentElement.dir = isRTL ? 'rtl' : 'ltr';
+    document.documentElement.lang = language;
     document.body.dir = isRTL ? 'rtl' : 'ltr';
   }, [language, isRTL]); // eslint-disable-line react-hooks/exhaustive-deps
   

@@ -67,7 +67,16 @@ ACCESS_TOKEN_EXPIRE_HOURS = 24
 CURRENCY = "دج"  # Algerian Dinar
 
 # Create the main app
-app = FastAPI(title="NT API")
+from contextlib import asynccontextmanager as _asynccontextmanager
+
+@_asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    await _apm_flush_task()
+    await startup_event()
+    yield
+    await shutdown_db_client()
+
+app = FastAPI(title="NT API", lifespan=_app_lifespan)
 
 # Request Context Middleware
 from middleware.request_context import RequestContextMiddleware
@@ -110,7 +119,6 @@ try:
 except Exception as _apm_exc:
     logger.warning(f"APM router not registered: {_apm_exc}")
 
-@app.on_event("startup")
 async def _apm_flush_task():
     import asyncio
     asyncio.create_task(flush_apm(main_db))
@@ -427,7 +435,6 @@ async def health_check():
         db_status = "disconnected"
     return {"status": "healthy", "database": db_status, "version": "16.0.0"}
 
-@app.on_event("startup")
 async def startup_event():
     logger.info("NT Commerce 16.0 starting up...")
     from core.db_naming import drop_db_if_tenant_deleted
@@ -1053,7 +1060,6 @@ async def startup_event():
     except Exception as bf_err:
         logger.warning("Commission backfill failed (non-fatal): %s", bf_err)
 
-@app.on_event("shutdown")
 async def shutdown_db_client():
     await robot_manager.stop_all()
     try:
