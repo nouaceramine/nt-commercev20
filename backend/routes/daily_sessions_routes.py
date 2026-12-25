@@ -21,6 +21,13 @@ def _fc(value):
     return max(-_MAX_MONEY, min(_fz(value), _MAX_MONEY))
 
 
+# p649/F4: صيغة متوقع الصندوق في مكان واحد
+def _session_expected_cash(opening_cash, cash_sales, debt_collections,
+                           debt_payouts, cash_expenses=0, cash_purchases=0):
+    return (_fc(opening_cash) + _fc(cash_sales) + _fc(debt_collections)
+            - _fc(debt_payouts) - _fc(cash_expenses) - _fc(cash_purchases))
+
+
 def _est_cost(prod: dict, sell_price) -> float:
     """p642: تكلفة فعلية أو تقديرية — إن غاب سعر الشراء (وصفة ناقصة/لا بيانات)
     يُقدَّر بهامش ربح المنتج estimated_margin_pct (افتراضي 25%) من سعر البيع،
@@ -241,21 +248,34 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
         while dcur <= td and len(days) < 62:
             days.append(dcur.isoformat())
             dcur += timedelta(days=1)
-        att = await db.worker_attendance.find(
-            {"date": {"$in": days}, "present": True}, {"_id": 0, "worker_id": 1, "date": 1}).to_list(2000)
-        w_days = {}
-        for a in att:
-            wid = a.get("worker_id")
-            if wid:
-                w_days[wid] = w_days.get(wid, 0) + 1
-        w_docs = (await db.workers.find(
-            {"id": {"$in": list(w_days)}, "active": {"$ne": False}},
-            {"_id": 0, "id": 1, "name": 1, "daily_wage": 1}).to_list(1000)) if w_days else []
-        wages_workers = [{"worker_id": w["id"], "name": w.get("name") or "",
-                          "daily_wage": _fc(w.get("daily_wage")), "days": w_days.get(w["id"], 1),
-                          "amount": round(_fc(w.get("daily_wage")) * w_days.get(w["id"], 1), 2)}
-                         for w in w_docs]
-        wages = round(sum(w["amount"] for w in wages_workers), 2)
+        # p652/F8: وضع الرواتب — daily (افتراضي): عمال/حضور؛ monthly: موظفون/رواتب
+        from utils.payroll_mode import payroll_mode as _payroll_mode, monthly_daily_wages as _mdw
+        _pm_doc = await db.restaurant_settings.find_one(
+            {"_id": "order_settings"}, {"_id": 0, "payroll_mode": 1}) or {}
+        if _payroll_mode(_pm_doc) == "monthly":
+            # المسار الشهري — غير مفعّل لهذا المستأجر حاليًا (payroll_mode=daily)
+            import calendar as _cal
+            _emps = await db.employees.find(
+                {"active": {"$ne": False}},
+                {"_id": 0, "id": 1, "name": 1, "salary": 1}).to_list(500)
+            wages_workers, wages = _mdw(
+                _emps, _cal.monthrange(td.year, td.month)[1], len(days))
+        else:
+            att = await db.worker_attendance.find(
+                {"date": {"$in": days}, "present": True}, {"_id": 0, "worker_id": 1, "date": 1}).to_list(2000)
+            w_days = {}
+            for a in att:
+                wid = a.get("worker_id")
+                if wid:
+                    w_days[wid] = w_days.get(wid, 0) + 1
+            w_docs = (await db.workers.find(
+                {"id": {"$in": list(w_days)}, "active": {"$ne": False}},
+                {"_id": 0, "id": 1, "name": 1, "daily_wage": 1}).to_list(1000)) if w_days else []
+            wages_workers = [{"worker_id": w["id"], "name": w.get("name") or "",
+                              "daily_wage": _fc(w.get("daily_wage")), "days": w_days.get(w["id"], 1),
+                              "amount": round(_fc(w.get("daily_wage")) * w_days.get(w["id"], 1), 2)}
+                             for w in w_docs]
+            wages = round(sum(w["amount"] for w in wages_workers), 2)
         profit = round(total_sales - cogs - exp_total - wages - pur_paid, 2)
         return {
             "session": {"id": session.get("id"), "code": session.get("code") or "",
@@ -284,14 +304,14 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
             st["total_sales"] += _fc(session.get("total_sales"))
             st["cash_sales"] += _fc(session.get("cash_sales"))
             st["credit_sales"] += _fc(session.get("credit_sales"))
-            expected = _fc(session.get("opening_cash")) + _fc(session.get("cash_sales")) + _fc(session.get("debt_collections")) - _fc(session.get("debt_payouts"))  # p216/p582
+            expected = _session_expected_cash(session.get("opening_cash"), session.get("cash_sales"), session.get("debt_collections"), session.get("debt_payouts"), session.get("cash_expenses"), session.get("cash_purchases"))  # p216/p582/p649
             st["total_difference"] += (_fc(session.get("closing_cash")) - expected)
         overall = {
             "total_sessions": len(sessions),
             "total_sales": sum(_fc(s.get("total_sales")) for s in sessions),
             "total_cash_sales": sum(_fc(s.get("cash_sales")) for s in sessions),
             "total_credit_sales": sum(_fc(s.get("credit_sales")) for s in sessions),
-            "total_difference": sum((_fc(s.get("closing_cash")) - (_fc(s.get("opening_cash")) + _fc(s.get("cash_sales")) + _fc(s.get("debt_collections")) - _fc(s.get("debt_payouts")))) for s in sessions)  # p216/p582
+            "total_difference": sum((_fc(s.get("closing_cash")) - _session_expected_cash(s.get("opening_cash"), s.get("cash_sales"), s.get("debt_collections"), s.get("debt_payouts"), s.get("cash_expenses"), s.get("cash_purchases"))) for s in sessions)  # p216/p582/p649
         }
         return {"period_days": days, "overall": overall, "by_user": list(user_stats.values())}
 
@@ -365,12 +385,26 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
             debt_collections = sum(_fc(t.get("amount")) for t in debt_txs if t.get("type") == "income")
             debt_payouts = sum(_fc(t.get("amount")) for t in debt_txs if t.get("type") == "expense")
 
+            # p649/F4: المصاريف والمشتريات النقدية تُخصم من الصندوق أيضاً —
+            # بقاؤها خارج الحساب كان يُظهر فائضاً وهمياً.
+            # تحقق الازدواج: debt_payouts يحصي reference_type=debt_payment فقط،
+            # والمصروفات النقدية تُسجَّل reference_type=expense — فلا خصم مزدوج.
+            _cash_exp_docs = await db.expenses.find(
+                {"session_id": session_id, "payment_method": "cash"},
+                {"_id": 0, "amount": 1}).to_list(5000)
+            cash_expenses = round(sum(_fc(e.get("amount")) for e in _cash_exp_docs), 2)
+            _cash_pur_docs = await db.purchases.find(
+                {"session_id": session_id, "payment_method": "cash"},
+                {"_id": 0, "paid_amount": 1}).to_list(5000)
+            cash_purchases = round(sum(_fc(p.get("paid_amount")) for p in _cash_pur_docs), 2)
+
             update_data = {
                 "closing_cash": closing_data.closing_cash, "closed_at": closing_data.closed_at,
                 "notes": closing_data.notes or "", "status": "closed",
                 "total_sales": total_sales, "cash_sales": cash_sales,
                 "credit_sales": credit_sales, "sales_count": len(sales), "total_profit": total_profit,
                 "debt_collections": debt_collections, "debt_payouts": debt_payouts,
+                "cash_expenses": cash_expenses, "cash_purchases": cash_purchases,  # p649
             }
             # p291/p624: عند الغلق يُحوَّل المبلغ الفعلي المعدود من الصندوق إلى
             # الخزنة — والوحدة كلها (حالة الحصة + الصندوقان + دفتر الحركات +
@@ -420,7 +454,7 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
             # session (the old catch-all did exactly that).
             sys_settings = await db.system_settings.find_one({"id": "global"}, {"_id": 0})
             threshold = _fc(sys_settings.get("cash_difference_threshold", 1000)) if sys_settings else 1000
-            expected_cash = _fc(session.get("opening_cash")) + cash_sales + debt_collections - debt_payouts  # p216/p582
+            expected_cash = _session_expected_cash(session.get("opening_cash"), cash_sales, debt_collections, debt_payouts, cash_expenses, cash_purchases)  # p216/p582/p649
             difference = closing_data.closing_cash - expected_cash
             if abs(difference) >= threshold:
                 emp_name = session.get("user_name", session.get("created_by", "موظف"))

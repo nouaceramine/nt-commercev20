@@ -321,6 +321,12 @@ def create_expenses_routes(
         data["id"] = str(uuid.uuid4())
         data["created_at"] = datetime.now(timezone.utc).isoformat()
         data["created_by"] = user["id"]
+        # p649/F4: ختم الحصة المفتوحة — المصروف النقدي يُخصم من متوقع الصندوق
+        if not data.get("session_id"):
+            _open_sess = await db.daily_sessions.find_one(
+                {"user_id": user["id"], "status": "open"}, {"_id": 0, "id": 1})
+            if _open_sess:
+                data["session_id"] = _open_sess["id"]
         if not data.get("code"):
             data["code"] = await generate_code(db, "expenses", "CH", 5, with_year=True)
         else:

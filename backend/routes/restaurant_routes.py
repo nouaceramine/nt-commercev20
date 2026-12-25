@@ -140,10 +140,11 @@ def _promo_out_of_window(promo: dict) -> bool:
 
 class OrderSettingsIn(BaseModel):
     # p336: إعدادات طلبات المطعم — نمط الدفع
-    payment_mode: str  # prepaid | postpaid
+    payment_mode: Optional[str] = None  # prepaid | postpaid — p652: اختياري للسماح بتحديث payroll_mode وحده
     require_open_session: Optional[bool] = None  # p637: منع البيع بدون حصة عمل مفتوحة
     visible_family_ids: Optional[List[str]] = None  # p642: العائلات الظاهرة في POS المطعم (فارغة/None = الكل)
     auto_serve_minutes: Optional[int] = None  # p643: جاهزية تلقائية بعد طبع وصل المطبخ بـ N دقيقة (0/None = يدوي)
+    payroll_mode: Optional[str] = None  # p652/F8: daily (افتراضي) | monthly
 
 
 class PayBody(BaseModel):
@@ -3897,27 +3898,40 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         pur_paid = round(sum(_fnum(p.get("paid_amount")) for p in pur_docs), 2)  # p635
         pur_total = round(sum(_fnum(p.get("total")) for p in pur_docs), 2)  # p635
 
-        # p597: أجور عمال الحاضرين اليوم — تُخصم تلقائيًا من صافي اليوم وتظهر في العمليات اليومية
-        att_today = await db.worker_attendance.find(
-            {"date": day.isoformat(), "present": True}, {"_id": 0, "worker_id": 1}
-        ).to_list(1000)
-        wids = [a.get("worker_id") for a in att_today if a.get("worker_id")]
-        w_docs = (
-            await db.workers.find(
-                {"id": {"$in": wids}, "active": {"$ne": False}},
-                {"_id": 0, "id": 1, "name": 1, "daily_wage": 1},
+        # p652/F8: وضع الرواتب — daily (افتراضي): عمال/حضور؛ monthly: موظفون/رواتب
+        from utils.payroll_mode import payroll_mode as _payroll_mode, monthly_daily_wages as _mdw
+        _pm_doc = await db.restaurant_settings.find_one(
+            {"_id": "order_settings"}, {"_id": 0, "payroll_mode": 1}) or {}
+        if _payroll_mode(_pm_doc) == "monthly":
+            # المسار الشهري — غير مفعّل لهذا المستأجر حاليًا (payroll_mode=daily)
+            import calendar as _cal
+            _emps = await db.employees.find(
+                {"active": {"$ne": False}},
+                {"_id": 0, "id": 1, "name": 1, "salary": 1}).to_list(500)
+            wages_workers, wages_today = _mdw(
+                _emps, _cal.monthrange(day.year, day.month)[1], 1)
+        else:
+            # p597: أجور عمال الحاضرين اليوم — تُخصم تلقائيًا من صافي اليوم وتظهر في العمليات اليومية
+            att_today = await db.worker_attendance.find(
+                {"date": day.isoformat(), "present": True}, {"_id": 0, "worker_id": 1}
             ).to_list(1000)
-            if wids else []
-        )
-        wages_workers = [
-            {
-                "worker_id": w["id"],
-                "name": w.get("name") or "",
-                "daily_wage": _fnum(w.get("daily_wage")),
-            }
-            for w in w_docs
-        ]
-        wages_today = round(sum(w["daily_wage"] for w in wages_workers), 2)
+            wids = [a.get("worker_id") for a in att_today if a.get("worker_id")]
+            w_docs = (
+                await db.workers.find(
+                    {"id": {"$in": wids}, "active": {"$ne": False}},
+                    {"_id": 0, "id": 1, "name": 1, "daily_wage": 1},
+                ).to_list(1000)
+                if wids else []
+            )
+            wages_workers = [
+                {
+                    "worker_id": w["id"],
+                    "name": w.get("name") or "",
+                    "daily_wage": _fnum(w.get("daily_wage")),
+                }
+                for w in w_docs
+            ]
+            wages_today = round(sum(w["daily_wage"] for w in wages_workers), 2)
 
         out_total = round(exp_total + pur_paid + wages_today, 2)
         return {
@@ -9835,17 +9849,20 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             "require_open_session": bool(doc.get("require_open_session")),  # p637
             "visible_family_ids": doc.get("visible_family_ids") or [],  # p642
             "auto_serve_minutes": int(doc.get("auto_serve_minutes") or 0),  # p643
+            "payroll_mode": doc.get("payroll_mode") or "daily",  # p652/F8
         }
 
     @router.put("/settings/orders")
     async def put_order_settings(
         data: OrderSettingsIn, admin: dict = Depends(get_tenant_admin)
     ):
-        if data.payment_mode not in ("prepaid", "postpaid"):
+        if data.payment_mode is not None and data.payment_mode not in ("prepaid", "postpaid"):
             raise HTTPException(
                 status_code=400, detail="نمط دفع غير صالح — prepaid أو postpaid"
             )
-        _set = {"payment_mode": data.payment_mode}
+        _set = {}
+        if data.payment_mode is not None:  # p652: غيابه = إبقاء القيمة المخزنة
+            _set["payment_mode"] = data.payment_mode
         if data.require_open_session is not None:  # p637
             _set["require_open_session"] = bool(data.require_open_session)
         if data.visible_family_ids is not None:  # p642: قائمة بيضاء — [] تعني إظهار الكل
@@ -9854,6 +9871,12 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             ]
         if data.auto_serve_minutes is not None:  # p643: جاهزية تلقائية — 0 يعني يدوي
             _set["auto_serve_minutes"] = max(0, min(int(data.auto_serve_minutes), 720))
+        if data.payroll_mode is not None:  # p652/F8: daily | monthly
+            if data.payroll_mode not in ("daily", "monthly"):
+                raise HTTPException(
+                    status_code=400, detail="وضع رواتب غير صالح — daily أو monthly"
+                )
+            _set["payroll_mode"] = data.payroll_mode
         await db.restaurant_settings.update_one(
             {"_id": "order_settings"},
             {"$set": _set},

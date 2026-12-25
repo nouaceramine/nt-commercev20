@@ -137,6 +137,13 @@ export default function RestaurantPOSPage() {
   const [salesTo, setSalesTo] = useState('');
   const [salesData, setSalesData] = useState(null);
   const [salesBusy, setSalesBusy] = useState(false);
+  // p651/F7: وجبة موظف — استهلاك وصفة بتكلفة فقط، بلا بيع ولا إيراد
+  const [smOpen, setSmOpen] = useState(false);
+  const [smProduct, setSmProduct] = useState('');
+  const [smQty, setSmQty] = useState('1');
+  const [smEmp, setSmEmp] = useState('');
+  const [smNote, setSmNote] = useState('');
+  const [smBusy, setSmBusy] = useState(false);
   // p633: لحظة محلية بصيغة UTC المطابقة لتخزين المبيعات النصي (+00:00)
   const srvISO = (d) => d.toISOString().slice(0, 19) + '+00:00';
 
@@ -1016,6 +1023,23 @@ export default function RestaurantPOSPage() {
     </>
   );
 
+  // p651/F7: تسجيل وجبة موظف — POST /production/staff-meal (خصم مخزون + قيد 613/380)
+  const sendStaffMeal = async () => {
+    if (!smProduct) { toast.error(isAr ? 'اختر الصنف أولًا' : 'Choisir un article'); return; }
+    const q = Number(String(smQty).replace(',', '.'));
+    if (!q || q <= 0) { toast.error(isAr ? 'الكمية غير صحيحة' : 'Quantite invalide'); return; }
+    setSmBusy(true);
+    try {
+      await apiClient.post('/production/staff-meal', {
+        product_id: smProduct, quantity: q,
+        employee_name: smEmp.trim(), note: smNote.trim(),
+      });
+      toast.success(isAr ? 'سُجّلت وجبة الموظف (تكلفة فقط، بلا بيع)' : 'Repas employe enregistre');
+      setSmOpen(false); setSmProduct(''); setSmQty('1'); setSmEmp(''); setSmNote('');
+    } catch (e) { toast.error(errText(e)); }
+    finally { setSmBusy(false); }
+  };
+
   return (
     <Layout>
       <div className="p-3 space-y-3 pb-32" dir="rtl" data-testid="resto-pos-page">
@@ -1172,6 +1196,12 @@ export default function RestaurantPOSPage() {
             <Button variant="outline" size="sm" onClick={() => navigate('/workers')} data-testid="pos-workers-btn"
               title={isAr ? 'العمال والأجور اليومية' : 'Employes et salaires'}>
               <Users className="h-4 w-4" />
+            </Button>
+            {/* p651/F7: وجبة موظف — تكلفة بلا بيع */}
+            <Button variant="outline" size="sm" data-testid="pos-staff-meal-btn"
+              title={isAr ? 'تسجيل وجبة موظف (استهلاك بتكلفة، بلا بيع)' : 'Repas employe (cout seul)'}
+              onClick={() => { setSmProduct(''); setSmQty('1'); setSmEmp(''); setSmNote(''); setSmOpen(true); }}>
+              <UtensilsCrossed className="h-4 w-4" />
             </Button>
             <Button variant="outline" size="sm" className="text-red-600 border-red-300 hover:bg-red-50" data-testid="pos-clear-cart"
               title={isAr ? 'مسح الفاتورة الحالية' : 'Effacer la facture'}
@@ -1620,6 +1650,38 @@ export default function RestaurantPOSPage() {
             )}
             <Button className="w-full min-h-[48px] text-base" onClick={saveVisibleFamilies} data-testid="fam-vis-save">
               {isAr ? 'حفظ' : 'Enregistrer'}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* p651/F7: وجبة موظف — استهلاك بتكلفة بلا بيع */}
+      <Dialog open={smOpen} onOpenChange={setSmOpen}>
+        <DialogContent className="max-w-sm" dir="rtl" data-testid="staff-meal-dialog">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2"><UtensilsCrossed className="h-5 w-5" />{isAr ? 'وجبة موظف' : 'Repas employe'}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3">
+            <p className="text-[11px] text-muted-foreground">{isAr ? 'تُخصم مكوّنات الصنف من المخزون وتُسجَّل كتكلفة (حساب 613) — بلا فاتورة ولا إيراد.' : 'Consomme le stock en charge (613), sans vente.'}</p>
+            <Select value={smProduct} onValueChange={setSmProduct}>
+              <SelectTrigger className="w-full min-h-[44px]" data-testid="sm-product"><SelectValue placeholder={isAr ? 'اختر الصنف…' : 'Choisir…'} /></SelectTrigger>
+              <SelectContent className="max-h-64">
+                {products.map(p => (
+                  <SelectItem key={p.id} value={p.id} data-testid={`sm-item-${p.id}`}>{dn(p)}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-bold shrink-0">{isAr ? 'الكمية' : 'Qte'}</span>
+              <Input value={smQty} onChange={e => setSmQty(e.target.value.replace(/[^0-9.,]/g, ''))}
+                inputMode="decimal" dir="ltr" className="text-center" data-testid="sm-qty" />
+            </div>
+            <Input value={smEmp} onChange={e => setSmEmp(e.target.value)}
+              placeholder={isAr ? 'اسم الموظف (اختياري)' : 'Nom employe (optionnel)'} data-testid="sm-emp" />
+            <Input value={smNote} onChange={e => setSmNote(e.target.value)}
+              placeholder={isAr ? 'ملاحظة (اختياري)' : 'Note (optionnel)'} data-testid="sm-note" />
+            <Button className="w-full min-h-[48px]" disabled={smBusy} onClick={sendStaffMeal} data-testid="sm-confirm">
+              <UtensilsCrossed className="h-5 w-5 ml-1" />{isAr ? 'تأكيد — خصم من المخزون' : 'Confirmer'}
             </Button>
           </div>
         </DialogContent>

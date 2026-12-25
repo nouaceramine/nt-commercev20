@@ -9,6 +9,15 @@ import uuid
 from fastapi import HTTPException
 
 
+def _cost_basis(prod: dict):
+    """p650/F3: أساس تكلفة المنتج — متوسط مرجح (avg_cost) عند تفعيل
+    use_average_price وتوفر متوسط موجب، وإلا آخر سعر شراء (purchase_price).
+    الرجوع لآخر سعر يحفظ سلوك ما قبل F3 لكل المنتجات القديمة/بلا مشتريات."""
+    if prod.get("use_average_price") and float(prod.get("avg_cost") or 0) > 0:
+        return float(prod["avg_cost"])
+    return prod.get("purchase_price", 0) or 0
+
+
 def _sale_stored_fields_guard(sale):
     """P609-001: fail CLOSED on legacy-poisoned stored money/stock fields
     before any reversal mutation. The PUT path got this wall in P594-002/003
@@ -311,8 +320,8 @@ async def _create_sale_impl(db, s, user: dict, _tx) -> dict:
         unit_cost = 0.0
         components = []
         for c in (recipe.get("components") or []):
-            cp = await db.products.find_one({"id": c["product_id"]}, {"_id": 0, "purchase_price": 1})
-            ccost = (cp.get("purchase_price") if cp else None)
+            cp = await db.products.find_one({"id": c["product_id"]}, {"_id": 0, "purchase_price": 1, "avg_cost": 1, "use_average_price": 1})  # p650
+            ccost = (_cost_basis(cp) if cp else None)  # p650/F3: متوسط مرجح عند التفعيل
             # p622: سعر شراء المكوّن = 0 يعني «غير مُدخل» عند معظم التجار، فيُحسب
             # ربحًا وهميًا 100%. نعامل 0/None كغياب ونرجع لتكلفة المكوّن المسجلة
             # في الوصفة نفسها (unit_cost).
@@ -383,8 +392,8 @@ async def _create_sale_impl(db, s, user: dict, _tx) -> dict:
             )
             # p317: the modifier's ingredient cost joins the line's COGS,
             # otherwise inventory value (380) drifts from quantities
-            _mpd = await db.products.find_one({"id": _mp}, {"_id": 0, "purchase_price": 1})
-            _mpc = (_mpd or {}).get("purchase_price") or 0
+            _mpd = await db.products.find_one({"id": _mp}, {"_id": 0, "purchase_price": 1, "avg_cost": 1, "use_average_price": 1})  # p650
+            _mpc = _cost_basis(_mpd) if _mpd else 0  # p650/F3
             if _mpc:
                 _per_unit = round(float(_m.get("qty") or 1) * float(_mpc), 4)
                 _mod_cost_by_idx[_idx] = round(_mod_cost_by_idx.get(_idx, 0) + _per_unit, 4)
@@ -408,12 +417,12 @@ async def _create_sale_impl(db, s, user: dict, _tx) -> dict:
         if _mc:
             _base = item_dict.get("purchase_price")
             if _base is None:
-                _pd = await db.products.find_one({"id": item.product_id}, {"_id": 0, "purchase_price": 1})
-                _base = (_pd or {}).get("purchase_price", 0) or 0
+                _pd = await db.products.find_one({"id": item.product_id}, {"_id": 0, "purchase_price": 1, "avg_cost": 1, "use_average_price": 1})  # p650
+                _base = _cost_basis(_pd) if _pd else 0  # p650/F3
             item_dict["purchase_price"] = round(float(_base) + _mc, 4)
         if "purchase_price" not in item_dict or item_dict.get("purchase_price") is None:
-            product = await db.products.find_one({"id": item.product_id}, {"_id": 0, "purchase_price": 1})
-            item_dict["purchase_price"] = product.get("purchase_price", 0) if product else 0
+            product = await db.products.find_one({"id": item.product_id}, {"_id": 0, "purchase_price": 1, "avg_cost": 1, "use_average_price": 1})  # p650
+            item_dict["purchase_price"] = _cost_basis(product) if product else 0  # p650/F3
         enriched_items.append(item_dict)
 
     # p190: COGS snapshot for the accounting event payload

@@ -78,7 +78,7 @@ class ProductCreate(BaseModel):
     article_code: Optional[str] = ""
     family_id: Optional[str] = None
     brand_id: Optional[str] = None  # p217: ماركة/علامة تجارية
-    use_average_price: Optional[bool] = False
+    use_average_price: Optional[bool] = True  # p650/F3: افتراضياً متوسط مرجح للمنتجات الجديدة
     # Stock
     unit_of_measure: Optional[str] = "U"
     storage_location: Optional[str] = ""

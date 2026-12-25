@@ -1,3 +1,4 @@
+# p652: مسار شهري — غير مفعّل لهذا المستأجر (payroll_mode=daily). للتفعيل: غيّر payroll_mode في restaurant_settings.
 """Payroll module (قسائم الرواتب) — module pack M6.
 
 The existing stack stops at an ephemeral salary-report: attendance is recorded,

@@ -42,6 +42,32 @@ class WasteCreate(BaseModel):
     reason: Optional[str] = ""
 
 
+class StaffMealCreate(BaseModel):
+    """p651/F7: وجبة موظف — منتج قابل للبيع يُستهلك بلا إيراد"""
+    product_id: str
+    quantity: float = Field(gt=0, le=1e12, allow_inf_nan=False)
+    employee_name: Optional[str] = ""
+    note: Optional[str] = ""
+
+
+# p651/F7: منطق نقي — استهلاك مكوّنات وجبة الموظف (قابل للاختبار)
+def _staff_meal_consumption(components: list, output_qty: float, qty: float):
+    """components: [{product_id, quantity, unit_cost}] per output batch.
+    يرجع (consumption, unit_cost): consumption=[{product_id, quantity, cost}]"""
+    out_qty = output_qty or 1
+    consumption = []
+    per_unit_total = 0.0
+    for c in components:
+        per_unit = (c.get("quantity") or 0) / out_qty
+        cost = c.get("unit_cost") or 0
+        cons_qty = round(per_unit * qty, 4)
+        if cons_qty:
+            consumption.append({"product_id": c["product_id"],
+                                "quantity": cons_qty, "cost": cost})
+        per_unit_total += per_unit * cost
+    return consumption, round(per_unit_total, 2)
+
+
 def _now():
     return datetime.now(timezone.utc)
 
@@ -435,6 +461,89 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
                 )
         except Exception:
             pass  # فشل القيد لا يمنع تسجيل الهالك (يُراجع يدوياً)
+        out = dict(doc)
+        out.pop("_id", None)
+        return out
+
+    # ---------- p651/F7: وجبة موظف — استهلاك وصفة كما في البيع، بلا إيراد ----------
+    @router.post("/staff-meal")
+    async def staff_meal(data: StaffMealCreate, admin: dict = Depends(get_tenant_admin)):
+        """وجبة موظف: تستهلك مكوّنات وصفة المنتج من المخزون كما في البيع
+        (خصم غير حاظر — واقع المطبخ)، تسجَّل في waste_log بسبب staff_meal،
+        وقيد محاسبي Dr 613 وجبات الموظفين / Cr 380 المخزون.
+        بلا فاتورة بيع وبلا إيراد — تُحسب تكلفة فقط."""
+        from services.application.sales_service import _cost_basis  # p650/F3
+        p = await db.products.find_one({"id": data.product_id}, {"_id": 0})
+        if not p:
+            raise HTTPException(status_code=404, detail="المنتج غير موجود")
+        now = datetime.now(timezone.utc).isoformat()
+        recipe = await db.recipes.find_one(
+            {"product_id": data.product_id}, {"_id": 0})
+        consumption = []
+        if recipe:
+            enriched = []
+            for c in (recipe.get("components") or []):
+                cp = await db.products.find_one(
+                    {"id": c["product_id"]},
+                    {"_id": 0, "purchase_price": 1, "avg_cost": 1,
+                     "use_average_price": 1})
+                ccost = (_cost_basis(cp) if cp else 0)
+                if not ccost:  # p622: 0 = غير مُدخل → تكلفة الوصفة المسجلة
+                    ccost = c.get("unit_cost", 0) or 0
+                enriched.append({"product_id": c["product_id"],
+                                 "quantity": c.get("quantity") or 0,
+                                 "unit_cost": ccost})
+            consumption, unit_cost = _staff_meal_consumption(
+                enriched, recipe.get("output_qty") or 1, data.quantity)
+            for cons in consumption:  # كما في البيع: خصم غير حاظر
+                await db.products.update_one(
+                    {"id": cons["product_id"]},
+                    {"$inc": {"quantity": -cons["quantity"]}})
+        else:
+            unit_cost = _stored_finite_or_409(
+                p.get("purchase_price", 0), "تكلفة المنتج")
+            if not p.get("is_non_stockable"):
+                consumption = [{"product_id": data.product_id,
+                                "quantity": data.quantity, "cost": unit_cost}]
+                await db.products.update_one(
+                    {"id": data.product_id},
+                    {"$inc": {"quantity": -data.quantity}})
+        total_cost = round(unit_cost * data.quantity, 2)
+        if not math.isfinite(total_cost):  # P604: fail closed
+            raise HTTPException(
+                status_code=409,
+                detail="تكلفة وجبة الموظف تجاوزت النطاق المنتهي — راجع سعر المنتج")
+        smid = "sml_" + uuid.uuid4().hex[:12]
+        doc = {
+            "id": smid,
+            "product_id": data.product_id,
+            "product_name": p.get("name_ar") or p.get("name_en"),
+            "quantity": data.quantity,
+            "unit_cost": unit_cost,
+            "total_cost": total_cost,
+            "reason": "staff_meal",
+            "employee_name": (data.employee_name or "").strip(),
+            "note": (data.note or "").strip(),
+            "components": consumption,  # p651: تفصيل الاستهلاك للمراجعة
+            "created_by": admin.get("name") or admin.get("email"),
+            "created_at": now,
+        }
+        await db.waste_log.insert_one(dict(doc))
+        try:
+            from services.accounting_auto import (
+                ensure_accounts, _insert_entry, _line, already_posted)
+            if total_cost > 0 and not await already_posted(
+                    db, smid, "staff_meal"):
+                accounts = await ensure_accounts(db)
+                await _insert_entry(
+                    db, reference="وجبة-موظف-" + smid, reference_id=smid,
+                    source_tag="staff_meal",
+                    description="وجبة موظف: " + str(doc["product_name"]),
+                    lines=[_line(accounts["613"], debit=total_cost),
+                           _line(accounts["380"], credit=total_cost)],
+                )
+        except Exception:
+            pass  # فشل القيد لا يمنع التسجيل (يُراجع يدوياً)
         out = dict(doc)
         out.pop("_id", None)
         return out

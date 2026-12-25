@@ -22,6 +22,17 @@ POISONED_METHOD_DETAIL = ("وسيلة الدفع في السجل تالفة (ق�
                           "أوقفنا العملية لمنع تحويل المال إلى صندوق خاطئ؛ راجع الدعم")
 
 
+def _weighted_avg_cost(old_qty: float, old_avg: float, qty: float, unit_cost: float) -> float:
+    """p650/F3: متوسط مرجح = (رصيد قديم × متوسطه + وارد × تكلفته) ÷ الرصيد الجديد.
+    الرصيد القديم السالب (وضع مرن بلا شراء مسجَّل — استُهلك بلا تكلفة موثقة)
+    يجعل المتوسط بلا معنى حسابي، فنعتمد تكلفة الوارد للرصيد الجديد."""
+    if qty <= 0:
+        return round(old_avg, 4)
+    if old_qty < 0 or (old_qty + qty) <= 0:
+        return round(unit_cost, 4)
+    return round((old_qty * old_avg + qty * unit_cost) / (old_qty + qty), 4)
+
+
 def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tenant) -> dict:
     from utils.permissions import create_permission_checker
     require_permission = create_permission_checker(db, get_current_user)
@@ -217,6 +228,17 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
             if not math.isfinite(old_pp):
                 raise HTTPException(status_code=409, detail=NON_FINITE_PRODUCT_DETAIL)
             new_pp = float(item.get("unit_price", 0) or 0)
+            if sign > 0:
+                # p650/F3: متوسط التكلفة المرجح — يُحدَّث مع كل شراء وارد بغض
+                # النظر عن مزامنة سعر الشراء المعروض (purchase_price يبقى كما هو).
+                try:
+                    _old_avg = float(product.get("avg_cost") or 0)
+                except (TypeError, ValueError):
+                    raise HTTPException(status_code=409, detail=NON_FINITE_PRODUCT_DETAIL)
+                if not math.isfinite(_old_avg):
+                    raise HTTPException(status_code=409, detail=NON_FINITE_PRODUCT_DETAIL)
+                updates.setdefault("$set", {})["avg_cost"] = _weighted_avg_cost(
+                    old_quantity, _old_avg, qty, new_pp)
             if sign > 0 and sync_item_price:
                 updates["$set"] = {"purchase_price": new_pp, "updated_at": now}
                 if old_pp > 0 and abs(new_pp - old_pp) > 1e-9:
@@ -373,6 +395,17 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
                             "status": status, "notes": p.notes or "",
                             "created_at": now, "created_by": admin["name"]
                         }
+                        # p649/F4: ربط الشراء بالحصة المفتوحة لصاحبه (بالـ id ثم
+                        # بالاسم احتياطياً) كي يُخصم نقدُه من متوقع صندوقها.
+                        _open_sess = await db.daily_sessions.find_one(
+                            {"user_id": admin.get("id"), "status": "open"},
+                            {"_id": 0, "id": 1}, session=tx_session)
+                        if not _open_sess:
+                            _open_sess = await db.daily_sessions.find_one(
+                                {"user_name": admin.get("name"), "status": "open"},
+                                {"_id": 0, "id": 1}, session=tx_session)
+                        if _open_sess:
+                            purchase_doc["session_id"] = _open_sess["id"]
                         wid = purchase.get("warehouse_id") or ""
                         if wid and (not isinstance(wid, str) or len(wid) > 120):
                             # P631-005: a dict warehouse_id ({"$ne": ""}) matched an

@@ -1,3 +1,4 @@
+# p652: مسار شهري — غير مفعّل لهذا المستأجر (payroll_mode=daily). للتفعيل: غيّر payroll_mode في restaurant_settings.
 """
 Employee Routes - Extracted from server.py
 CRUD, accounts, salary reports, attendance, advances, alerts

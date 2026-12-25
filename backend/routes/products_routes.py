@@ -247,7 +247,8 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
             "family_name": family_name,
             "brand_id": p.brand_id or "",  # p217
             "brand_name": brand_name,
-            "use_average_price": p.use_average_price or False,
+            "use_average_price": p.use_average_price if p.use_average_price is not None else True,  # p650/F3: افتراضي متوسط مرجح
+            "avg_cost": 0,  # p650/F3: متوسط التكلفة المرجح (يُحدَّث عند كل شراء وارد)
             "unit_of_measure": p.unit_of_measure or "U",
             "storage_location": p.storage_location or "",
             "qty_per_package": p.qty_per_package or 1,
