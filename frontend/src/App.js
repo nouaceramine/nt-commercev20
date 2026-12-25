@@ -10,7 +10,7 @@ import { ThemeProvider } from "./contexts/ThemeContext";
 import { DateFormatProvider } from "./contexts/DateFormatContext";
 import { FeatureFlagProvider } from "./contexts/FeatureFlagContext";
 import ErrorBoundary from "./components/ErrorBoundary";
-import { defaultMenuSections } from "./config/sidebarMenu";
+import { getCashierHomePath, isCashierPathAllowed } from "./config/cashierAccess";
 import FeatureDisabledPage from "./components/FeatureDisabledPage";
 const AccessDeniedPage = lazy(() => import("./pages/AccessDeniedPage"));  // p273
 
@@ -22,11 +22,6 @@ import { initErrorLogger, attachAxiosLogger } from './utils/errorLogger';
 import apiClient from './lib/apiClient';
 initErrorLogger();
 attachAxiosLogger(apiClient);
-
-// Derive cashier-allowed paths from sidebarMenu.js (single source of truth via minRole)
-const CASHIER_ALLOWED_PATHS = defaultMenuSections.flatMap(section =>
-  section.items.filter(item => item.minRole === 'cashier').map(item => item.path)
-);
 
 // Pages
 const DashboardPage = lazy(() => import("./pages/DashboardPage"));  // p273
@@ -268,7 +263,7 @@ const ProtectedRoute = ({ children, adminOnly = false, tenantOnly = false, super
   // Cashier role: show the Access Denied page for any blocked path
   if (isCashier) {
     const path = window.location.pathname;
-    const allowed = CASHIER_ALLOWED_PATHS.some(p => p === '/pos' ? path === '/pos' || path.startsWith('/pos/') : path.startsWith(p));
+    const allowed = isCashierPathAllowed(path, _user);
     if (!allowed || cashierBlocked) {
       return <AccessDeniedPage />;
     }
@@ -334,7 +329,7 @@ const CustomDomainStore = () => {
 };
 
 const HomeRouter = () => {
-  const { isAuthenticated, loading, isSuperAdmin, isAgent, isCook } = useAuth();
+  const { isAuthenticated, loading, isSuperAdmin, isAgent, isCook, isCashier, user } = useAuth();
 
   if (loading) {
     return (
@@ -350,7 +345,8 @@ const HomeRouter = () => {
   if (isSuperAdmin) return <Navigate to="/saas-admin" replace />;
   if (isAgent) return <Navigate to="/agent/dashboard" replace />;
   if (isCook) return <Navigate to="/kitchen" replace />;
-  // Authenticated tenant/cashier/admin → real dashboard
+  if (isCashier) return <Navigate to={getCashierHomePath(user)} replace />;
+  // Authenticated tenant/admin → real dashboard
   return (
     <ProtectedRoute>
       <DashboardPage />
@@ -363,7 +359,7 @@ const HomeRouter = () => {
 // Previously this path did not exist, so post-login redirects to /dashboard
 // fell into the catch-all "*" route and bounced users back to "/".
 const DashboardRouter = () => {
-  const { isAuthenticated, loading, isSuperAdmin, isAgent, isCook, isTenant: _isTenant } = useAuth();
+  const { isAuthenticated, loading, isSuperAdmin, isAgent, isCook, isCashier, user, isTenant: _isTenant } = useAuth();
 
   if (loading) {
     return (
@@ -379,8 +375,9 @@ const DashboardRouter = () => {
   if (isSuperAdmin) return <Navigate to="/saas-admin" replace />;
   if (isAgent) return <Navigate to="/agent/dashboard" replace />;
   if (isCook) return <Navigate to="/kitchen" replace />;
+  if (isCashier) return <Navigate to={getCashierHomePath(user)} replace />;
   // p160: tenants also land on the unified dashboard (no separate /tenant/dashboard)
-  // admin / cashier / demo / tenant → main dashboard
+  // admin / demo / tenant → main dashboard
   return (
     <ProtectedRoute>
       <DashboardPage />

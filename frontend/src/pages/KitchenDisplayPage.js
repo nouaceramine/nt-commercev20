@@ -38,14 +38,14 @@ const elapsedMin = (iso) => {
 };
 export default function KitchenDisplayPage() {
   const { isCook, logout, user } = useAuth();  // p597
-  // p602: خريطة أسماء المنتجات بالعربية — /products ثم المنيو العمومي احتياطًا (الطباخ بلا صلاحية منتجات)
+  // p602+p656: المسار المقسّم متاح للكاشير والطباخ؛ المنيو العمومي احتياط عند التعذر
   const [prodMap, setProdMap] = useState({});
   useEffect(() => {
     let dead = false;
     (async () => {
       let list = [];
       try {
-        const r = await apiClient.get('/products?limit=1000');
+        const r = await apiClient.get('/products/paginated?page=1&page_size=1000');
         list = (r.data && r.data.items) || r.data || [];
       } catch (_e) {
         try {
@@ -62,7 +62,7 @@ export default function KitchenDisplayPage() {
       setProdMap(m);
     })();
     return () => { dead = true; };
-  }, []);
+  }, [user?.tenant_id]);
   const kn = (it) => prodMap[it.product_id] || it.product_name || '';  // p602
   const km = (m) => (m.product_id && prodMap[m.product_id]) || m.option || '';  // p602
   const kr = (r) => (r.product_id && prodMap[r.product_id]) || r.name_ar || r.name || '';  // p621: «بدون»

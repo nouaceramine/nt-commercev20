@@ -88,7 +88,7 @@ import {
   CalendarCheck, ShieldCheck, Fingerprint, Printer } from 'lucide-react';
 import { UnifiedSearch } from './UnifiedSearch';
 import { GlobalSearchModal } from './GlobalSearchModal';
-import { defaultMenuSections } from '../config/sidebarMenu';
+import { getCashierAllowedPaths, isAdminOnlyNavPath } from '../config/cashierAccess';
 import { mergeSidebarSections } from './sidebarOrder';
 
 // Helper function to determine AI context based on current page
@@ -856,18 +856,8 @@ export const Layout = ({ children }) => {
     },
   ];
 
-  // Derive cashier-allowed paths from sidebarMenu.js (single source of truth via minRole)
-  const CASHIER_ALLOWED_PATHS = new Set(
-    defaultMenuSections.flatMap(section =>
-      section.items
-        .filter(item => item.minRole === 'cashier')
-        .map(item => item.path)
-    )
-  );
-  // p583: restaurant-sector cashiers work on the restaurant POS screens
-  if (isRestoSector) {
-    ['/restaurant-pos', '/tables', '/kitchen', '/waiter', '/delivery'].forEach(p => CASHIER_ALLOWED_PATHS.add(p));
-  }
+  // The exact same sector-aware list is enforced by ProtectedRoute.
+  const CASHIER_ALLOWED_PATHS = new Set(getCashierAllowedPaths(user));
 
   // Filter sections based on feature flags.
   // Supports three levels of filtering:
@@ -883,6 +873,8 @@ export const Layout = ({ children }) => {
       })
       .map(section => {
         const filteredItems = section.items.filter(item => {
+          // Keep link visibility aligned with ProtectedRoute adminOnly.
+          if (isAdminOnlyNavPath(item.path) && !isAdmin) return false;
           // minRole guard: hide super-admin-only items from tenants/agents/cashiers
           // (allow when super-admin is impersonating a tenant)
           if (item.minRole === 'super_admin' && !isEffectiveSuperAdmin) return false;
@@ -1381,8 +1373,10 @@ export const Layout = ({ children }) => {
         </main>
       </div>
 
-      {/* p276: mobile bottom navigation */}
-      <MobileBottomBar language={language} isCashier={isCashier} posPath={posPath} onMore={() => setSidebarOpen(true)} />
+      {/* p276+p656: tenant shortcuts only; platform admins use the SaaS drawer */}
+      {!isSuperAdmin && (
+        <MobileBottomBar language={language} isCashier={isCashier} posPath={posPath} onMore={() => setSidebarOpen(true)} />
+      )}
 
       {/* Global Search Modal (Ctrl+K) */}
       <GlobalSearchModal
