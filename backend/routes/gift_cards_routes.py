@@ -175,7 +175,7 @@ def create_gift_cards_routes(db, get_current_user, get_tenant_admin, require_ten
         rows = await db.gift_cards.aggregate([
             {"$group": {"_id": "$status", "n": {"$sum": 1},
                         "balance": {"$sum": "$balance"}, "issued": {"$sum": "$initial_balance"}}},
-        ]).to_list(None)
+        ]).to_list(10000)
         # P586-007: one legacy NaN balance poisons the whole group sum —
         # clamp the aggregate (reads 0, never NaN -> strict-JSON 500)
         by_status = {r["_id"]: {"count": r["n"], "balance": round(finite_or_zero(r["balance"]), 2),

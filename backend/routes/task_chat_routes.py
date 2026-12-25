@@ -219,7 +219,7 @@ def create_chat_routes(db, get_current_user) -> dict:
         if others:  # p550: rooms may only contain real active users of THIS tenant
             valid = await db.users.find(
                 {"id": {"$in": others}, "is_active": {"$ne": False}}, {"_id": 0, "id": 1}
-            ).to_list(None)
+            ).to_list(5000)
             valid_ids = {u.get("id") for u in valid}
             if any(m not in valid_ids for m in others):
                 raise HTTPException(status_code=400, detail="عضو الغرفة غير موجود")

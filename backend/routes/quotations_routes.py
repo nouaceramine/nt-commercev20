@@ -186,7 +186,7 @@ def create_quotations_routes(db, get_current_user, get_tenant_admin, require_ten
         await _sweep_expired()
         rows = await db.quotations.aggregate([
             {"$group": {"_id": "$status", "n": {"$sum": 1}, "amount": {"$sum": "$total"}}},
-        ]).to_list(None)
+        ]).to_list(10000)
         # P586-007: one legacy NaN total poisons the whole status-group sum —
         # clamp the aggregate (the poisoned group reads 0, never NaN -> 500)
         by_status = {r["_id"]: {"count": r["n"], "amount": round(finite_or_zero(r["amount"]), 2)} for r in rows}

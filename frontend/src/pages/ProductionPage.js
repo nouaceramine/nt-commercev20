@@ -221,7 +221,7 @@ const ProductionPage = () => {
       await apiClient.post('/production/recipes', {
         product_id: pr.data.id, name: cName.trim(), output_qty: 1, components: comps,
       });
-      toast.success(isAr ? 'أُنشئت وجبة Combo' : 'Combo cree');
+      toast.success(isRestaurant ? (isAr ? 'أُنشئت وجبة Combo' : 'Combo créé') : (isAr ? 'تم إنشاء حزمة الإنتاج' : 'Lot créé'));
       setShowComboDialog(false);
       setCName(''); setCPrice('');
       setCItems([{ product_id: '', quantity: '1' }, { product_id: '', quantity: '1' }]);
@@ -318,14 +318,14 @@ const ProductionPage = () => {
         <div className="flex items-center justify-between">
           <h1 className="text-xl font-bold flex items-center gap-2"><Factory className="h-5 w-5" />{isAr ? 'الإنتاج' : 'Production'}</h1>
           <Button onClick={openCreate} className="gap-1" data-testid="recipe-create-btn"><Plus className="h-4 w-4" />{isAr ? 'وصفة جديدة' : 'Nouvelle recette'}</Button>
-          <Button onClick={() => setShowComboDialog(true)} variant="outline" className="gap-1" data-testid="combo-create-btn"><Plus className="h-4 w-4" />{isAr ? 'وجبة Combo' : 'Combo'}</Button>
+          <Button onClick={() => setShowComboDialog(true)} variant="outline" className="gap-1" data-testid="combo-create-btn"><Plus className="h-4 w-4" />{isRestaurant ? (isAr ? 'وجبة Combo' : 'Combo') : (isAr ? 'حزمة إنتاج' : 'Lot/Pack')}</Button>
         </div>
 
         <Tabs defaultValue="recipes">
           <TabsList>
             <TabsTrigger value="recipes">{isAr ? 'الوصفات' : 'Recettes'}</TabsTrigger>
             <TabsTrigger value="orders">{isAr ? 'أوامر الإنتاج' : 'Ordres'}</TabsTrigger>
-            <TabsTrigger value="foodcost" data-testid="foodcost-tab-trigger">{isAr ? 'تكلفة الطعام' : 'Food Cost'}</TabsTrigger>
+            <TabsTrigger value="foodcost" data-testid="foodcost-tab-trigger">{isRestaurant ? (isAr ? 'تكلفة الطعام' : 'Food Cost') : (isAr ? 'تكلفة الإنتاج' : 'Coût production')}</TabsTrigger>
             <TabsTrigger value="forecast" data-testid="forecast-tab-trigger">{isAr ? 'توقع الطلب' : 'Prevision'}</TabsTrigger>
           <TabsTrigger value="menueng" data-testid="menueng-tab-trigger">{isRestaurant ? (isAr ? 'هندسة القائمة' : 'Menu Engineering') : (isAr ? 'تحليل الربحية' : 'Rentabilité')}</TabsTrigger>
           </TabsList>
@@ -745,7 +745,7 @@ const ProductionPage = () => {
                   </p>
                 )}
               </div>
-              <Button onClick={saveCombo} className="w-full" disabled={cSaving} data-testid="combo-save-btn">{isAr ? 'إنشاء الوجبة' : 'Creer le combo'}</Button>
+              <Button onClick={saveCombo} className="w-full" disabled={cSaving} data-testid="combo-save-btn">{isRestaurant ? (isAr ? 'إنشاء الوجبة' : 'Créer le combo') : (isAr ? 'إنشاء الحزمة' : 'Créer le lot')}</Button>
             </div>
           </DialogContent>
         </Dialog>

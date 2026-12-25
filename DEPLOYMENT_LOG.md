@@ -8858,3 +8858,12 @@ short_id للمستأجر الناشر). يُسحب مرة واحدة عند أ�
 - **النشر:** backup `/opt/ntcommerce/backups/p654_pre_20261224_220739`؛ نسخ 11 ملفًا فقط دون الملفات المتزامنة الأخرى؛ بناء ونشر `main.d8b18ad7.js` و`main.ee00b620.css` بلا حذف الحزم القديمة؛ restart وhealth=200 محليًا وعامًا. بصمات المصدر داخل الحاوية وبصمات build/webroot متطابقة. السويت الإنتاجي الآمن 169/169.
 - **مطابقة GostoFood بعد النشر، قراءة فقط:** 74,710 دج / 144 بيعًا نشطًا في journal وstats وsales-stats وadvanced وanalytics وdaily-full وsmart-preview وdaily-ops وZ-report وfamily-sales والرسم البياني؛ Z-report يحفظ 144 طلبًا نشطًا و6 ملغاة. لم تُنشأ أو تُعدّل أو تُلغَ طلبات حقيقية.
 - **الأدلة والتنظيف:** `/mnt/agents/output/p654_work/`؛ TEST-P654 tenants=0 وidentity=0 وdirectory=0 وdatabase=0. الالتزام المصدر `68390fc`. المصفوفة 2899 ← **2909** (+3 سطوح +6 عيوب +AUDIT).
+
+## 2026-12-24 — Cleanup, Landing Previews, CSP & Stability (Options 1/3/4)
+- **Backup:** `/opt/ntcommerce/backups/cleanup_20261224/mongo` + `/opt/ntcommerce/backups/audit_step34_20261224/`.
+- **Disk cleanup (freed ~35 GB; 80% -> 44%):** removed 7 ancient giant backups (`p479`–`p492`, `p583`), 3 oldest releases in `/var/www/ntcommerce-releases`, and `/var/www/ntcommerce-staging.old`; added dry-run helper `scripts/disk_retention.sh`.
+- **MongoDB cleanup:** closed `1,636` stale `impersonation_logs` (>24h active), removed 4 `TEST-P486-*` tenants and dropped their DBs + `tenant_ecomtest_2660f9`, cleared `TEST_منتج 1..3` from `platform_default_pos_shortcuts`, removed `0 DZD` `netflix` IPTV test item.
+- **Landing previews & CSP:** generated 4 crisp Cairo-font Arabic PNG previews (`dashboard.png`, `pos.png`, `ecom.png`, `cards.png`) via Playwright Chromium into `frontend/public/landing/` and `/var/www/ntcommerce/landing/`; allowed `https://static.cloudflareinsights.com` in Nginx CSP snippet.
+- **Code fixes:** adapted remaining 4 restaurant strings in `ProductionPage.js` for non-restaurant tenants; capped unbounded `.to_list(None)` in `quotations_routes.py`, `task_chat_routes.py`, `gift_cards_routes.py`.
+- **Staging note:** `/opt/ntcommerce-staging` left untouched (93 dirty uncommitted files detected); requires manual review before git sync.
+- **Verification:** `ruff` clean, `pytest` 45/45 passed, build `0` `.map` files, all 4 `/landing/*.png` return `200 image/png`.
