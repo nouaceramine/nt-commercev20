@@ -204,6 +204,10 @@ async def _create_sale_impl(db, s, user: dict, _tx) -> dict:
                 detail=f"مخزون غير كافٍ للمنتج '{pname}': المتاح {product.get('quantity', 0)} والمطلوب {qty}",
             )
         _claimed.append((pid, qty))
+        # p654/F1: دفتر حركات المخزون — خصم بيع داخل نفس المعاملة
+        from services.stock_ledger import record_movement as _rec_mv
+        await _rec_mv(db, product_id=pid, change=-qty, source="sale",
+                      reference_id=sale_id, created_by=None, session=_tx)
 
     # p503/M9: a warehouse-tagged sale (van sales load a van location, then the
     # agent sells from it through the POS) must ALSO move the per-location
@@ -361,6 +365,11 @@ async def _create_sale_impl(db, s, user: dict, _tx) -> dict:
                 {"$inc": {"quantity": -cons_qty}},
                 session=_tx,
             )
+            # p654/F1: دفتر حركات المخزون — استهلاك مكوّن وصفة
+            from services.stock_ledger import record_movement as _rec_mv
+            await _rec_mv(db, product_id=comp["product_id"], change=-cons_qty,
+                          source="sale", reference_id=sale_id,
+                          unit_cost=comp.get("cost"), session=_tx)
             consumption.append({"product_id": comp["product_id"], "quantity": cons_qty})
         if consumption:
             _consumption_by_idx[_idx] = consumption
@@ -698,6 +707,7 @@ async def _delete_sale_impl(db, sale_id: str, reason: str, user: dict, _tx) -> N
             status_code=409,
             detail="فاتورة تقسيط بأقساط غير مسددة — سوّ الأقساط أو أرجع الفاتورة أولاً")
     now = datetime.now(timezone.utc).isoformat()
+    from services.stock_ledger import record_movement as _rec_mv  # p654/F1
     for item in sale.get("items", []):
         # p508: non-stockable lines were never claimed at sale time — the old
         # unconditional restore INFLATED their stock on every delete
@@ -706,9 +716,17 @@ async def _delete_sale_impl(db, sale_id: str, reason: str, user: dict, _tx) -> N
                                              {"_id": 0, "id": 1, "is_non_stockable": 1}, session=_tx)
             if _pd and not _pd.get("is_non_stockable"):
                 await db.products.update_one({"id": item["product_id"]}, {"$inc": {"quantity": item["quantity"]}}, session=_tx)
+                # p654/F1: دفتر حركات — استرجاع منتج عند حذف الفاتورة
+                await _rec_mv(db, product_id=item["product_id"],
+                              change=item["quantity"], source="return",
+                              reference_id=sale_id, note="حذف فاتورة", session=_tx)
         for _cons in (item.get("recipe_consumption") or []):  # p303: restore consumed ingredients
             if _cons.get("product_id") and _cons.get("quantity"):
                 await db.products.update_one({"id": _cons["product_id"]}, {"$inc": {"quantity": _cons["quantity"]}}, session=_tx)
+                # p654/F1: دفتر حركات — استرجاع مكوّن عند حذف الفاتورة
+                await _rec_mv(db, product_id=_cons["product_id"],
+                              change=_cons["quantity"], source="return",
+                              reference_id=sale_id, note="حذف فاتورة", session=_tx)
         _v = item.get("variant") or {}  # p184
         if _v.get("color") or _v.get("size"):
             await db.products.update_one(
@@ -855,6 +873,11 @@ async def _return_sale_impl(db, sale_id: str, user: dict, _tx, reason: str = "")
                                              {"_id": 0, "id": 1, "is_non_stockable": 1}, session=_tx)
             if _pd and not _pd.get("is_non_stockable"):
                 await db.products.update_one({"id": item["product_id"]}, {"$inc": {"quantity": item["quantity"]}}, session=_tx)
+                # p654/F1: دفتر حركات — استرجاع منتج عند الإرجاع
+                from services.stock_ledger import record_movement as _rec_mv
+                await _rec_mv(db, product_id=item["product_id"],
+                              change=item["quantity"], source="return",
+                              reference_id=sale_id, note="إرجاع فاتورة", session=_tx)
         if _ret_wh and item.get("product_id") and item.get("quantity"):
             _p = await db.products.find_one({"id": item["product_id"]},
                                             {"_id": 0, "is_non_stockable": 1}, session=_tx)
@@ -867,6 +890,11 @@ async def _return_sale_impl(db, sale_id: str, user: dict, _tx, reason: str = "")
         for _cons in (item.get("recipe_consumption") or []):  # p303: restore consumed ingredients
             if _cons.get("product_id") and _cons.get("quantity"):
                 await db.products.update_one({"id": _cons["product_id"]}, {"$inc": {"quantity": _cons["quantity"]}}, session=_tx)
+                # p654/F1: دفتر حركات — استرجاع مكوّن عند الإرجاع
+                from services.stock_ledger import record_movement as _rec_mv
+                await _rec_mv(db, product_id=_cons["product_id"],
+                              change=_cons["quantity"], source="return",
+                              reference_id=sale_id, note="إرجاع فاتورة", session=_tx)
         _v = item.get("variant") or {}  # p184
         if _v.get("color") or _v.get("size"):
             await db.products.update_one(

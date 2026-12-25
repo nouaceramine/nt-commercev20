@@ -441,6 +441,13 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
                                     session=_tx, initialize_from_product=True,
                                     allow_negative=True)
                         await db.waste_log.insert_one(dict(doc), session=_tx)
+                        # p654/F1: دفتر حركات المخزون — حركة هالك داخل نفس المعاملة
+                        from services.stock_ledger import record_movement as _rec_mv
+                        await _rec_mv(
+                            db, product_id=data.product_id,
+                            change=-data.quantity, source="waste",
+                            reference_id=wid, unit_cost=unit_cost,
+                            created_by=doc["created_by"], session=_tx)
                 break
             except HTTPException:
                 raise
@@ -477,6 +484,7 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
         if not p:
             raise HTTPException(status_code=404, detail="المنتج غير موجود")
         now = datetime.now(timezone.utc).isoformat()
+        smid = "sml_" + uuid.uuid4().hex[:12]  # p654: يُولَّد مبكرًا لختم حركات الدفتر
         recipe = await db.recipes.find_one(
             {"product_id": data.product_id}, {"_id": 0})
         consumption = []
@@ -499,6 +507,13 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
                 await db.products.update_one(
                     {"id": cons["product_id"]},
                     {"$inc": {"quantity": -cons["quantity"]}})
+                # p654/F1: دفتر حركات المخزون — استهلاك وجبة الموظف
+                from services.stock_ledger import record_movement as _rec_mv
+                await _rec_mv(
+                    db, product_id=cons["product_id"],
+                    change=-cons["quantity"], source="staff_meal",
+                    reference_id=smid, unit_cost=cons.get("cost"),
+                    created_by=admin.get("name") or admin.get("email"))
         else:
             unit_cost = _stored_finite_or_409(
                 p.get("purchase_price", 0), "تكلفة المنتج")
@@ -508,12 +523,18 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
                 await db.products.update_one(
                     {"id": data.product_id},
                     {"$inc": {"quantity": -data.quantity}})
+                # p654/F1: دفتر حركات المخزون
+                from services.stock_ledger import record_movement as _rec_mv
+                await _rec_mv(
+                    db, product_id=data.product_id,
+                    change=-data.quantity, source="staff_meal",
+                    reference_id=smid, unit_cost=unit_cost,
+                    created_by=admin.get("name") or admin.get("email"))
         total_cost = round(unit_cost * data.quantity, 2)
         if not math.isfinite(total_cost):  # P604: fail closed
             raise HTTPException(
                 status_code=409,
                 detail="تكلفة وجبة الموظف تجاوزت النطاق المنتهي — راجع سعر المنتج")
-        smid = "sml_" + uuid.uuid4().hex[:12]
         doc = {
             "id": smid,
             "product_id": data.product_id,

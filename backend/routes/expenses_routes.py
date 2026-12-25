@@ -125,9 +125,26 @@ def create_expenses_routes(
         category: Optional[str] = None,
         user: dict = Depends(require_permission("expenses.view")),
     ):
+        # p656/F5: استحقاق كسول خلف علم قابل للتراجع — معطّل افتراضيًا.
+        # للتفعيل: settings.general.auto_accrue_expenses = true
+        try:
+            _s = await db.settings.find_one(
+                {"id": "general"}, {"_id": 0, "auto_accrue_expenses": 1})
+            if (_s or {}).get("auto_accrue_expenses"):
+                from services.expense_accrual import accrue_due
+                await accrue_due(db, tenant_id=user.get("tenant_id"))
+        except Exception:
+            pass  # فشل الاستحقاق لا يحجب قائمة المصروفات
         query = {"category": category} if category else {}
         items = await db.expenses.find(query, {"_id": 0}).sort("date", -1).to_list(1000)
         return _sft(items)  # p582-003: a poisoned legacy doc must not blind the list
+
+    @router.post("/accrue-due")
+    async def accrue_due_now(user: dict = Depends(require_permission("expenses.edit"))):
+        """p656/F5: تشغيل الاستحقاق يدويًا — ينشئ المصروفات المستحقة للقوالب
+        المتكررة (idempotent لكل دورة) ويرجع ملخصًا."""
+        from services.expense_accrual import accrue_due
+        return await accrue_due(db, tenant_id=user.get("tenant_id"))
 
     @router.get("/paginated")
     async def get_expenses_paginated(
@@ -321,7 +338,8 @@ def create_expenses_routes(
         data["id"] = str(uuid.uuid4())
         data["created_at"] = datetime.now(timezone.utc).isoformat()
         data["created_by"] = user["id"]
-        # p649/F4: ختم الحصة المفتوحة — المصروف النقدي يُخصم من متوقع الصندوق
+        # p649/F4: ربط المصروف بالحصة المفتوحة لصاحبه كي يُخصم من متوقع صندوقها
+        # عند الغلق (لا يكسر التوافق — حقل إضافي فقط).
         if not data.get("session_id"):
             _open_sess = await db.daily_sessions.find_one(
                 {"user_id": user["id"], "status": "open"}, {"_id": 0, "id": 1})

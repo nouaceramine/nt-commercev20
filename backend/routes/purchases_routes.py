@@ -250,6 +250,12 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
                 # aggregation over purchases (O(purchases) every list call).
                 updates.setdefault("$set", {})["last_purchase_date"] = now
             await db.products.update_one({"id": pid}, updates, session=session)
+            # p654/F1: دفتر حركات المخزون — حركة شراء داخل نفس المعاملة
+            from services.stock_ledger import record_movement as _rec_mv
+            await _rec_mv(
+                db, product_id=pid, change=sign * qty, source="purchase",
+                reference_id=ref or None, unit_cost=new_pp,
+                created_by=admin_name or None, session=session)
             if warehouse_id:
                 from services.warehouse_stock import adjust_warehouse_stock
                 await adjust_warehouse_stock(
