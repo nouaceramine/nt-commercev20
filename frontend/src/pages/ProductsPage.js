@@ -137,6 +137,9 @@ export default function ProductsPage() {
   const [modelFilter, setModelFilter] = useState(searchParams.get('model') || '');
   const [familyFilter, setFamilyFilter] = useState(searchParams.get('family') || '');
   const [kindFilter, setKindFilter] = useState('');  // p598: نهائي / مكوّن
+  // p665/F10-UI: تنبيهات المخزون (نفاد/انخفاض) من المسار الخلفي p658
+  const [stockAlertFilter, setStockAlertFilter] = useState('');  // '' | 'out' | 'low'
+  const [stockAlert, setStockAlert] = useState(null);
   const [recipeIds, setRecipeIds] = useState(() => new Set());
   const [families, setFamilies] = useState([]);
   const [viewMode, setViewMode] = useState(localStorage.getItem('productsViewMode') || 'grid'); // grid, list, compact
@@ -285,8 +288,25 @@ export default function ProductsPage() {
     return sortOrder === 'asc' ? comparison : -comparison;
   });
 
+  useEffect(() => {
+    // p665/F10-UI: جلب ملخص التنبيهات مرة واحدة لأزرار الترشيح
+    apiClient.get('/products/alerts/low-stock-summary', { params: { limit: 1000 } })
+      .then(res => setStockAlert(res.data))
+      .catch(() => setStockAlert(null));
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
   const fetchProducts = async () => {
     setLoading(true);
+    // p665/F10-UI: مرشح التنبيهات يتجاوز الترقيم — القائمة جاهزة من الخادم
+    if (stockAlertFilter && stockAlert) {
+      const _list = stockAlertFilter === 'out'
+        ? (stockAlert.out_of_stock || [])
+        : (stockAlert.low || []);
+      setProducts(_list);
+      setTotalItems(_list.length);
+      setLoading(false);
+      return;
+    }
     try {
       const params = new URLSearchParams();
       if (searchQuery) params.set('search', searchQuery);
@@ -321,7 +341,7 @@ export default function ProductsPage() {
 
   useEffect(() => {
     fetchProducts();
-  }, [searchQuery, modelFilter, familyFilter, kindFilter, currentPage, itemsPerPage]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [searchQuery, modelFilter, familyFilter, kindFilter, stockAlertFilter, stockAlert, currentPage, itemsPerPage]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     fetchStoreProducts();
@@ -369,6 +389,7 @@ export default function ProductsPage() {
     setModelFilter('');
     setFamilyFilter('');
     setKindFilter('');
+    setStockAlertFilter('');  // p665/F10-UI
     setCurrentPage(1);
     setSearchParams({});
   };
@@ -766,7 +787,30 @@ export default function ProductsPage() {
                   <SelectItem value="ingredient">{language === 'ar' ? 'مكوّن وصفات (لا يُباع)' : 'Ingredient'}</SelectItem>
                 </SelectContent>
               </Select>
-              {(searchQuery || modelFilter || familyFilter || kindFilter) && (
+              {/* p665/F10-UI: أزرار تنبيهات المخزون */}
+              {stockAlert && (stockAlert.out_of_stock_count > 0 || stockAlert.low_count > 0) && (
+                <div className="flex gap-2" data-testid="stock-alert-filters">
+                  <Button
+                    type="button"
+                    variant={stockAlertFilter === 'out' ? 'destructive' : 'outline'}
+                    className="gap-1 h-11"
+                    onClick={() => { setStockAlertFilter(f => f === 'out' ? '' : 'out'); setCurrentPage(1); }}
+                    data-testid="stock-out-filter-btn"
+                  >
+                    {language === 'ar' ? `نفد (${stockAlert.out_of_stock_count})` : `Rupture (${stockAlert.out_of_stock_count})`}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant={stockAlertFilter === 'low' ? 'default' : 'outline'}
+                    className="gap-1 h-11"
+                    onClick={() => { setStockAlertFilter(f => f === 'low' ? '' : 'low'); setCurrentPage(1); }}
+                    data-testid="stock-low-filter-btn"
+                  >
+                    {language === 'ar' ? `منخفض (${stockAlert.low_count})` : `Faible (${stockAlert.low_count})`}
+                  </Button>
+                </div>
+              )}
+              {(searchQuery || modelFilter || familyFilter || kindFilter || stockAlertFilter) && (
                 <Button
                   type="button"
                   variant="outline"

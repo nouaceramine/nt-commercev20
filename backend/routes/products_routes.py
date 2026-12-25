@@ -617,7 +617,11 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
                         "is_non_stockable": {"$ne": True}}},
             {"$project": {"_id": 0, "id": 1, "name_ar": 1, "name_en": 1,
                           "barcode": 1, "quantity": 1,
-                          "low_stock_threshold": 1}},
+                          "low_stock_threshold": 1,
+                          # p665/F10-UI: حقول عرض الشبكة في صفحة المنتجات
+                          "retail_price": 1, "purchase_price": 1,
+                          "family_name": 1, "family_name_ar": 1,
+                          "image_url": 1}},
             {"$limit": limit},
         ]
         docs = await db.products.aggregate(pipeline).to_list(limit)
