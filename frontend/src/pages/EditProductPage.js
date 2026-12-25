@@ -106,6 +106,9 @@ export default function EditProductPage() {
     unit_of_measure: 'U',
     storage_location: '',
     qty_per_package: '1',
+    purchase_unit: '',  // p661/F11
+    base_unit: '',  // p661/F11
+    conversion_factor: '1',  // p661/F11
     is_non_stockable: false,
     tax_rate: '0',
     internal_notes: '',
@@ -168,6 +171,9 @@ export default function EditProductPage() {
           unit_of_measure: p.unit_of_measure || 'U',
           storage_location: p.storage_location || '',
           qty_per_package: p.qty_per_package?.toString() || '1',
+          purchase_unit: p.purchase_unit || '',  // p661/F11
+          base_unit: p.base_unit || '',  // p661/F11
+          conversion_factor: p.conversion_factor?.toString() || '1',  // p661/F11
           is_non_stockable: p.is_non_stockable || false,
           tax_rate: p.tax_rate?.toString() || '0',
           internal_notes: p.internal_notes || '',
@@ -565,6 +571,9 @@ export default function EditProductPage() {
         unit_of_measure: formData.unit_of_measure,
         storage_location: formData.storage_location,
         qty_per_package: parseFloat(formData.qty_per_package) || 1,
+        purchase_unit: formData.purchase_unit || null,  // p661/F11
+        base_unit: formData.base_unit || null,  // p661/F11
+        conversion_factor: parseFloat(formData.conversion_factor) || null,  // p661/F11
         is_non_stockable: formData.is_non_stockable,
         tax_rate: parseFloat(formData.tax_rate) || 0,
         internal_notes: formData.internal_notes,
@@ -841,6 +850,22 @@ export default function EditProductPage() {
                           {UOM_OPTIONS.map(u => <SelectItem key={u} value={u}>{u}</SelectItem>)}
                         </SelectContent>
                       </Select>
+                    </div>
+                  </div>
+
+                  {/* p661/F11: وحدات الشراء والتحويل إلى الأساسية */}
+                  <div className="grid grid-cols-3 gap-3">
+                    <div className="space-y-1">
+                      <Label className="text-xs">{isAr ? 'وحدة الشراء' : "Unité d'achat"}</Label>
+                      <Input name="purchase_unit" value={formData.purchase_unit} onChange={handleChange} className="h-9" placeholder={isAr ? 'كرتون' : 'Carton'} />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs">{isAr ? 'الوحدة الأساسية' : 'Unité de base'}</Label>
+                      <Input name="base_unit" value={formData.base_unit} onChange={handleChange} className="h-9" placeholder={isAr ? 'علبة' : 'Pièce'} />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs">{isAr ? 'معامل التحويل' : 'Coefficient'}</Label>
+                      <Input name="conversion_factor" type="number" step="0.01" min="0.01" value={formData.conversion_factor} onChange={handleChange} className="h-9" />
                     </div>
                   </div>
 

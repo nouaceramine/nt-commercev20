@@ -13,3 +13,5 @@
 - **F14 (p663)**: POST /cash-boxes/deposit-safe — وجهة مقفلة safe، ذرية transfer نفسها، reference_type=safe_deposit.
 - **F13**: موجود أصلًا (M3 fixed_assets) — تحقق فقط، 6/6.
 - Tests: test_prod_c_f9_f15/f10/f11/f12/f14 (61) — الإجمالي 130/130 مع A+B+F13.
+- **F14-UI (p663)**: زر «إيداع في الخزنة» + حوار في CashManagementPage (staging-verified live).
+- **F11-UI (p661)**: حقول الوحدات في تبويب المخزون بنموذجَي المنتج (staging-verified live).

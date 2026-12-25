@@ -50,6 +50,9 @@ export default function CashManagementPage() {
   const [users, setUsers] = useState([]);
   const [addDialogOpen, setAddDialogOpen] = useState(false);
   const [newBox, setNewBox] = useState({ name: '', assigned_user_id: '', opening_balance: '' });
+  // p663/F14: إيداع صريح في الخزنة (الوجهة مقفلة في الخادم)
+  const [depositDialogOpen, setDepositDialogOpen] = useState(false);
+  const [depositData, setDepositData] = useState({ from_box: '', amount: '', note: '' });
 
   const fetchData = async () => {
     try {
@@ -86,6 +89,24 @@ export default function CashManagementPage() {
       fetchData();
     } catch (error) {
       toast.error(errText(error) ||  t.somethingWentWrong);
+    }
+  };
+
+  // p663/F14: إيداع في الخزنة — الوجهة مقفلة على safe في الخادم
+  const handleDepositSafe = async (e) => {
+    e.preventDefault();
+    try {
+      await apiClient.post(`/cash-boxes/deposit-safe`, {
+        from_box: depositData.from_box,
+        amount: parseFloat(depositData.amount),
+        note: depositData.note || undefined
+      });
+      toast.success(language === 'ar' ? 'تم الإيداع في الخزنة' : 'Dépôt effectué au coffre');
+      setDepositDialogOpen(false);
+      setDepositData({ from_box: '', amount: '', note: '' });
+      fetchData();
+    } catch (error) {
+      toast.error(errText(error) || t.somethingWentWrong);
     }
   };
 
@@ -185,6 +206,10 @@ export default function CashManagementPage() {
             <Button onClick={() => setTransferDialogOpen(true)} className="gap-2" data-testid="transfer-btn">
               <ArrowRightLeft className="h-5 w-5" />
               {t.transferFunds}
+            </Button>
+            <Button variant="outline" onClick={() => setDepositDialogOpen(true)} className="gap-2" data-testid="deposit-safe-btn">
+              <PiggyBank className="h-5 w-5" />
+              {language === 'ar' ? 'إيداع في الخزنة' : 'Dépôt au coffre'}
             </Button>
           </div>
         </div>
@@ -386,6 +411,61 @@ export default function CashManagementPage() {
                   {t.cancel}
                 </Button>
                 <Button type="submit" data-testid="confirm-transfer-btn">{t.transfer}</Button>
+              </div>
+            </form>
+          </DialogContent>
+        </Dialog>
+
+        {/* p663/F14: Safe Deposit Dialog — وجهة مقفلة على الخزنة */}
+        <Dialog open={depositDialogOpen} onOpenChange={setDepositDialogOpen}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>{language === 'ar' ? 'إيداع في الخزنة' : 'Dépôt au coffre'}</DialogTitle>
+            </DialogHeader>
+            <form onSubmit={handleDepositSafe} className="space-y-4">
+              <div className="space-y-2">
+                <Label>{t.fromBox}</Label>
+                <Select value={depositData.from_box} onValueChange={(v) => setDepositData({ ...depositData, from_box: v })}>
+                  <SelectTrigger data-testid="deposit-from-box-select">
+                    <SelectValue placeholder={t.selectCustomer} />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {cashBoxes.filter(b => b.id !== 'safe').map(box => (
+                      <SelectItem key={box.id} value={box.id}>
+                        {language === 'fr' ? (box.name_fr || box.name) : box.name} ({box.balance.toFixed(2)} {t.currency})
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-2">
+                <Label>{t.amount}</Label>
+                <Input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={depositData.amount}
+                  onChange={(e) => setDepositData({ ...depositData, amount: e.target.value })}
+                  required
+                  data-testid="deposit-amount-input"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label>{language === 'ar' ? 'ملاحظة (اختياري)' : 'Note (optionnel)'}</Label>
+                <Input
+                  value={depositData.note}
+                  maxLength={300}
+                  onChange={(e) => setDepositData({ ...depositData, note: e.target.value })}
+                  data-testid="deposit-note-input"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-4">
+                <Button type="button" variant="outline" onClick={() => setDepositDialogOpen(false)}>
+                  {t.cancel}
+                </Button>
+                <Button type="submit" data-testid="confirm-deposit-btn">
+                  {language === 'ar' ? 'إيداع' : 'Déposer'}
+                </Button>
               </div>
             </form>
           </DialogContent>
