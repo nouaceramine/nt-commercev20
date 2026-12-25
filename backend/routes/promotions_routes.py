@@ -47,7 +47,7 @@ def _sanitize_promo_numbers(doc: dict) -> dict:
 
 def create_promotions_routes(db, require_tenant, get_tenant_admin):
     repo = BaseRepository(lambda: db["promotions"])  # lazy: resolve per-request (tenant-aware)
-    router = APIRouter(prefix="/promotions", tags=["Promotions"])
+    router = APIRouter(prefix="/promotions", tags=["Promotions"], deprecated=True)
 
     async def _assert_code_available(code: str, exclude_id: str = ""):
         """p565: coupon codes are unique case-insensitively — the restaurant

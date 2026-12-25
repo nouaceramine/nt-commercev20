@@ -144,7 +144,7 @@ def create_printing_routes(db, get_current_user, get_tenant_admin) -> dict:
 
 
 def create_barcode_routes(db, get_current_user, get_tenant_admin) -> dict:
-    router = APIRouter(prefix="/barcodes", tags=["barcodes"])
+    router = APIRouter(prefix="/barcodes", tags=["barcodes"], deprecated=True)
 
     # ── Label Designs ──
     class LabelCreate(BaseModel):

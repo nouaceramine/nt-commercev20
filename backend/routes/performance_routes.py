@@ -9,7 +9,7 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/performance", tags=["Performance"])
+router = APIRouter(prefix="/performance", tags=["Performance"], deprecated=True)
 
 
 class PerformanceStats(BaseModel):

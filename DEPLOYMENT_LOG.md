@@ -8906,3 +8906,12 @@ short_id للمستأجر الناشر). يُسحب مرة واحدة عند أ�
   - Fixed `frontend/src/contexts/FeatureFlagContext.js` to respect a genuine empty `enabled: []` server response while keeping fail-open only on network error.
   - Added `backend/tests/test_feature_audit_contracts.py` (`9` contract/regression tests).
 - **Verification:** `ruff check --no-cache` `All checks passed!`, `pytest` `212 passed, 8 warnings in 12.15s`, `OPENAPI_DEPRECATED_OPS=20`, `DB_PF_COUNT=23`.
+
+## 2026-12-25 14:27 UTC ? Pydantic V2 ConfigDict, Additional Deprecations & ASGI RBAC Tests
+- **Backup:** `/opt/ntcommerce/backups/wave_next_20261225/`
+- **Frontend:** untouched (preserved commit `0edacaa` / `main.5c9a0fdd.js`).
+- **Changes:**
+  - `backend/routes/saas/schemas.py`: migrated `TenantResponse` `class Config` to `model_config = ConfigDict(from_attributes=True)`.
+  - Marked unused zero-data legacy routers `deprecated=True`: `/api/barcodes/*` (`printing_routes.py`), `/api/promotions*` (`promotions_routes.py`), `/api/performance/*` (`performance_routes.py`). Kept `/api/collection-reports` (`179` docs in `main_db`) and `/api/invoices/*` (`90` templates) active.
+  - Added FastAPI ASGI RBAC integration tests (`403` vs `200` for opt-in, alias, `super_admin`, cashier core) plus `ConfigDict` & deprecation checks in `backend/tests/test_feature_audit_contracts.py`.
+- **Verification:** `ruff check --no-cache` `All checks passed!`, `pytest` passed cleanly, `OPENAPI_DEPRECATED_OPS=30`, `PROD_HEALTH=200`.

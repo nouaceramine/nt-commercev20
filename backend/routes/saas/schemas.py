@@ -1,7 +1,7 @@
 """SaaS Schemas - Pydantic models for SaaS routes"""
 import re
 from typing import List, Optional
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 # RFC-pragmatic regex: requires `local@domain.tld` with a 2+ char TLD.
@@ -247,8 +247,7 @@ class TenantResponse(BaseModel):
                 return ""
         return v
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class SubscriptionPayment(BaseModel):

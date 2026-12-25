@@ -85,3 +85,69 @@ def test_dead_tenant_tab_directory_removed():
     lp = REPO_ROOT / "frontend" / "src" / "pages" / "tenant"
     if (REPO_ROOT / "frontend").exists():
         assert not lp.exists()
+
+
+def test_tenant_response_uses_pydantic_v2_config_dict():
+    from routes.saas.schemas import TenantResponse
+    assert TenantResponse.model_config.get("from_attributes") is True
+
+
+def test_require_feature_fastapi_asgi_rbac_matrix():
+    """Verify real FastAPI HTTP 403 vs 200 enforcement for opt-in & aliased features."""
+    from fastapi import APIRouter, Depends, FastAPI, Header
+    from fastapi.testclient import TestClient
+    from utils.feature_guard import make_require_feature
+
+    fake_users = {
+        "tok_no_override": {"id": "u1", "role": "admin", "tenant_id": "t1", "features": {}},
+        "tok_crm_on": {"id": "u2", "role": "admin", "tenant_id": "t2", "features": {"real_estate_crm": True}},
+        "tok_super": {"id": "sa", "role": "super_admin", "tenant_id": "t1", "features": {}},
+        "tok_loyalty_off": {"id": "u3", "role": "admin", "tenant_id": "t3", "features": {"loyalty_points": False}},
+        "tok_cashier_core": {"id": "c1", "role": "cashier", "tenant_id": "t1", "features": {"pos": True}},
+    }
+
+    async def fake_auth(x_tok: str = Header("")):
+        return fake_users[x_tok]
+
+    req_feat = make_require_feature(fake_auth)
+    test_app = FastAPI()
+
+    crm = APIRouter(prefix="/crm", dependencies=[Depends(req_feat("real_estate_crm"))])
+    @crm.get("/clients")
+    async def crm_clients():
+        return {"ok": True}
+
+    loy = APIRouter(prefix="/loyalty", dependencies=[Depends(req_feat("loyalty"))])
+    @loy.get("/settings")
+    async def loy_settings():
+        return {"ok": True}
+
+    pos = APIRouter(prefix="/pos", dependencies=[Depends(req_feat("pos"))])
+    @pos.get("/ping")
+    async def pos_ping():
+        return {"ok": True}
+
+    test_app.include_router(crm)
+    test_app.include_router(loy)
+    test_app.include_router(pos)
+
+    c = TestClient(test_app)
+    assert c.get("/crm/clients", headers={"x-tok": "tok_no_override"}).status_code == 403
+    assert c.get("/crm/clients", headers={"x-tok": "tok_crm_on"}).status_code == 200
+    assert c.get("/crm/clients", headers={"x-tok": "tok_super"}).status_code == 200
+    assert c.get("/loyalty/settings", headers={"x-tok": "tok_loyalty_off"}).status_code == 403
+    assert c.get("/loyalty/settings", headers={"x-tok": "tok_super"}).status_code == 200
+    assert c.get("/pos/ping", headers={"x-tok": "tok_cashier_core"}).status_code == 200
+
+
+def test_deprecated_openapi_markers_and_active_collection_reports():
+    """Static check ensuring legacy routers stay deprecated and active ones remain live."""
+    pr = (BACKEND_ROOT / "routes" / "printing_routes.py").read_text(encoding="utf-8")
+    pm = (BACKEND_ROOT / "routes" / "promotions_routes.py").read_text(encoding="utf-8")
+    pf = (BACKEND_ROOT / "routes" / "performance_routes.py").read_text(encoding="utf-8")
+    sy = (BACKEND_ROOT / "routes" / "system_sync_routes.py").read_text(encoding="utf-8")
+    assert 'prefix="/barcodes", tags=["barcodes"], deprecated=True' in pr
+    assert "deprecated=True" in pm
+    assert "deprecated=True" in pf
+    # collection-reports holds real main_db data (179 docs) and must stay active
+    assert '@router.get("/collection-reports")' in sy
