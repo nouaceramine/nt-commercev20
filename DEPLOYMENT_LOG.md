@@ -8886,3 +8886,10 @@ short_id للمستأجر الناشر). يُسحب مرة واحدة عند أ�
   - `LandingPage.js`: changed preview images from `h-48 object-cover` to `aspect-[16/10] object-cover object-top` to stop bottom cropping.
   - Regenerated `dashboard.png` (RTL `(%41)` fix) and `pos.png` (matched product emojis).
 - **Verification:** `ruff` **0 errors** across 381 backend files, `pytest` **203/203 passed**, build `0` `.map` files, prod & staging healthy (`200`), dotfiles & `.map` return `404`, `Server: nginx`.
+
+## 2026-12-25 — Data Reconciliation & API Contract Fixes
+- **Backup:** `/opt/ntcommerce/backups/conflicts_fix_20261225/`.
+- **`frontend/src/pages/LoyaltyPage.js`:** fixed 4× `404` paths (`/marketing/reactivation/*` -> `/loyalty/reactivation/*`, matching `shipping_loyalty_routes.py`).
+- **`backend/routes/accounting/accounting_routes.py`:** fixed ghost `expense_date` field in `GET/POST /accounting/expenses` to read/filter/sort canonical `date` with legacy `expense_date` fallback (restores all 74 expenses on `nt_rs_2327`).
+- **`backend/routes/ai/chat_routes.py`:** added `_sum_cogs()` and unified `get_profit` & `GET /insights` with real COGS from `items.purchase_price` (`gross_profit = revenue - cogs`, `net_profit = revenue - cogs - expenses`, plus `missing_cost_items`). Matches `/reports` on `nt_rt_0004` (`1,483.33` / `31.08%`).
+- **Verification:** `ruff` **0 errors**, `pytest` **203/203 passed**, build `0` `.map` files, deployed live (`main.js` `200`).

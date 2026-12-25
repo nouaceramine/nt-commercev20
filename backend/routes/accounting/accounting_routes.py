@@ -721,16 +721,19 @@ async def get_expenses(
     query = {}
     if category:
         query["category"] = category
+    date_cond = {}
     if start_date:
         _iso_date(start_date, "تاريخ البداية")  # p603-006
-        query["expense_date"] = {"$gte": start_date}
+        date_cond["$gte"] = start_date
     if end_date:
         _iso_date(end_date, "تاريخ النهاية")  # p603-006
-        query.setdefault("expense_date", {})["$lte"] = end_date
+        date_cond["$lte"] = end_date
+    if date_cond:
+        query["$or"] = [{"date": date_cond}, {"expense_date": date_cond}]
 
     page, limit = _page_limit(page, limit)
     skip = (page - 1) * limit
-    expenses = await db.expenses.find(query, {"_id": 0}).sort("expense_date", -1).skip(skip).limit(limit).to_list(limit)
+    expenses = await db.expenses.find(query, {"_id": 0}).sort([("date", -1), ("expense_date", -1)]).skip(skip).limit(limit).to_list(limit)
     total = await db.expenses.count_documents(query)
 
     return {"items": _sft(expenses), "total": total, "page": page, "limit": limit}  # p587-006
@@ -742,7 +745,7 @@ async def create_expense(expense: dict, user=Depends(require_finance)):
     category = _req_text(expense.get("category"), "فئة المصروف")
     description = _req_text(expense.get("description"), "وصف المصروف")
     amount = _money(expense.get("amount"), "مبلغ المصروف")
-    exp_date = _iso_date(expense.get("expense_date"), "تاريخ المصروف")
+    exp_date = _iso_date(expense.get("date") or expense.get("expense_date"), "تاريخ المصروف")
     method = expense.get("payment_method") or "cash"
     method = method.strip() if isinstance(method, str) else ""
     if not await db.cash_boxes.find_one({"id": method}, {"_id": 0, "id": 1}):

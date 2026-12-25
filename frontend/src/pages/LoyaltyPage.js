@@ -90,7 +90,7 @@ export default function LoyaltyPage() {
         apiClient.get(`/loyalty/settings`),
         apiClient.get(`/marketing/sms/campaigns`),
         apiClient.get(`/customers`),
-        apiClient.get(`/marketing/reactivation/settings`).catch(() => ({ data: null }))
+        apiClient.get(`/loyalty/reactivation/settings`).catch(() => ({ data: null }))
       ]);
 
       setLoyaltySettings(settingsRes.data);
@@ -120,20 +120,20 @@ export default function LoyaltyPage() {
   // p357: reactivation handlers
   const saveReactivation = async () => {
     try {
-      await apiClient.put(`/marketing/reactivation/settings`, reactSettings);
+      await apiClient.put(`/loyalty/reactivation/settings`, reactSettings);
       toast.success(language === 'ar' ? 'حُفظت إعدادات إعادة التنشيط' : 'Paramètres enregistrés');
     } catch (_e) { toast.error(language === 'ar' ? 'فشل الحفظ' : 'Erreur'); }
   };
   const previewReactivation = async () => {
     try {
-      const r = await apiClient.get(`/marketing/reactivation/preview?days=${reactSettings.dormant_days || 30}`);
+      const r = await apiClient.get(`/loyalty/reactivation/preview?days=${reactSettings.dormant_days || 30}`);
       setReactPreview(r.data);
     } catch (_e) { toast.error(language === 'ar' ? 'فشلت المعاينة' : 'Erreur'); }
   };
   const runReactivation = async () => {
     setReactRunning(true);
     try {
-      const r = await apiClient.post(`/marketing/reactivation/run`);
+      const r = await apiClient.post(`/loyalty/reactivation/run`);
       toast.success(language === 'ar' ? `أُرسلت ${r.data.sent} رسالة (من أصل ${r.data.dormant} غائباً)` : `${r.data.sent} SMS envoyes`);
     } catch (_e) { toast.error(language === 'ar' ? 'فشل التشغيل' : 'Erreur'); }
     finally { setReactRunning(false); }

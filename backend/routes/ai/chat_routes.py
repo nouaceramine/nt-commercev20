@@ -86,6 +86,45 @@ def create_ai_routes(db, get_current_user) -> dict:
             return 0.0, 0
         return float(rows[0]["total"] or 0), rows[0]["count"]
 
+    async def _sum_cogs(match: dict | None = None):
+        q = {"status": {"$nin": ["returned", "cancelled", "draft"]}}
+        if match:
+            q.update(match)
+        pipeline = [
+            {"$match": q},
+            {"$unwind": {"path": "$items", "preserveNullAndEmptyArrays": False}},
+            {"$project": {
+                "pp": {"$cond": [
+                    {"$and": [
+                        {"$isNumber": "$items.purchase_price"},
+                        {"$gt": ["$items.purchase_price", 0]},
+                        {"$lte": ["$items.purchase_price", 1e12]},
+                    ]},
+                    "$items.purchase_price",
+                    0,
+                ]},
+                "qty": {"$cond": [
+                    {"$and": [
+                        {"$isNumber": "$items.quantity"},
+                        {"$gt": ["$items.quantity", 0]},
+                        {"$lte": ["$items.quantity", 1e9]},
+                    ]},
+                    "$items.quantity",
+                    0,
+                ]},
+            }},
+            {"$group": {
+                "_id": None,
+                "cogs": {"$sum": {"$multiply": ["$pp", "$qty"]}},
+                "missing_cost_items": {"$sum": {"$cond": [{"$lte": ["$pp", 0]}, 1, 0]}},
+            }},
+        ]
+        rows = await db.sales.aggregate(pipeline).to_list(1)
+        if not rows:
+            return 0.0, 0
+        val = float(rows[0].get("cogs") or 0)
+        return (val if math.isfinite(val) else 0.0), int(rows[0].get("missing_cost_items") or 0)
+
     async def _execute_ai_query(query_type: str):
         """Run the named query against real tenant data. Returns dict or None."""
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -103,12 +142,20 @@ def create_ai_routes(db, get_current_user) -> dict:
                         "total_expenses": a_total, "total_count": a_count}
             if query_type == "get_profit":
                 m_rev, _ = await _sum_coll("sales", "total", {"created_at": {"$regex": f"^{month_start}"}})
+                m_cogs, m_miss = await _sum_cogs({"created_at": {"$regex": f"^{month_start}"}})
                 m_exp, _ = await _sum_coll("expenses", "amount", {"date": {"$regex": f"^{month_start}"}})
                 a_rev, _ = await _sum_coll("sales", "total")
+                a_cogs, a_miss = await _sum_cogs()
                 a_exp, _ = await _sum_coll("expenses", "amount")
                 return {"kind": query_type, "month": today[:7],
-                        "month_revenue": m_rev, "month_expenses": m_exp, "month_profit": m_rev - m_exp,
-                        "total_revenue": a_rev, "total_expenses": a_exp, "total_profit": a_rev - a_exp}
+                        "month_revenue": m_rev, "month_cogs": round(m_cogs, 2), "month_expenses": m_exp,
+                        "month_gross_profit": round(m_rev - m_cogs, 2),
+                        "month_profit": round(m_rev - m_cogs - m_exp, 2),
+                        "month_missing_cost_items": m_miss,
+                        "total_revenue": a_rev, "total_cogs": round(a_cogs, 2), "total_expenses": a_exp,
+                        "total_gross_profit": round(a_rev - a_cogs, 2),
+                        "total_profit": round(a_rev - a_cogs - a_exp, 2),
+                        "total_missing_cost_items": a_miss}
             if query_type == "get_top_customers":
                 rows = await db.sales.aggregate([
                     {"$match": {"customer_name": {"$nin": [None, ""]}}},
@@ -356,12 +403,19 @@ def create_ai_routes(db, get_current_user) -> dict:
                          and not isinstance(cb.get("balance"), bool)
                          and math.isfinite(cb["balance"]))
         
+        monthly_cogs, missing_cost_items = await _sum_cogs({"created_at": {"$gte": month_start}})
+        gross_profit = round(monthly_revenue - monthly_cogs, 2)
+        net_profit = round(monthly_revenue - monthly_cogs - monthly_expenses, 2)
         financial_health = {
-            "monthly_revenue": monthly_revenue,
-            "monthly_expenses": monthly_expenses,
-            "net_profit": monthly_revenue - monthly_expenses,
-            "cash_balance": total_cash,
-            "profit_margin": (monthly_revenue - monthly_expenses) / monthly_revenue * 100 if monthly_revenue > 0 else 0
+            "monthly_revenue": round(monthly_revenue, 2),
+            "monthly_cogs": round(monthly_cogs, 2),
+            "monthly_expenses": round(monthly_expenses, 2),
+            "gross_profit": gross_profit,
+            "net_profit": net_profit,
+            "cash_balance": round(total_cash, 2),
+            "profit_margin": round((net_profit / monthly_revenue * 100), 2) if monthly_revenue > 0 else 0,
+            "gross_margin": round((gross_profit / monthly_revenue * 100), 2) if monthly_revenue > 0 else 0,
+            "missing_cost_items": missing_cost_items,
         }
         
         # Get recent alerts
