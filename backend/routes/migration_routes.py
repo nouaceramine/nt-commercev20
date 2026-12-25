@@ -171,22 +171,27 @@ async def create_legacy_import_job(
     os.makedirs(job_dir, exist_ok=True)
     dblx_path = os.path.join(job_dir, "source" + os.path.splitext(fname)[1])
 
+    import asyncio as _aio_m
     size = 0
-    with open(dblx_path, "wb") as out:
+    out = await _aio_m.to_thread(open, dblx_path, "wb")
+    try:
         while True:
             chunk = await file.read(1024 * 1024)
             if not chunk:
                 break
             size += len(chunk)
             if size > MAX_BYTES:
-                out.close()
+                await _aio_m.to_thread(out.close)
                 try:
                     os.remove(dblx_path)
                 except OSError:
                     pass
                 raise HTTPException(status_code=413,
                                     detail="الملف أكبر من 300MB")
-            out.write(chunk)
+            await _aio_m.to_thread(out.write, chunk)
+    finally:
+        if not out.closed:
+            await _aio_m.to_thread(out.close)
 
     bundle_dir = None
     if fname.endswith(".zip"):

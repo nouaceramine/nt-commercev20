@@ -389,7 +389,7 @@ export default function LandingPage() {
                         src={s.img}
                         alt={s.title}
                         loading="lazy"
-                        className="w-full h-48 object-cover object-top"
+                        className="w-full aspect-[16/10] object-cover object-top"
                         onError={(e) => { e.currentTarget.parentElement.style.display = 'none'; }}
                       />
                     </div>

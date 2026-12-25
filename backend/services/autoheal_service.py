@@ -293,11 +293,13 @@ class AutoHealEngine:
 
     async def _check_memory(self):
         try:
+            import asyncio as _aio
+            from pathlib import Path as _P
+            raw_mem = await _aio.to_thread(_P("/proc/meminfo").read_text)
             info = {}
-            with open("/proc/meminfo") as fh:
-                for line in fh:
-                    k, _, v = line.partition(":")
-                    info[k] = int(v.strip().split()[0])
+            for line in raw_mem.splitlines():
+                k, _, v = line.partition(":")
+                info[k] = int(v.strip().split()[0])
             avail_pct = info["MemAvailable"] / info["MemTotal"] * 100
         except Exception:  # noqa: BLE001
             return None
@@ -513,10 +515,13 @@ class AutoHealEngine:
                 return None
             if size < offset:  # log rotated
                 offset = 0
-            with open(log_file, encoding="utf-8", errors="replace") as fh:
-                fh.seek(offset)
-                chunk = fh.read(1_000_000)  # cap per cycle
-                new_offset = fh.tell()
+            import asyncio as _aio
+            def _read_tail(p, off):
+                with open(p, encoding="utf-8", errors="replace") as fh:
+                    fh.seek(off)
+                    c = fh.read(1_000_000)
+                    return c, fh.tell()
+            chunk, new_offset = await _aio.to_thread(_read_tail, log_file, offset)
             await self._main_db.autoheal_state.update_one(
                 {"_id": "errors_log_offset"}, {"$set": {"value": new_offset}}, upsert=True
             )

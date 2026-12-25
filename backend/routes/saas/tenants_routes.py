@@ -811,8 +811,9 @@ async def _cascade_delete_tenant(tenant: dict, admin: dict) -> dict:
                 continue
             total_docs += len(docs)
             if docs:
-                with open(f"{archive_dir}/{col}.json", "w", encoding="utf-8") as f:
-                    f.write(json.dumps(docs, default=str, ensure_ascii=False))
+                import asyncio as _aio
+                from pathlib import Path as _P
+                await _aio.to_thread(_P(f"{archive_dir}/{col}.json").write_text, json.dumps(docs, default=str, ensure_ascii=False), "utf-8")
         steps["archive"] = {"dir": archive_dir, "collections": len(cols), "docs": total_docs}
     else:
         steps["archive"] = {"skipped": "tenant db empty or missing"}

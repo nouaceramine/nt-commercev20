@@ -551,8 +551,10 @@ async def convert_access_database(
     try:
         # Save uploaded file with a streaming cap; never load an unbounded
         # Access upload into memory before validation.
+        import asyncio as _aio_u
         uploaded_size = 0
-        with open(temp_db_path, 'wb') as f:
+        _fh = await _aio_u.to_thread(open, temp_db_path, 'wb')
+        try:
             while True:
                 chunk = await file.read(1024 * 1024)
                 if not chunk:
@@ -560,7 +562,9 @@ async def convert_access_database(
                 uploaded_size += len(chunk)
                 if uploaded_size > MAX_ACCESS_UPLOAD_BYTES:
                     raise HTTPException(status_code=413, detail="Access database exceeds the upload limit")
-                f.write(chunk)
+                await _aio_u.to_thread(_fh.write, chunk)
+        finally:
+            await _aio_u.to_thread(_fh.close)
         
         # Generate output filename - sanitize base_name to prevent path traversal
         import re as _re
@@ -586,20 +590,16 @@ async def convert_access_database(
             logger.error(f"Conversion error: {result.stderr}")
             raise HTTPException(status_code=500, detail=f"Conversion failed: {result.stderr}")
         
-        # Compress the output
+        # Compress and read stats off the event loop
+        import asyncio as _aio
         gzip_path = str(output_path) + ".gz"
-        with open(output_path, 'rb') as f_in:
-            with gzip.open(gzip_path, 'wb') as f_out:
+        def _compress_and_stat():
+            with open(output_path, 'rb') as f_in, gzip.open(gzip_path, 'wb') as f_out:
                 shutil.copyfileobj(f_in, f_out)
-        
-        # Get file stats
-        json_size = output_path.stat().st_size
-        gz_size = Path(gzip_path).stat().st_size
-        
-        # Read statistics from the output
-        with open(output_path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-            statistics = data.get('metadata', {}).get('statistics', {})
+            with open(output_path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            return output_path.stat().st_size, Path(gzip_path).stat().st_size, data.get('metadata', {}).get('statistics', {})
+        json_size, gz_size, statistics = await _aio.to_thread(_compress_and_stat)
         
         return {
             "status": "success",

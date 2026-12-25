@@ -8867,3 +8867,22 @@ short_id للمستأجر الناشر). يُسحب مرة واحدة عند أ�
 - **Code fixes:** adapted remaining 4 restaurant strings in `ProductionPage.js` for non-restaurant tenants; capped unbounded `.to_list(None)` in `quotations_routes.py`, `task_chat_routes.py`, `gift_cards_routes.py`.
 - **Staging note:** `/opt/ntcommerce-staging` left untouched (93 dirty uncommitted files detected); requires manual review before git sync.
 - **Verification:** `ruff` clean, `pytest` 45/45 passed, build `0` `.map` files, all 4 `/landing/*.png` return `200 image/png`.
+
+## 2026-12-25 — Phase 1 & Phase 2 Hardening, P654 Hotfix & Zero Ruff Errors
+- **Backup:** `/opt/ntcommerce/backups/phase12_20261225/` (nginx configs, `LandingPage.js`, staging `mongodump` of `tenant_TEST_P604_ta_de8a69a4` and `nt_rt_2081`).
+- **Critical Live Bug Fixed (P654 regression):**
+  - `backend/routes/ai/chat_routes.py`: imported missing `timedelta` (`F821 Undefined name timedelta` at line 221 — would raise `NameError` 500 on `/api/ai/chat`).
+- **Nginx & Logs Hardening:**
+  - Enabled `server_tokens off;` (`Server: nginx`).
+  - Blocked dotfiles (`/\.(?!well-known)`) and sensitive extensions (`.env`, `.sql`, `.bak`, `.yml`, `.yaml`, `.ini`, `.log`, `.sh`) with HTTP `404` on both prod and staging.
+  - Added weekly `logrotate` (`/etc/logrotate.d/ntcommerce-backups`) and compressed `backups/daily/backup.log` (`113 MB` -> `9.6 MB`).
+- **Staging DB Fixes:**
+  - Dropped leftover `tenant_TEST_P604_ta_de8a69a4` (resolved recurring 6h `Weekly DB doctor failed: E11000`).
+  - Repaired null `id`s on `nt_rt_2081` (`customers` ×3, `expenses` ×3) and duplicate account `203` (×1).
+- **Backend Quality (0 high-signal Ruff errors across all 381 `.py` files!):**
+  - Fixed all remaining 12 `ASYNC230` blocking `open()` calls (`database_routes.py`, `migration_routes.py`, `saas/tenants_routes.py`, `autoheal_service.py`, `restore_test.py`, `template_snapshot.py`, `generate_schema_docs.py`) using `asyncio.to_thread`.
+  - Fixed both `PLW1510` warnings in `services/legacy_import/bdv_service.py`.
+- **Landing Preview Polish:**
+  - `LandingPage.js`: changed preview images from `h-48 object-cover` to `aspect-[16/10] object-cover object-top` to stop bottom cropping.
+  - Regenerated `dashboard.png` (RTL `(%41)` fix) and `pos.png` (matched product emojis).
+- **Verification:** `ruff` **0 errors** across 381 backend files, `pytest` **203/203 passed**, build `0` `.map` files, prod & staging healthy (`200`), dotfiles & `.map` return `404`, `Server: nginx`.

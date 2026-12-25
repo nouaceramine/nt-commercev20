@@ -132,7 +132,7 @@ def export_access(dblx_path, out_dir, cb=None):
     if not mdb_tables or not mdb_export:
         raise RuntimeError("أداة mdbtools غير مثبتة على الخادم")
     proc = subprocess.run([mdb_tables, "-1", dblx_path],
-                          capture_output=True, text=True, timeout=120)
+                          check=False, capture_output=True, text=True, timeout=120)
     if proc.returncode != 0:
         raise RuntimeError(f"تعذرت قراءة قاعدة البيانات: {proc.stderr.strip()[:200]}")
     available = {t.strip() for t in proc.stdout.splitlines() if t.strip()}
@@ -147,7 +147,7 @@ def export_access(dblx_path, out_dir, cb=None):
             cb("export", f"تفريغ جدول {table}", i, total)
         try:
             res = subprocess.run([mdb_export, dblx_path, table],
-                                 capture_output=True, timeout=300)
+                                 check=False, capture_output=True, timeout=300)
             text = res.stdout.decode("utf-8", errors="replace")
             rows = []
             if text.strip():

@@ -50,8 +50,9 @@ async def _dump_template_to_json(target_dir: str) -> None:
             continue
         docs = await tpl[col].find({}).to_list(None)
         if docs:
-            with open(os.path.join(target_dir, f"{col}.json"), "w", encoding="utf-8") as f:
-                f.write(json.dumps(docs, default=str, ensure_ascii=False))
+            import asyncio as _aio
+            from pathlib import Path as _P
+            await _aio.to_thread(_P(os.path.join(target_dir, f"{col}.json")).write_text, json.dumps(docs, default=str, ensure_ascii=False), "utf-8")
 
 
 async def run_restore_test() -> dict:
@@ -86,8 +87,9 @@ async def _run_restore_test_inner() -> dict:
         expected = {}
         for fn in files:
             col = fn[:-5]
-            with open(os.path.join(src_dir, fn), encoding="utf-8") as f:
-                docs = json.load(f)
+            import asyncio as _aio
+            from pathlib import Path as _P
+            docs = json.loads(await _aio.to_thread(_P(os.path.join(src_dir, fn)).read_text, "utf-8"))
             expected[col] = len(docs)
             if docs:
                 for d in docs:

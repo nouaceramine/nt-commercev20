@@ -92,8 +92,9 @@ async def main() -> None:
 
     lines.append("")
     out = os.environ.get("SCHEMA_OUT", os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "SCHEMA.md"))
-    with open(out, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
+    import asyncio as _aio
+    from pathlib import Path as _P
+    await _aio.to_thread(_P(out).write_text, "\n".join(lines), "utf-8")
     print(f"SCHEMA.md written: {out} ({len(cols)} collections)")
 
 

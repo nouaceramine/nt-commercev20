@@ -51,8 +51,9 @@ async def snapshot_template() -> dict:
         data = await tpl[col].find({}).to_list(None)
         if not data:
             continue
-        with open(os.path.join(target, f"{col}.json"), "w", encoding="utf-8") as f:
-            f.write(json.dumps(data, default=str, ensure_ascii=False))
+        import asyncio as _aio
+        from pathlib import Path as _P
+        await _aio.to_thread(_P(os.path.join(target, f"{col}.json")).write_text, json.dumps(data, default=str, ensure_ascii=False), "utf-8")
         collections += 1
         docs += len(data)
     report = {
