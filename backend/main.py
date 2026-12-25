@@ -1497,6 +1497,7 @@ _AUTO_REG_MODULES = [
     'routes.kiosk_routes',  # K1: self-service kiosk (customer tablet requests)
     'routes.stock_movements_routes',  # p654/F1: stock ledger read API
     'routes.inventory_counts_routes',  # p655/F2: periodic inventory count
+    'routes.reports_analytics_routes',  # p657/F9 + p662/F15: prime cost + month compare
 ]
 
 from utils.feature_guard import make_require_feature as _make_require_feature

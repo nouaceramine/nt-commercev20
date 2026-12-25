@@ -15,6 +15,7 @@ from utils.enhanced_reviews_indexes import create_enhanced_reviews_indexes
 from utils.enhanced_inventory_indexes import create_enhanced_inventory_indexes
 from utils.enhanced_financial_indexes import create_financial_indexes
 from utils.enhanced_remaining_indexes import create_enhanced_remaining_indexes
+from utils.kitchen_recipes_indexes import create_kitchen_recipes_indexes  # p660/F12
 
 
 async def create_all_enhanced_indexes(db):
@@ -32,6 +33,7 @@ async def create_all_enhanced_indexes(db):
     inventory_results = await create_enhanced_inventory_indexes(db)
     financial_results = await create_financial_indexes(db)
     remaining_results = await create_enhanced_remaining_indexes(db)
+    kitchen_results = await create_kitchen_recipes_indexes(db)  # p660/F12
     return {
         "products": products_results, "orders": orders_results,
         "customers": customers_results, "shipping": shipping_results,
@@ -40,4 +42,5 @@ async def create_all_enhanced_indexes(db):
         "notifications": notifications_results, "reviews": reviews_results,
         "inventory": inventory_results, "financial": financial_results,
         "remaining": remaining_results,
+        "kitchen_recipes": kitchen_results,  # p660/F12
     }

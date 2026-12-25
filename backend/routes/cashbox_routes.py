@@ -186,6 +186,77 @@ def create_cashbox_routes(db, get_current_user, get_tenant_admin, require_tenant
                 await asyncio.sleep(0.15 * (_attempt + 1))
         return {"message": "Transfer completed successfully"}
 
+    # ── p663/F14: إيداع صريح في الخزنة — نفس ذرّية التحويل العام لكن
+    # الوجهة مقفلة على صندوق safe (لا خطأ وجهة ممكنًا)، مع وصف محاسبي واضح.
+    class SafeDepositBody(BaseModel):
+        from_box: str
+        amount: float
+        note: Optional[str] = None
+
+    @router.post("/cash-boxes/deposit-safe")
+    async def deposit_to_safe(body: SafeDepositBody, admin: dict = Depends(require_permission("pos"))):
+        from_box = (body.from_box or "").strip()
+        amount = float(body.amount or 0)
+        if not math.isfinite(amount) or amount <= 0 or amount > _MONEY_CEILING:
+            raise HTTPException(status_code=400, detail="المبلغ غير صالح")
+        if not from_box or from_box == "safe":
+            raise HTTPException(status_code=400, detail="صندوق المصدر غير صالح")
+        if not await db.cash_boxes.find_one({"id": from_box}, {"_id": 0, "id": 1}):
+            raise HTTPException(status_code=404, detail="الصندوق المصدر غير موجود")
+        await init_cash_boxes()  # يضمن وجود الخزنة للمستأجرين القدماء
+        note = (body.note or "").strip()[:300]
+        desc_out = f"إيداع في الخزنة{f' — {note}' if note else ''}"
+        desc_in = f"إيداع من {from_box}{f' — {note}' if note else ''}"
+        now = datetime.now(timezone.utc).isoformat()
+        deposit_id = str(uuid.uuid4())
+        from config.database import client as _client, main_db as _main_db
+        from services.outbox import outbox_write
+        for _attempt in range(5):
+            try:
+                async with await _client.start_session() as _tx:
+                    async with _tx.start_transaction():
+                        claim_filter = {"id": from_box}
+                        if from_box != "personal":
+                            claim_filter["balance"] = {"$gte": amount}
+                        claimed = await db.cash_boxes.find_one_and_update(
+                            claim_filter,
+                            {"$inc": {"balance": -amount}, "$set": {"updated_at": now}},
+                            session=_tx,
+                        )
+                        if not claimed:
+                            raise HTTPException(status_code=400, detail="الرصيد غير كافٍ")
+                        credited = await db.cash_boxes.update_one(
+                            {"id": "safe"},
+                            {"$inc": {"balance": amount}, "$set": {"updated_at": now}},
+                            session=_tx,
+                        )
+                        if credited.matched_count != 1:
+                            raise HTTPException(status_code=404, detail="الخزنة غير موجودة")
+                        await db.transactions.insert_many([
+                            {"id": str(uuid.uuid4()), "cash_box_id": from_box,
+                             "type": "expense", "amount": amount, "description": desc_out,
+                             "reference_type": "safe_deposit", "reference_id": deposit_id,
+                             "created_at": now, "created_by": admin["name"]},
+                            {"id": str(uuid.uuid4()), "cash_box_id": "safe",
+                             "type": "income", "amount": amount, "description": desc_in,
+                             "reference_type": "safe_deposit", "reference_id": deposit_id,
+                             "created_at": now, "created_by": admin["name"]},
+                        ], session=_tx)
+                        await outbox_write(
+                            _main_db, "cashbox.transfer",
+                            {"transfer_id": deposit_id, "from_box": from_box,
+                             "to_box": "safe", "amount": amount, "kind": "safe_deposit",
+                             "created_by": admin.get("name", "")},
+                            tenant_id=admin.get("tenant_id") or "platform",
+                            source="cashbox_routes", session=_tx)
+                break
+            except PyMongoError as exc:
+                if not exc.has_error_label("TransientTransactionError") or _attempt == 4:
+                    raise
+                await asyncio.sleep(0.15 * (_attempt + 1))
+        return {"message": "تم الإيداع في الخزنة", "deposit_id": deposit_id,
+                "from_box": from_box, "to_box": "safe", "amount": amount}
+
     @router.put("/cash-boxes/{box_id}/adjust")
     async def adjust_cash_box(box_id: str, new_balance: float, reason: str = "تعديل يدوي", admin: dict = Depends(require_permission("pos"))):
         # P641-007: ceiling — adjust used to store a finite 1e308 outright

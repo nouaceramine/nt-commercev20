@@ -33,6 +33,32 @@ def _weighted_avg_cost(old_qty: float, old_avg: float, qty: float, unit_cost: fl
     return round((old_qty * old_avg + qty * unit_cost) / (old_qty + qty), 4)
 
 
+def _conversion_factor(product: dict) -> float:
+    """p661/F11: معامل تحويل وحدة الشراء إلى الأساسية.
+    الغياب أو التلوث → 1 (السلوك القديم حرفيًا — فشل آمن لا كسر)."""
+    try:
+        f = float((product or {}).get("conversion_factor") or 1)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(f) or f <= 0 or f > 1e6:
+        return 1.0
+    return f
+
+
+def _to_base_units(qty: float, unit_price: float, product: dict):
+    """p661/F11: (كمية المخزون، تكلفة الوحدة) بالوحدة الأساسية —
+    الكمية ×factor والتكلفة ÷factor. factor=1 يعيد المدخل كما هو.
+    نتيجة غير منتهية (فيض ضرب) → 409 على غرار P604."""
+    f = _conversion_factor(product)
+    if f == 1:
+        return qty, unit_price
+    q = qty * f
+    p = (unit_price / f) if unit_price else 0.0
+    if not (math.isfinite(q) and math.isfinite(p)):
+        raise HTTPException(status_code=409, detail=NON_FINITE_PRODUCT_DETAIL)
+    return round(q, 4), round(p, 4)
+
+
 def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tenant) -> dict:
     from utils.permissions import create_permission_checker
     require_permission = create_permission_checker(db, get_current_user)
@@ -100,7 +126,7 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
         notes: Optional[str] = Field(default=None, max_length=1000)
 
     # ── Create Purchase ──
-    async def _sync_item_extras(product, item: dict, ref: str, now: str, admin_name: str, item_index: int = 0, session=None):
+    async def _sync_item_extras(product, item: dict, ref: str, now: str, admin_name: str, item_index: int = 0, base_qty=None, session=None):
         # p168: sale price entered on the purchase → canonical retail_price + price_history;
         #        expiry date → auto-create a product lot (feeds expiry notifications).
         pid = product.get("id")
@@ -168,7 +194,10 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
                 {
                     "$set": {
                         "product_id": pid, "lot_number": ref, "expiry_date": exp,
-                        "quantity": float(item.get("quantity", 0) or 0),
+                        # p661/F11: الدفعة بالوحدة الأساسية مثل المخزون —
+                        # وإلا كسر إسقاط FEFO (p565) وحدةً ضد وحدة.
+                        "quantity": float(base_qty if base_qty is not None
+                                          else item.get("quantity", 0) or 0),
                         "alert_days": int(alert_days), "source": "purchase",
                         "purchase_ref": ref, "purchase_item_index": item_index,
                     },
@@ -228,6 +257,12 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
             if not math.isfinite(old_pp):
                 raise HTTPException(status_code=409, detail=NON_FINITE_PRODUCT_DETAIL)
             new_pp = float(item.get("unit_price", 0) or 0)
+            # p661/F11: وحدة الشراء → الأساسية (كرتون 12 → كمية ×12، تكلفة ÷12).
+            # factor=1 (الافتراضي/الملوث) يعيد المدخلات كما هي — بلا تغيير قديم.
+            qty, new_pp = _to_base_units(qty, new_pp, product)
+            if qty == 0:
+                continue  # تحويل أدنى من دقة التخزين — لا حركة
+            updates["$inc"]["quantity"] = sign * qty  # يستبدل الكمية الخام أعلاه
             if sign > 0:
                 # p650/F3: متوسط التكلفة المرجح — يُحدَّث مع كل شراء وارد بغض
                 # النظر عن مزامنة سعر الشراء المعروض (purchase_price يبقى كما هو).
@@ -280,7 +315,7 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
                         "reference": ref,
                         "created_at": now,
                     }, session=session)
-                await _sync_item_extras(product, item, ref, now, admin_name, item_index=item_index, session=session)
+                await _sync_item_extras(product, item, ref, now, admin_name, item_index=item_index, base_qty=qty, session=session)  # p661/F11: qty محوَّلة
                 if old_quantity == 0 and qty > 0:
                     # p588-004: insert_one died on uniq_unread_type_ref when a
                     # purchase was confirmed, reopened (the unread notification

@@ -79,6 +79,10 @@ class ProductCreate(BaseModel):
     family_id: Optional[str] = None
     brand_id: Optional[str] = None  # p217: ماركة/علامة تجارية
     use_average_price: Optional[bool] = True  # p650/F3: افتراضياً متوسط مرجح للمنتجات الجديدة
+    # p661/F11: وحدات الشراء والتحويل — غياب المعامل = سلوك قديم حرفيًا
+    purchase_unit: Optional[str] = None       # وحدة الشراء (كرتون/صندوق)
+    base_unit: Optional[str] = None           # الوحدة الأساسية للمخزون والبيع
+    conversion_factor: Optional[float] = None  # كم وحدة أساسية في وحدة شراء
     # Stock
     unit_of_measure: Optional[str] = "U"
     storage_location: Optional[str] = ""
@@ -176,6 +180,15 @@ class ProductCreate(BaseModel):
             raise ValueError('القيمة الرقمية تتجاوز السقف المسموح')
         return v
 
+    @field_validator('conversion_factor')
+    @classmethod
+    def validate_conversion_factor(cls, v):
+        import math
+        # p661/F11: معامل موجب منتهٍ بسقف معقول — صفر/سالب يقلب التكلفة
+        if v is not None and (not math.isfinite(v) or v <= 0 or v > 1e6):
+            raise ValueError('معامل التحويل يجب أن يكون موجبًا وحتى 1,000,000')
+        return v
+
 class ProductUpdate(BaseModel):
     name_en: Optional[str] = None
     name_ar: Optional[str] = None
@@ -194,6 +207,9 @@ class ProductUpdate(BaseModel):
     family_id: Optional[str] = None
     brand_id: Optional[str] = None  # p217: ماركة/علامة تجارية
     use_average_price: Optional[bool] = None
+    purchase_unit: Optional[str] = None       # p661/F11
+    base_unit: Optional[str] = None           # p661/F11
+    conversion_factor: Optional[float] = None  # p661/F11
     allow_online_payment: Optional[bool] = None  # p149
     shipping_provider: Optional[str] = None  # p150
     color: Optional[str] = None
@@ -288,6 +304,15 @@ class ProductUpdate(BaseModel):
         # P604: ceiling on the remaining numeric money fields.
         if v is not None and v > 1e12:
             raise ValueError('القيمة الرقمية تتجاوز السقف المسموح')
+        return v
+
+    @field_validator('conversion_factor')
+    @classmethod
+    def validate_update_conversion_factor(cls, v):
+        import math
+        # p661/F11
+        if v is not None and (not math.isfinite(v) or v <= 0 or v > 1e6):
+            raise ValueError('معامل التحويل يجب أن يكون موجبًا وحتى 1,000,000')
         return v
 
     @field_validator('images')

@@ -34,6 +34,16 @@ def truncate_list_descriptions(products):
                 p[f] = v[:DESCRIPTION_LIST_MAX]
 
 
+def _low_stock_severity(quantity, threshold):
+    """p658/F10: 'out' عند نفاد الكمية، 'low' دون العتبة، وإلا None.
+    العتبة الافتراضية 10 — نفس fallback في low_stock_filter."""
+    q = finite_or_zero(quantity)
+    t = finite_or_zero(threshold) or 10
+    if q <= 0:
+        return "out"
+    return "low" if q < t else None
+
+
 
 def normalize_variant_quantities(raw_variants):
     """P568: variant quantities follow the same finite + non-negative
@@ -248,7 +258,10 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
             "brand_id": p.brand_id or "",  # p217
             "brand_name": brand_name,
             "use_average_price": p.use_average_price if p.use_average_price is not None else True,  # p650/F3: افتراضي متوسط مرجح
-            "avg_cost": 0,  # p650/F3: متوسط التكلفة المرجح (يُحدَّث عند كل شراء وارد)
+        "avg_cost": 0,  # p650/F3: متوسط التكلفة المرجح (يُحدَّث عند كل شراء وارد)
+            "purchase_unit": p.purchase_unit or "",  # p661/F11
+            "base_unit": p.base_unit or "",  # p661/F11
+            "conversion_factor": p.conversion_factor if p.conversion_factor is not None else 1,  # p661/F11
             "unit_of_measure": p.unit_of_measure or "U",
             "storage_location": p.storage_location or "",
             "qty_per_package": p.qty_per_package or 1,
@@ -591,6 +604,32 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
             # threshold blinded the whole alert surface (strict-JSON 500).
             sanitize_product_numbers(product)
         return products
+
+    # ── p658/F10: ملخص تنبيهات المخزون — نفاد/انخفاض بلا غير المخزَّن ──
+    @router.get("/alerts/low-stock-summary")
+    async def low_stock_summary(
+            limit: int = Query(500, ge=1, le=2000),
+            admin: dict = Depends(require_permission("products.view"))):
+        # نفس منطق low_stock_filter (دون العتبة، افتراضي 10) + استبعاد
+        # is_non_stockable — الخدمات والأصناف غير المخزَّنة لا تُنبِّه.
+        pipeline = [
+            {"$match": {**low_stock_filter(),
+                        "is_non_stockable": {"$ne": True}}},
+            {"$project": {"_id": 0, "id": 1, "name_ar": 1, "name_en": 1,
+                          "barcode": 1, "quantity": 1,
+                          "low_stock_threshold": 1}},
+            {"$limit": limit},
+        ]
+        docs = await db.products.aggregate(pipeline).to_list(limit)
+        out, low = [], []
+        for d in docs:
+            sanitize_product_numbers(d)
+            sev = _low_stock_severity(d.get("quantity"),
+                                      d.get("low_stock_threshold"))
+            d["severity"] = sev
+            (out if sev == "out" else low).append(d)
+        return {"out_of_stock_count": len(out), "low_count": len(low),
+                "out_of_stock": out, "low": low}
 
     # ── p169: Expiry report — lots approaching/past their expiry date ──
     @router.get("/expiring-report")
