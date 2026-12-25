@@ -1491,6 +1491,18 @@ _AUTO_REG_MODULES = [
     'routes.kiosk_routes',  # K1: self-service kiosk (customer tablet requests)
 ]
 
+from utils.feature_guard import make_require_feature as _make_require_feature
+_require_feature = _make_require_feature(get_current_user)
+# Strictly authenticated opt-in modules verified safe (0 tenants hold data without override=true).
+# Note: restaurant_routes & ecommerce modules intentionally excluded here because they host
+# public unauthenticated routes (QR menu, TV boards, public store) or legacy data pending review.
+_AUTO_REG_FEATURE_GATES = {
+    'routes.crm_routes': 'real_estate_crm',
+    'routes.crm_growth_routes': 'real_estate_crm',
+    'routes.rental_routes': 'rental',
+    'routes.production_routes': 'production',
+}
+
 for _mod_path in _AUTO_REG_MODULES:
     try:
         # _AUTO_REG_MODULES is a static source allowlist, never request-controlled.
@@ -1529,18 +1541,20 @@ for _mod_path in _AUTO_REG_MODULES:
                 _router.append(_factory(**_kwargs))
             if not _router:
                 raise RuntimeError('all factories skipped')
+        _gate_key = _AUTO_REG_FEATURE_GATES.get(_mod_path)
+        _gate_deps = [Depends(_require_feature(_gate_key))] if _gate_key else None
         if isinstance(_router, dict):
             for _sub in _router.values():
-                app.include_router(_sub, prefix='/api')
+                app.include_router(_sub, prefix='/api', dependencies=_gate_deps)
         elif isinstance(_router, list):
             for _sub in _router:
                 if isinstance(_sub, dict):
                     for _sub2 in _sub.values():
-                        app.include_router(_sub2, prefix='/api')
+                        app.include_router(_sub2, prefix='/api', dependencies=_gate_deps)
                 else:
-                    app.include_router(_sub, prefix='/api')
+                    app.include_router(_sub, prefix='/api', dependencies=_gate_deps)
         else:
-            app.include_router(_router, prefix='/api')
+            app.include_router(_router, prefix='/api', dependencies=_gate_deps)
         print(f'[INIT] auto-registered {_mod_path}')
     except Exception as _e:
         print(f'[INIT] AUTO-SKIP {_mod_path}: {_e}')
@@ -1738,7 +1752,7 @@ async def _defective_next_number(prefix: str, collection: str, session=None) -> 
     )
     return f"{prefix}-{doc['seq']:05d}"
 
-@app.get("/api/defective-products")
+@app.get("/api/defective-products", deprecated=True)
 async def defective_products_list(status: str = None, reason: str = None, user: dict = Depends(get_current_user)):
     query = {}
     if status:
@@ -1747,7 +1761,7 @@ async def defective_products_list(status: str = None, reason: str = None, user: 
         query["reason"] = reason
     return await db.defective_goods.find(query, {"_id": 0}).sort("created_at", -1).to_list(500)
 
-@app.get("/api/defective-products/stats")
+@app.get("/api/defective-products/stats", deprecated=True)
 async def defective_products_stats(user: dict = Depends(get_current_user)):
     total = await db.defective_goods.count_documents({})
     pending = await db.defective_goods.count_documents({"status": {"$in": ["pending", "pending_inspection"]}})
@@ -1772,7 +1786,7 @@ async def defective_products_stats(user: dict = Depends(get_current_user)):
         "total_disposals": disposed,
     }
 
-@app.post("/api/defective-products")
+@app.post("/api/defective-products", deprecated=True)
 async def defective_products_create(data: dict, admin: dict = Depends(get_tenant_admin)):
     from pymongo.errors import PyMongoError
     product_id = (data.get("product_id") or "").strip()
@@ -1877,7 +1891,7 @@ async def defective_products_create(data: dict, admin: dict = Depends(get_tenant
     doc.pop("_id", None)
     return doc
 
-@app.put("/api/defective-products/{item_id}")
+@app.put("/api/defective-products/{item_id}", deprecated=True)
 async def defective_products_update(item_id: str, data: dict, admin: dict = Depends(get_tenant_admin)):
     allowed = {"status", "action", "notes", "reason", "supplier_id", "supplier_name"}
     updates = {k: v for k, v in data.items() if k in allowed}
@@ -1891,7 +1905,7 @@ async def defective_products_update(item_id: str, data: dict, admin: dict = Depe
         raise HTTPException(status_code=404, detail="العنصر غير موجود")
     return await db.defective_goods.find_one({"id": item_id}, {"_id": 0})
 
-@app.delete("/api/defective-products/{item_id}")
+@app.delete("/api/defective-products/{item_id}", deprecated=True)
 async def defective_products_delete(item_id: str, restore_stock: bool = False, admin: dict = Depends(get_tenant_admin)):
     from pymongo.errors import PyMongoError
     for attempt in range(5):
@@ -1928,7 +1942,7 @@ async def defective_products_delete(item_id: str, restore_stock: bool = False, a
 async def cash_accounts_alias(user: dict = Depends(get_current_user)):
     return await db.cash_boxes.find({}, {"_id": 0}).to_list(100)
 
-@app.get("/api/recharges")
+@app.get("/api/recharges", deprecated=True)
 async def recharges_list_alias(limit: int = 100, user: dict = Depends(get_current_user)):
     return await db.recharges.find({}, {"_id": 0}).sort("created_at", -1).limit(min(limit, 1000)).to_list(min(limit, 1000))
 

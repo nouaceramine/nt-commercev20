@@ -1115,7 +1115,7 @@ async def get_whatsapp_logs(
 
 # ============ SPARE PARTS - PRODUCTS INTEGRATION ============
 
-@router.get("/spare-parts")
+@router.get("/spare-parts", deprecated=True)
 async def get_spare_parts(
     search: str = None,
     user: dict = Depends(require_tenant)
@@ -1134,7 +1134,7 @@ async def get_spare_parts(
     parts = await db.spare_parts.find(query, {"_id": 0}).to_list(5000)  # p646-002
     return parts
 
-@router.get("/spare-parts/stats")
+@router.get("/spare-parts/stats", deprecated=True)
 async def get_spare_parts_stats(user: dict = Depends(require_tenant)):
     """Get spare parts statistics"""
     total = await db.spare_parts.count_documents({})
@@ -1155,7 +1155,7 @@ async def get_spare_parts_stats(user: dict = Depends(require_tenant)):
         "total_inventory_value": agg[0]["total_value"] if agg else 0
     }
 
-@router.get("/spare-parts/{part_id}")
+@router.get("/spare-parts/{part_id}", deprecated=True)
 async def get_spare_part(part_id: str, user: dict = Depends(require_tenant)):
     """Get a specific spare part"""
     part = await db.spare_parts.find_one({"id": part_id}, {"_id": 0})
@@ -1180,7 +1180,7 @@ SPARE_UPDATE_FIELDS = {
 }
 
 
-@router.post("/spare-parts")
+@router.post("/spare-parts", deprecated=True)
 async def create_spare_part(part: dict, user: dict = Depends(_require_perm("repairs.add"))):
     """Create a new spare part"""
     name = str(part.get("name") or "").strip()
@@ -1213,7 +1213,7 @@ async def create_spare_part(part: dict, user: dict = Depends(_require_perm("repa
     await db.spare_parts.insert_one(part_doc)
     return {k: v for k, v in part_doc.items() if k != "_id"}
 
-@router.put("/spare-parts/{part_id}")
+@router.put("/spare-parts/{part_id}", deprecated=True)
 async def update_spare_part(part_id: str, part: dict, user: dict = Depends(_require_perm("repairs.edit"))):
     """Update a spare part"""
     existing = await db.spare_parts.find_one({"id": part_id})
@@ -1235,7 +1235,7 @@ async def update_spare_part(part_id: str, part: dict, user: dict = Depends(_requ
     updated = await db.spare_parts.find_one({"id": part_id}, {"_id": 0})
     return updated
 
-@router.delete("/spare-parts/{part_id}")
+@router.delete("/spare-parts/{part_id}", deprecated=True)
 async def delete_spare_part(part_id: str, user: dict = Depends(_require_perm("repairs.delete"))):
     """Delete a spare part"""
     result = await db.spare_parts.delete_one({"id": part_id})
@@ -1243,7 +1243,7 @@ async def delete_spare_part(part_id: str, user: dict = Depends(_require_perm("re
         raise HTTPException(status_code=404, detail="قطعة الغيار غير موجودة")
     return {"success": True, "message": "تم حذف قطعة الغيار"}
 
-@router.post("/spare-parts/use-in-repair")
+@router.post("/spare-parts/use-in-repair", deprecated=True)
 async def use_spare_part_in_repair(
     repair_id: str,
     part_id: str,
@@ -1323,7 +1323,7 @@ async def use_spare_part_in_repair(
         "total_cost": usage_record["total_price"]
     }
 
-@router.post("/spare-parts/link-to-product")
+@router.post("/spare-parts/link-to-product", deprecated=True)
 async def link_spare_part_to_product(
     part_id: str,
     product_id: str,
@@ -1354,7 +1354,7 @@ async def link_spare_part_to_product(
         "message": f"تم ربط {part['name']} بالمنتج {product['name']}"
     }
 
-@router.delete("/spare-parts/unlink-product/{part_id}")
+@router.delete("/spare-parts/unlink-product/{part_id}", deprecated=True)
 async def unlink_spare_part_from_product(
     part_id: str,
     user: dict = Depends(_require_perm("repairs.edit"))
@@ -1371,7 +1371,7 @@ async def unlink_spare_part_from_product(
 
     return {"success": True, "message": "تم إلغاء الربط"}
 
-@router.post("/spare-parts/sync-inventory")
+@router.post("/spare-parts/sync-inventory", deprecated=True)
 async def sync_spare_parts_with_products(user: dict = Depends(_require_perm("repairs.edit"))):
     """Sync spare parts inventory with linked products"""
     # Get all linked spare parts (p492: skip empty/unset links)

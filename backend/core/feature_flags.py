@@ -17,7 +17,7 @@ PLATFORM_FEATURES = [
     {"key": "repair_tracking",  "name_ar": "تتبع الإصلاح",        "name_fr": "Suivi réparation",      "category": "services",      "icon": "Wrench",        "default": True,  "desc_ar": "إدارة أوامر الإصلاح",               "desc_fr": "Gestion des réparations"},
     {"key": "wholesale",        "name_ar": "البيع بالجملة",       "name_fr": "Vente en gros",         "category": "services",      "icon": "Package2",      "default": True,  "desc_ar": "خدمات البيع بالجملة",               "desc_fr": "Services grossiste"},
     # ── Automation ──
-    {"key": "robots",           "name_ar": "الروبوتات التلقائية", "name_fr": "Robots automatiques",   "category": "automation",    "icon": "Bot",           "default": True,  "desc_ar": "14 روبوت يعمل في الخلفية",          "desc_fr": "14 robots en arrière-plan"},
+    {"key": "robots",           "name_ar": "الروبوتات التلقائية", "name_fr": "Robots automatiques",   "category": "automation",    "icon": "Bot",           "default": True,  "desc_ar": "15 روبوت يعمل في الخلفية",          "desc_fr": "15 robots en arrière-plan"},
     {"key": "auto_reports",     "name_ar": "التقارير التلقائية",  "name_fr": "Rapports automatiques", "category": "automation",    "icon": "FileText",      "default": True,  "desc_ar": "إرسال تقارير يومية وأسبوعية",       "desc_fr": "Envoi rapports auto"},
     {"key": "auto_backup",      "name_ar": "النسخ الاحتياطي",    "name_fr": "Sauvegarde auto",       "category": "automation",    "icon": "Database",      "default": True,  "desc_ar": "نسخ تلقائية لقواعد البيانات",       "desc_fr": "Sauvegardes automatiques"},
     # ── AI ──
@@ -50,6 +50,33 @@ CATEGORY_LABELS = {
 }
 
 _FLAGS_BY_KEY = {f["key"]: f for f in PLATFORM_FEATURES}
+
+# Canonical opt-in features: default DISABLED unless explicitly enabled in
+# plan features or tenant features_override (mirrors AuthContext.js OPT_IN_FEATURES).
+OPT_IN_FEATURES: frozenset[str] = frozenset({
+    "ecommerce_hub",
+    "production",
+    "real_estate_crm",
+    "rental",
+    "restaurant",
+})
+
+# Cross-vocabulary aliases unifying PLATFORM_FEATURES, MODULES_MAP gates, and
+# frontend/tenant features_override keys without breaking legacy overrides.
+FEATURE_KEY_ALIASES: dict[str, tuple[str, ...]] = {
+    "loyalty": ("loyalty_points",),
+    "loyalty_points": ("loyalty",),
+    "repair_tracking": ("maintenance",),
+    "maintenance": ("repair_tracking",),
+    "ai_chat": ("ai_bots",),
+    "ai_agents": ("ai_bots",),
+    "ai_bots": ("ai_chat", "ai_agents"),
+    "auto_backup": ("backup",),
+    "backup": ("auto_backup",),
+    "digital_services": ("iptv",),
+    "iptv": ("digital_services",),
+}
+
 
 
 class FeatureFlagManager:

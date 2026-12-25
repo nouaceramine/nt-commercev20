@@ -21,7 +21,7 @@ def _sanitize(data: dict) -> dict:
 
 def create_orders_routes(db, get_current_user, get_tenant_admin):
     repo = BaseRepository(lambda: db["orders"])  # lazy: resolve per-request (tenant-aware)
-    router = APIRouter(prefix="/orders", tags=["Orders"])
+    router = APIRouter(prefix="/orders", tags=["Orders"], deprecated=True)
 
     @router.get("")
     # p647-012: bound the window params — skip=-1 used to die ValueError 500

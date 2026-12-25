@@ -8893,3 +8893,16 @@ short_id للمستأجر الناشر). يُسحب مرة واحدة عند أ�
 - **`backend/routes/accounting/accounting_routes.py`:** fixed ghost `expense_date` field in `GET/POST /accounting/expenses` to read/filter/sort canonical `date` with legacy `expense_date` fallback (restores all 74 expenses on `nt_rs_2327`).
 - **`backend/routes/ai/chat_routes.py`:** added `_sum_cogs()` and unified `get_profit` & `GET /insights` with real COGS from `items.purchase_price` (`gross_profit = revenue - cogs`, `net_profit = revenue - cogs - expenses`, plus `missing_cost_items`). Matches `/reports` on `nt_rt_0004` (`1,483.33` / `31.08%`).
 - **Verification:** `ruff` **0 errors**, `pytest` **203/203 passed**, build `0` `.map` files, deployed live (`main.js` `200`).
+
+## 2026-12-25 13:47 UTC ? Reachability Audit Fixes & Dead Code Cleanup
+- **Bundle:** `/static/js/main.57f5968b.js` (`0` `.map` files)
+- **Backup:** `/opt/ntcommerce/backups/reachability_fix_20261225/`
+- **Changes:**
+  - Removed verified dead code: `backend/routes/ecom_routes.py` (`18L`) and `frontend/src/pages/tenant/` (`7` files, `721L`).
+  - Updated `backend/core/feature_flags.py`: fixed robot count (`14` ? `15`), added canonical `OPT_IN_FEATURES` and `FEATURE_KEY_ALIASES`.
+  - Seeded all `23` `PLATFORM_FEATURES` into `ntcommerce.platform_features` via `$setOnInsert` (`+22` inserted, `total=23`).
+  - Hardened `backend/utils/feature_guard.py` (poison guards, alias resolution, opt-in default-deny, `super_admin` bypass) and wired `make_require_feature(get_current_user)` in `backend/main.py` for verified-safe opt-in routers (`crm_routes`, `crm_growth_routes`, `rental_routes`, `production_routes`).
+  - Marked `20` replaced/duplicate OpenAPI operations `deprecated=True` (`/api/defective-products*`, `/api/recharges`, `/api/orders*`, `/api/spare-parts*`).
+  - Fixed `frontend/src/contexts/FeatureFlagContext.js` to respect a genuine empty `enabled: []` server response while keeping fail-open only on network error.
+  - Added `backend/tests/test_feature_audit_contracts.py` (`9` contract/regression tests).
+- **Verification:** `ruff check --no-cache` `All checks passed!`, `pytest` `212 passed, 8 warnings in 12.15s`, `OPENAPI_DEPRECATED_OPS=20`, `DB_PF_COUNT=23`.
