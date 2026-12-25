@@ -19,6 +19,7 @@ import { GripVertical, Check, X } from 'lucide-react';
 import apiClient from '../lib/apiClient';
 import { toast } from 'sonner';
 import { defaultMenuSections } from '../config/sidebarMenu';
+import { buildSidebarReorderPayload } from './sidebarOrder';
 
 // One draggable sub-item row
 function SortableItem({ id, label, Icon, data }) {
@@ -94,16 +95,23 @@ function SortableSection({ section, language: _language }) {
   );
 }
 
+const toReorderSections = (navSections) => navSections.map(s => ({
+  id: s.id,
+  title: s.title,
+  icon: s.icon,
+  items: (s.items || []).map(it => ({ path: it.path, label: it.label, icon: it.icon })),
+}));
+
 export function SidebarReorder({ navSections, language, onClose, onSaved }) {
   const isRTL = language === 'ar';
-  const [sections, setSections] = useState(() =>
-    navSections.map(s => ({
-      id: s.id,
-      title: s.title,
-      icon: s.icon,
-      items: (s.items || []).map(it => ({ path: it.path, label: it.label, icon: it.icon })),
-    }))
-  );
+  const [sections, setSections] = useState(() => toReorderSections(navSections));
+  // Layout may initially render defaults while the saved order request is still
+  // in flight. Sync when its actual navigation signature changes, otherwise a
+  // fast open+save could turn a saved hidden item back into a visible one.
+  const navSignature = JSON.stringify(navSections.map(s => [s.id, s.title, (s.items || []).map(i => [i.path, i.label])]));
+  useEffect(() => {
+    setSections(toReorderSections(navSections));
+  }, [navSignature]); // eslint-disable-line react-hooks/exhaustive-deps
   const [saving, setSaving] = useState(false);
   // The currently persisted sidebar order (full fidelity: visibility + custom
   // bilingual metadata + hidden/feature-gated items). We MERGE onto this so
@@ -174,89 +182,11 @@ export function SidebarReorder({ navSections, language, onClose, onSaved }) {
   // carries forward each item/section's saved `visible` flag and custom bilingual
   // metadata, and preserves hidden / feature-gated / custom items & sections that
   // aren't part of the inline reorder UI.
-  const buildPayload = () => {
-    const canonById = {};
-    defaultMenuSections.forEach(s => { canonById[s.id] = s; });
-
-    const base = (Array.isArray(savedOrder) && savedOrder.length && savedOrder[0]?.items)
-      ? savedOrder
-      : defaultMenuSections;
-    const baseById = {};
-    base.forEach(s => { baseById[s.id] = s; });
-
-    const cloneItem = (it) => ({
-      id: it.id || it.path,
-      path: it.path,
-      icon: it.icon || 'Package',
-      labelAr: it.labelAr,
-      labelFr: it.labelFr,
-      visible: it.visible !== false,
-    });
-
-    // uiItemPaths: new order of the visible items as arranged in the UI (or null
-    // when this section wasn't shown in the UI — then keep base order untouched).
-    const buildSection = (sectionId, uiItemPaths) => {
-      const def = baseById[sectionId] || canonById[sectionId];
-      if (!def) return null;
-      const baseItems = def.items || [];
-      const byPath = {};
-      baseItems.forEach(i => { byPath[i.path] = i; });
-      const canonByPath = {};
-      (canonById[sectionId]?.items || []).forEach(i => { canonByPath[i.path] = i; });
-
-      let orderedItems;
-      if (uiItemPaths && uiItemPaths.length) {
-        const uiSet = new Set(uiItemPaths);
-        const head = uiItemPaths.map(p => {
-          const src = byPath[p] || canonByPath[p];
-          return src
-            ? { ...cloneItem(src), visible: true }
-            : { id: p, path: p, icon: 'Package', labelAr: p, labelFr: p, visible: true };
-        });
-        // Items not in the UI (hidden / feature-gated) keep their order & flags.
-        const tail = baseItems.filter(i => !uiSet.has(i.path)).map(cloneItem);
-        orderedItems = [...head, ...tail];
-      } else {
-        orderedItems = baseItems.map(cloneItem);
-      }
-
-      return {
-        id: def.id,
-        titleAr: def.titleAr,
-        titleFr: def.titleFr,
-        icon: def.icon || 'Package',
-        visible: def.visible !== false,
-        isCustom: def.isCustom || false,
-        items: orderedItems,
-      };
-    };
-
-    const uiSectionIds = sections.map(s => s.id);
-    const uiItemPathsBySection = {};
-    sections.forEach(s => { uiItemPathsBySection[s.id] = s.items.map(i => i.path); });
-
-    const payload = [];
-    // 1) Sections shown in the UI, in their new order.
-    uiSectionIds.forEach(id => {
-      const sec = buildSection(id, uiItemPathsBySection[id]);
-      if (sec) payload.push(sec);
-    });
-    // 2) Base sections not shown in the UI (hidden / feature-gated) — preserved.
-    base.forEach(s => {
-      if (!uiSectionIds.includes(s.id)) {
-        const sec = buildSection(s.id, null);
-        if (sec) payload.push(sec);
-      }
-    });
-    // 3) Canonical sections never saved before (newly added) — append at end.
-    defaultMenuSections.forEach(s => {
-      if (!uiSectionIds.includes(s.id) && !baseById[s.id]) {
-        const sec = buildSection(s.id, null);
-        if (sec) payload.push(sec);
-      }
-    });
-    return payload;
-  };
+  const buildPayload = () => buildSidebarReorderPayload({
+    uiSections: sections,
+    savedOrder,
+    canonicalSections: defaultMenuSections,
+  });
 
   const handleSave = async () => {
     try {

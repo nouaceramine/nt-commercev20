@@ -89,6 +89,7 @@ import {
 import { UnifiedSearch } from './UnifiedSearch';
 import { GlobalSearchModal } from './GlobalSearchModal';
 import { defaultMenuSections } from '../config/sidebarMenu';
+import { mergeSidebarSections } from './sidebarOrder';
 
 // Helper function to determine AI context based on current page
 const _getAIContext = (pathname) => {
@@ -587,7 +588,7 @@ export const Layout = ({ children }) => {
       icon: Factory,
       items: [
         { path: '/production', icon: Factory, label: language === 'ar' ? 'الإنتاج' : 'Production' },
-        { path: '/cost-control', icon: BarChart3, label: language === 'ar' ? 'ضبط التكاليف' : 'Contrôle des coûts' },
+        { path: '/cost-control', icon: BarChart3, label: language === 'ar' ? 'التكاليف والربحية' : 'Coûts & rentabilité' },
       ]
     },
     {
@@ -812,7 +813,7 @@ export const Layout = ({ children }) => {
         { path: '/inventory-count', icon: ClipboardList, label: language === 'ar' ? 'جرد المخزون' : 'Inventaire', subFeature: 'inventory_count' },
         { path: '/price-history', icon: History, label: language === 'ar' ? 'سجل الأسعار' : 'Historique prix' },
         { path: '/production', icon: ChefHat, label: language === 'ar' ? 'الوصفات والإنتاج' : 'Recettes & production', featureKey: 'production' },  // p603
-        { path: '/cost-control', icon: BarChart3, label: language === 'ar' ? 'ضبط التكاليف' : 'Contrôle des coûts', featureKey: 'production' },
+        { path: '/cost-control', icon: BarChart3, label: language === 'ar' ? 'التكاليف والربحية' : 'Coûts & rentabilité', featureKey: 'production' },
         { path: '/extras-manager', icon: UtensilsCrossed, label: language === 'ar' ? 'الإضافات والمحذوفات' : 'Suppléments & retraits' },  // p621
       ]
     },
@@ -919,83 +920,15 @@ export const Layout = ({ children }) => {
       ? filterNavSectionsForCashier(tenantBaseSections)
       : filterNavSections(tenantBaseSections);
 
-  // Build navSections from customSidebarOrder if available
-  const navSections = (() => {
-    const dedupeSections = (sections) => sections.map(section => ({
-      ...section,
-      items: Array.from(new Map(section.items.map(i => [i.path, i])).values()),
-    }));
-    if (!customSidebarOrder) return dedupeSections(defaultNavSections);
-    
-    // Create a map of default sections for quick lookup
-    const defaultMap = {};
-    defaultNavSections.forEach(section => {
-      defaultMap[section.id] = section;
-    });
-    
-    // Build sections based on custom order
-    const built = customSidebarOrder
-      .filter(customSection => customSection.visible !== false)
-      .map(customSection => {
-        const defaultSection = defaultMap[customSection.id];
-        if (defaultSection) {
-          // Use default section but apply custom item order and visibility
-          const customItemPaths = [...new Set(
-            customSection.items
-              .filter(item => item.visible !== false)
-              .map(item => item.path)
-          )];
-          
-          const orderedItems = customItemPaths
-            .map(path => defaultSection.items.find(item => item.path === path))
-            .filter(Boolean);
-          
-          return {
-            ...defaultSection,
-            title: language === 'ar' ? customSection.titleAr : customSection.titleFr,
-            icon: iconMap[customSection.icon] || defaultSection.icon,
-            items: orderedItems.length > 0 ? orderedItems : defaultSection.items
-          };
-        }
-        
-        // Built-in section that is absent from defaults (filtered out by feature flag
-        // or admin gating). Do NOT render it from saved custom data — that would bypass
-        // isAdmin/feature filtering and expose admin-only sections to non-admins. Skip it.
-        if (!customSection.isCustom) {
-          return null;
-        }
-
-        // Truly user-created custom section - convert from saved format
-        return {
-          id: customSection.id,
-          title: language === 'ar' ? customSection.titleAr : customSection.titleFr,
-          icon: iconMap[customSection.icon] || Package,
-          items: customSection.items
-            .filter(item => item.visible !== false)
-            .map(item => ({
-              path: item.path,
-              icon: iconMap[item.icon] || Package,
-              label: language === 'ar' ? item.labelAr : item.labelFr
-            }))
-        };
-      })
-      .filter(Boolean)
-      .filter(section => section.items.length > 0);
-
-    // Final dedupe pass: ensure each section.items has unique paths. This
-    // silences the React duplicate-key warning when sections are merged from
-    // multiple sources (defaults + custom order + built-in items).
-    const dedupedBuilt = dedupeSections(built);
-    if (dedupedBuilt.length === 0) {
-      const hasResolvableSavedSection = customSidebarOrder.some(
-        customSection => defaultMap[customSection.id] || customSection.isCustom === true
-      );
-      if (!hasResolvableSavedSection) {
-        return dedupeSections(defaultNavSections);
-      }
-    }
-    return dedupedBuilt;
-  })();
+  // Apply saved order after feature/role filtering. New default links and
+  // sections absent from an old saved payload are appended, never discarded.
+  const navSections = mergeSidebarSections({
+    defaultSections: defaultNavSections,
+    savedOrder: customSidebarOrder,
+    language,
+    iconMap,
+    fallbackIcon: Package,
+  });
 
   // Auto-expand section containing active page
   useEffect(() => {

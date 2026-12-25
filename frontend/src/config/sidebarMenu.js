@@ -237,6 +237,7 @@ export const defaultMenuSections = [
     isCustom: false,
     items: [
       { id: 'production', path: '/production', icon: 'Factory', labelAr: 'الإنتاج', labelFr: 'Production', visible: true },
+      { id: 'cost-control', path: '/cost-control', icon: 'BarChart3', labelAr: 'التكاليف والربحية', labelFr: 'Coûts & rentabilité', visible: true },
     ]
   },
   {
