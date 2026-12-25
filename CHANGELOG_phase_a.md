@@ -15,3 +15,4 @@
 - Tests: test_prod_c_f9_f15/f10/f11/f12/f14 (61) — الإجمالي 130/130 مع A+B+F13.
 - **F14-UI (p663)**: زر «إيداع في الخزنة» + حوار في CashManagementPage (staging-verified live).
 - **F11-UI (p661)**: حقول الوحدات في تبويب المخزون بنموذجَي المنتج (staging-verified live).
+- **F1-إتمام (p664)**: تعديل الكمية اليدوي عبر PUT /products يُسجَّل الآن في stock_movements (source=adjust، note «تعديل يدوي عبر شاشة المنتج»، داخل نفس المعاملة، created_by) — أُغلقت الفجوة الموثقة الوحيدة لدفتر F1. 5/5 + تراجع المنتجات 39/39.

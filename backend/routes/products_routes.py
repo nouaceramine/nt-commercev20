@@ -832,6 +832,19 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
                                         product_quantity_before=old_quantity, session=tx_session,
                                         allow_negative=True,  # p501: absolute quantity set follows the product, even under drift
                                     )
+                                # p664/F1-إتمام: التعديل اليدوي للكمية يُسجَّل
+                                # في دفتر الحركات — يغلق الفجوة الموثقة الوحيدة
+                                # (كانت التعديلات اليدوية تغيّر الرصيد بلا أثر).
+                                from services.stock_ledger import record_movement as _rec_mv
+                                await _rec_mv(
+                                    db, product_id=product_id,
+                                    change=new_quantity - old_quantity,
+                                    source="adjust",
+                                    reference_id=product_id,
+                                    created_by=changed_by,
+                                    note="تعديل يدوي عبر شاشة المنتج",
+                                    session=tx_session,
+                                )
                         update_data["updated_at"] = now
                         await db.products.update_one({"id": product_id}, {"$set": update_data}, session=tx_session)
                         await _audit_product("update", product_id, product.get("name_ar") or product.get("name_en") or "",
