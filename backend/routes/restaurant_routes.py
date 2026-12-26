@@ -18,6 +18,83 @@ import math
 logger = logging.getLogger(__name__)
 
 
+# ============ p666: برنامج العمال — أجر بفترة (يومي/أسبوعي/شهري) + دوام + بوابة رصيد QR ============
+
+# قاسم التحويل للمعدل اليومي الفعّال: الأسبوع = 6 أيام عمل، الشهر = 30 يومًا
+# (مقام ثابت متوقَّع — مثل عرف payroll_mode الشهري لكن بلا تذبذب أيام الشهر).
+WAGE_PERIOD_DIVISORS = {"daily": 1, "weekly": 6, "monthly": 30}
+WAGE_PERIODS = tuple(WAGE_PERIOD_DIVISORS)  # ("daily", "weekly", "monthly")
+
+
+def effective_daily_wage(amount, period="daily"):
+    """p666: المعدل اليومي الفعّال من أجر الفترة.
+
+    amount: أجر الفترة (يوم/أسبوع/شهر) — يرجع أجر يوم الحضور الواحد.
+    فترة مجهولة أو مبلغ غير موجب/فوق السقف ⇒ ValueError (المسار يحوّله 400).
+    """
+    if period not in WAGE_PERIOD_DIVISORS:
+        raise ValueError("فترة الأجر يجب أن تكون daily أو weekly أو monthly")
+    x = finite_or_zero(amount)
+    if x <= 0 or x > 1e12:
+        raise ValueError("الأجر يجب أن يكون أكبر من صفر وضمن الحد المسموح")
+    return round(x / WAGE_PERIOD_DIVISORS[period], 2)
+
+
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def clean_hhmm(v):
+    """p666: وقت الدوام «HH:MM» — الفارغ يمرّ (بلا دوام)، غير المطابق ⇒ ValueError."""
+    s = (v or "").strip()
+    if not s:
+        return ""
+    if not _HHMM_RE.match(s):
+        raise ValueError("صيغة الوقت يجب أن تكون HH:MM")
+    return s
+
+
+def clean_work_days(days):
+    """p666: أيام العمل بصيغة JS (0=الأحد … 6=السبت) — فريدة مرتبة، None ⇒ []."""
+    if days is None:
+        return []
+    # صارم: أعداد صحيحة JSON فقط (لا نصوص "1" ولا bool) — إدخال مشوّه = رفض صريح
+    try:
+        vals = list(days)
+    except TypeError:
+        raise ValueError("أيام العمل يجب أن تكون أرقامًا من 0 إلى 6")
+    if any(not isinstance(d, int) or isinstance(d, bool) or d < 0 or d > 6
+           for d in vals):
+        raise ValueError("أيام العمل يجب أن تكون أرقامًا من 0 إلى 6")
+    return sorted(set(vals))
+
+
+def _wfin_cap(v):
+    """p666: تثبيت مبلغ عند السقف — نفس عقيدة _fnum (p599-001) لكن نقي للاختبار."""
+    x = finite_or_zero(v)
+    return max(-1e12, min(1e12, x))
+
+
+def compute_worker_fin(present_dates, daily_wage, advances, payouts):
+    """p666: نواة احتساب رصيد العامل — نقية قابلة للاختبار، تتقاسمها
+    مسارات الإدارة وبوابة QR العامة حتى لا ينحرف رصيدان لعامل واحد.
+
+    present_dates: تواريخ الحضور (قد تتكرر مخزنًا — تُحسب الأيام المميزة
+    نصية التاريخ فقط، عقيدة p637-005). المبالغ الخام قد تكون مسمومة.
+    """
+    wage = _wfin_cap(daily_wage)
+    days = len({d for d in (present_dates or []) if isinstance(d, str)})
+    accrued = round(days * wage, 2)
+    adv = round(sum(_wfin_cap(a) for a in (advances or [])), 2)
+    pay = round(sum(_wfin_cap(p) for p in (payouts or [])), 2)
+    return {
+        "present_days": days,
+        "wages_accrued": accrued,
+        "advances_total": adv,
+        "payouts_total": pay,
+        "balance": round(accrued - adv - pay, 2),
+    }
+
+
 class TableCreate(BaseModel):
     name: str
     seats: int = 4
@@ -3528,9 +3605,18 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
     # يغلق NaN/±inf عند pydantic (422)، والسقوف النصية تغلق الحمولات الجامحة.
     class WorkerCreate(BaseModel):
         name: str = Field(max_length=200)
-        daily_wage: float = Field(allow_inf_nan=False)
+        # p666: أصبح اختياريًا — العملاء الجدد يرسلون wage_amount + wage_period،
+        # والقديمون يرسلون daily_wage مباشرة (السلوك القديم محفوظ حرفيًا).
+        daily_wage: Optional[float] = Field(default=None, allow_inf_nan=False)
         role: Optional[str] = Field(default="", max_length=100)
         phone: Optional[str] = Field(default="", max_length=50)
+        # p666: أجر بفترة (يومي/أسبوعي/شهري) + دوام العامل ومهمته.
+        # الافتراضي None عمدًا: «أُرسلت الفترة صراحة» إشارة حساب في _resolve_wage.
+        wage_period: Optional[str] = Field(default=None, max_length=10)
+        wage_amount: Optional[float] = Field(default=None, allow_inf_nan=False)
+        work_start: Optional[str] = Field(default="", max_length=5)
+        work_end: Optional[str] = Field(default="", max_length=5)
+        work_days: Optional[List[int]] = None
 
     class WorkerUpdate(BaseModel):
         name: Optional[str] = Field(default=None, max_length=200)
@@ -3538,6 +3624,12 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         role: Optional[str] = Field(default=None, max_length=100)
         phone: Optional[str] = Field(default=None, max_length=50)
         active: Optional[bool] = None
+        # p666
+        wage_period: Optional[str] = Field(default=None, max_length=10)
+        wage_amount: Optional[float] = Field(default=None, allow_inf_nan=False)
+        work_start: Optional[str] = Field(default=None, max_length=5)
+        work_end: Optional[str] = Field(default=None, max_length=5)
+        work_days: Optional[List[int]] = None
 
     class AttendanceBody(BaseModel):
         date: Optional[str] = Field(default=None, max_length=40)
@@ -3610,6 +3702,45 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             "balance": round(accrued - adv_total - pay_total, 2),
         }
 
+    def _resolve_wage(data_amount, data_period, data_daily,
+                      cur_amount=None, cur_period=None, cur_daily=None):
+        """p666: يحسم (wage_amount, wage_period, daily_wage) من المدخل والمخزون.
+
+        - أُرسل wage_amount صراحة ⇒ فترة من المدخل أو المخزون (افتراضي daily).
+        - أُرسلت wage_period فقط ⇒ يُعاد حساب المعدل من wage_amount المخزون
+          (أو daily_wage كأجر فترة يومية للعمال القدامى).
+        - أُرسل daily_wage فقط ⇒ السلوك القديم: فترة يومية والمبلغ هو المعدل.
+        """
+        period = (data_period or cur_period or "daily").strip() or "daily"
+        if data_amount is not None:
+            base = float(data_amount)
+        elif data_period is not None:
+            base = cur_amount if cur_amount is not None else cur_daily
+            if base is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="لا يمكن تغيير الفترة قبل تحديد مبلغ الأجر")
+            base = float(base)
+        else:
+            period = "daily"
+            base = float(data_daily)
+        try:
+            wage = effective_daily_wage(base, period)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return round(base, 2), period, wage
+
+    async def _ensure_portal_token(wid: str, doc: Optional[dict] = None) -> str:
+        """p666: رمز بوابة الرصيد — يُولَّد كسولًا للعمال ما قبل p666."""
+        doc = doc if doc is not None else await db.workers.find_one(
+            {"id": wid}, {"_id": 0, "portal_token": 1})
+        tok = (doc or {}).get("portal_token")
+        if isinstance(tok, str) and len(tok) >= 16:
+            return tok
+        tok = secrets.token_urlsafe(24)
+        await db.workers.update_one({"id": wid}, {"$set": {"portal_token": tok}})
+        return tok
+
     @router.get("/workers")
     async def list_workers(user: dict = Depends(_workers_view)):
         ws = await db.workers.find({}, {"_id": 0}).sort("created_at", 1).to_list(500)
@@ -3622,8 +3753,9 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 skipped += 1
                 continue
             # p599-001: الحقل الخام نفسه قد يكون مسمومًا (موروث ما قبل الجدران)
-            out.append({**w, "daily_wage": _fnum(w.get("daily_wage")),
-                        **await _worker_fin(w["id"])})
+            out.append({**{k: v for k, v in w.items() if k != "portal_token"},
+                        "daily_wage": _fnum(w.get("daily_wage")),
+                        **await _worker_fin(w["id"])})  # p666: الرمز لا يُسرَّب في القوائم — يُجلب من /qr حصرًا
         return {"workers": out, "skipped_malformed": skipped}
 
     @router.post("/workers")
@@ -3633,22 +3765,30 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         name = (data.name or "").strip()
         if not name:
             raise HTTPException(status_code=400, detail="اسم العامل مطلوب")
-        wage = float(data.daily_wage or 0)
-        if not math.isfinite(wage) or wage <= 0:
-            raise HTTPException(
-                status_code=400, detail="الأجرة اليومية يجب أن تكون أكبر من صفر"
-            )
-        if wage > 1e12:  # p599-001: عقيدة السقف (P592-001)
-            raise HTTPException(
-                status_code=400, detail="الأجرة اليومية تتجاوز الحد المسموح"
-            )
+        if data.wage_amount is None and data.daily_wage is None:
+            raise HTTPException(status_code=400, detail="أدخل أجر العامل")
+        # p666: wage_amount بفترة (يومي/أسبوعي/شهري) أو daily_wage المباشر
+        base, period, wage = _resolve_wage(
+            data.wage_amount, data.wage_period, data.daily_wage)
+        try:
+            ws = clean_hhmm(data.work_start)
+            we = clean_hhmm(data.work_end)
+            wdays = clean_work_days(data.work_days)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
         doc = {
             "id": str(uuid.uuid4()),
             "name": name,
-            "daily_wage": round(wage, 2),
+            "daily_wage": wage,
+            "wage_amount": base,
+            "wage_period": period,
+            "work_start": ws,
+            "work_end": we,
+            "work_days": wdays,
             "role": (data.role or "").strip(),
             "phone": (data.phone or "").strip(),
             "active": True,
+            "portal_token": secrets.token_urlsafe(24),  # p666: رابط رصيد QR
             "created_at": _now().isoformat(),
             "created_by": user.get("name", ""),
         }
@@ -3663,17 +3803,32 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         upd = {}
         if data.name is not None and data.name.strip():
             upd["name"] = data.name.strip()
-        if data.daily_wage is not None:
-            _w = float(data.daily_wage)
-            if not math.isfinite(_w) or _w <= 0:
-                raise HTTPException(
-                    status_code=400, detail="الأجرة اليومية يجب أن تكون أكبر من صفر"
-                )
-            if _w > 1e12:  # p599-001
-                raise HTTPException(
-                    status_code=400, detail="الأجرة اليومية تتجاوز الحد المسموح"
-                )
-            upd["daily_wage"] = round(_w, 2)
+        # p666: أي مدخل أجر (مبلغ/فترة/معدل مباشر) يعيد حسم الثلاثية كاملة
+        if (data.wage_amount is not None or data.wage_period is not None
+                or data.daily_wage is not None):
+            cur = await db.workers.find_one(
+                {"id": wid},
+                {"_id": 0, "wage_amount": 1, "wage_period": 1, "daily_wage": 1})
+            if not cur:
+                raise HTTPException(status_code=404, detail="العامل غير موجود")
+            base, period, wage = _resolve_wage(
+                data.wage_amount, data.wage_period, data.daily_wage,
+                cur_amount=cur.get("wage_amount"),
+                cur_period=cur.get("wage_period"),
+                cur_daily=cur.get("daily_wage"))
+            upd["wage_amount"] = base
+            upd["wage_period"] = period
+            upd["daily_wage"] = wage
+        # p666: دوام العامل — None يعني «لا تغيّر»، "" يعني «امسح الدوام»
+        try:
+            if data.work_start is not None:
+                upd["work_start"] = clean_hhmm(data.work_start)
+            if data.work_end is not None:
+                upd["work_end"] = clean_hhmm(data.work_end)
+            if data.work_days is not None:
+                upd["work_days"] = clean_work_days(data.work_days)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
         if data.role is not None:
             upd["role"] = data.role.strip()
         if data.phone is not None:
@@ -3681,6 +3836,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         if data.active is not None:
             upd["active"] = bool(data.active)
         if upd:
+            upd["updated_at"] = _now().isoformat()  # p666: ختم كل عملية
             res = await db.workers.update_one({"id": wid}, {"$set": upd})
             if res.matched_count != 1:
                 raise HTTPException(status_code=404, detail="العامل غير موجود")
@@ -3800,6 +3956,26 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
     ):
         return await _add_money(wid, data, user, "worker_payouts")
 
+    # ---------- p666: رابط QR لرصيد العامل (بوابة عامة بلا دخول) ----------
+    @router.get("/workers/{wid}/qr")
+    async def worker_qr(wid: str, user: dict = Depends(_workers_view)):
+        w = await db.workers.find_one({"id": wid}, {"_id": 0, "portal_token": 1})
+        if not w:
+            raise HTTPException(status_code=404, detail="العامل غير موجود")
+        tok = await _ensure_portal_token(wid, w)
+        tid = str(user.get("tenant_id") or "")
+        return {"token": tok, "tenant_id": tid,
+                "portal_path": f"/worker-balance/{tid}/{tok}"}
+
+    @router.post("/workers/{wid}/qr/regenerate")
+    async def worker_qr_regenerate(wid: str, user: dict = Depends(_workers_edit)):
+        # تدوير الرمز يُبطل كل الروابط/QR السابقة فورًا
+        res = await db.workers.update_one(
+            {"id": wid}, {"$set": {"portal_token": secrets.token_urlsafe(24)}})
+        if res.matched_count != 1:
+            raise HTTPException(status_code=404, detail="العامل غير موجود")
+        return await worker_qr(wid, user)
+
     @router.get("/workers/{wid}/ledger")
     async def worker_ledger(wid: str, user: dict = Depends(_workers_view)):
         w = await db.workers.find_one({"id": wid}, {"_id": 0})
@@ -3807,13 +3983,18 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             raise HTTPException(status_code=404, detail="العامل غير موجود")
         wage = _fnum(w.get("daily_wage"))
         att = await db.worker_attendance.find(
-            {"worker_id": wid}, {"_id": 0, "date": 1, "present": 1}
+            {"worker_id": wid},
+            {"_id": 0, "date": 1, "present": 1, "recorded_at": 1, "recorded_by": 1}
         ).to_list(5000)
         adv = await db.worker_advances.find(
-            {"worker_id": wid}, {"_id": 0, "date": 1, "amount": 1, "notes": 1}
+            {"worker_id": wid},
+            {"_id": 0, "date": 1, "amount": 1, "notes": 1,
+             "created_at": 1, "created_by": 1}
         ).to_list(5000)
         pays = await db.worker_payouts.find(
-            {"worker_id": wid}, {"_id": 0, "date": 1, "amount": 1, "notes": 1}
+            {"worker_id": wid},
+            {"_id": 0, "date": 1, "amount": 1, "notes": 1,
+             "created_at": 1, "created_by": 1}
         ).to_list(5000)
         rows = []
         # p637-005: صفوف الحضور تُدمج باليوم (الحاضر يُفضَّل) — التكرار
@@ -3832,6 +4013,9 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 "present": _pr,
                 "amount": wage if _pr else 0,
                 "notes": "",
+                # p666: وقت العملية ومسجّلها — تاريخ اليوم وحده لا يكفي للمراجعة
+                "time": _txt(a.get("recorded_at")),
+                "by": _txt(a.get("recorded_by")),
             })
         # p637-003: تاريخ مالي مخزن غير نصي (رقم 5 مثلًا) كان يكسر فرز الدفتر
         # TypeError ⇒ 500 (مقاس) — التاريخ والملاحظات يُعقمان نصيًا (_txt).
@@ -3842,6 +4026,8 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 "present": None,
                 "amount": _fnum(x.get("amount")),
                 "notes": _txt(x.get("notes")),
+                "time": _txt(x.get("created_at")),   # p666
+                "by": _txt(x.get("created_by")),     # p666
             })
         for x in pays:
             rows.append({
@@ -3850,6 +4036,8 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 "present": None,
                 "amount": _fnum(x.get("amount")),
                 "notes": _txt(x.get("notes")),
+                "time": _txt(x.get("created_at")),   # p666
+                "by": _txt(x.get("created_by")),     # p666
             })
         rows.sort(key=lambda r: r["date"], reverse=True)
         return {"worker": {**w, "daily_wage": wage}, "rows": rows,
@@ -10638,6 +10826,84 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         out = _order_out(doc)
         out["payment"] = n.get("payment") or "debt"
         return out
+
+    # ---------- p666: بوابة رصيد العامل العامة — رابط QR بلا تسجيل دخول ----------
+    @router.get("/public/worker-portal/{tenant_id}/{token}")
+    async def public_worker_portal(tenant_id: str, token: str):
+        from config.database import get_tenant_db
+
+        t = await _qr_tenant(tenant_id)
+        tdb = get_tenant_db(tenant_id)
+        # الرمز 192-بت عشوائي — لا يُخمَّن، ولا فهرسة له بالاسم عمدًا
+        w = await tdb.workers.find_one({"portal_token": token}, {"_id": 0})
+        if not w:
+            raise HTTPException(status_code=404, detail="غير موجود")
+        wid = w.get("id")
+        att = await tdb.worker_attendance.find(
+            {"worker_id": wid},
+            {"_id": 0, "date": 1, "present": 1, "recorded_at": 1}
+        ).to_list(5000)
+        adv = await tdb.worker_advances.find(
+            {"worker_id": wid},
+            {"_id": 0, "date": 1, "amount": 1, "notes": 1, "created_at": 1}
+        ).to_list(5000)
+        pays = await tdb.worker_payouts.find(
+            {"worker_id": wid},
+            {"_id": 0, "date": 1, "amount": 1, "notes": 1, "created_at": 1}
+        ).to_list(5000)
+        fin = compute_worker_fin(
+            [a.get("date") for a in att if a.get("present")],
+            w.get("daily_wage"),
+            [a.get("amount") for a in adv],
+            [x.get("amount") for x in pays],
+        )
+        wage = _wfin_cap(w.get("daily_wage"))
+        rows = []
+        seen_att = {}
+        for a in att:
+            _ad = a.get("date") if isinstance(a.get("date"), str) else ""
+            _pr = bool(a.get("present"))
+            _prev = seen_att.get(_ad)
+            if _prev is None or (_pr and not _prev[1]):
+                seen_att[_ad] = (a, _pr)
+        for _ad, (a, _pr) in seen_att.items():
+            rows.append({
+                "kind": "attendance", "date": _ad, "present": _pr,
+                "amount": wage if _pr else 0, "notes": "",
+                "time": a.get("recorded_at")
+                if isinstance(a.get("recorded_at"), str) else "",
+            })
+        for src, kind in ((adv, "advance"), (pays, "payout")):
+            for x in src:
+                rows.append({
+                    "kind": kind,
+                    "date": x.get("date") if isinstance(x.get("date"), str) else "",
+                    "present": None,
+                    "amount": _wfin_cap(x.get("amount")),
+                    "notes": x.get("notes") if isinstance(x.get("notes"), str) else "",
+                    "time": x.get("created_at")
+                    if isinstance(x.get("created_at"), str) else "",
+                })
+        rows.sort(key=lambda r: r["date"], reverse=True)
+        return {
+            "restaurant_name": t.get("company_name") or t.get("name") or "",
+            "worker": {
+                "name": w.get("name") or "",
+                "role": w.get("role") or "",
+                "phone": "",  # لا يُكشف هاتف العامل في صفحة عامة
+                "wage_period": w.get("wage_period") or "daily",
+                "wage_amount": _wfin_cap(w.get("wage_amount")
+                                         if w.get("wage_amount") is not None
+                                         else w.get("daily_wage")),
+                "daily_wage": wage,
+                "work_start": w.get("work_start") or "",
+                "work_end": w.get("work_end") or "",
+                "work_days": w.get("work_days") or [],
+                "active": w.get("active") is not False,
+            },
+            "rows": rows[:100],
+            **fin,
+        }
 
     @router.get("/public/board/{tenant_id}")
     async def public_order_board(tenant_id: str):
