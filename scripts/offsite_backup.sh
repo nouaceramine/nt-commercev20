@@ -23,9 +23,20 @@ echo "[$TS] start" >> "$LOG"
 ARCHIVE=$(ls -t "$BASE"/daily/*/mongo.archive.gz 2>/dev/null | head -1)
 [ -z "$ARCHIVE" ] && { echo "[$TS] ALERT no daily archive" >> "$LOG"; /opt/ntcommerce/scripts/alert.sh "لا توجد نسخة يومية لتشفيرها!"; exit 1; }
 
+# Remediation (SEC-M-10): refuse to package/push a stale daily dump (e.g. yesterday's if today's failed).
+ARC_EPOCH=$(stat -c %Y "$ARCHIVE" 2>/dev/null || echo 0)
+NOW_EPOCH=$(date +%s)
+AGE_SEC=$((NOW_EPOCH - ARC_EPOCH))
+if [ "$ARC_EPOCH" -le 0 ] || [ "$AGE_SEC" -gt 93600 ]; then
+  echo "[$TS] ALERT stale daily archive ($ARCHIVE, age=${AGE_SEC}s) — refusing offsite run" >> "$LOG"
+  /opt/ntcommerce/scripts/alert.sh "أحدث نسخة يومية قديمة أو فشل نسخ اليوم — تم إيقاف النسخ الخارجي المضلل" || true
+  exit 1
+fi
+
 STAMP=$(basename "$(dirname "$ARCHIVE")")
 DAILY_DIR="$BASE/daily/$STAMP"
 mkdir -p "$STAGE"
+chmod 700 "$STAGE"
 ENC="$STAGE/ntbackup_$STAMP.tar.gz.gpg"
 PKG="/tmp/ntbackup_${STAMP}_$$.tar.gz"
 
@@ -46,6 +57,7 @@ if ! gpg --batch --yes --pinentry-mode loopback --passphrase-file "$KEYFILE" \
   exit 1
 fi
 rm -f "$PKG"
+chmod 600 "$ENC"
 
 # 3) push off-site if the rclone remote exists
 if rclone listremotes 2>/dev/null | grep -q '^offsite:$'; then
