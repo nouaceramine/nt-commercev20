@@ -1503,6 +1503,7 @@ async def get_tax_summary(
     ]
     revenue_accounts, expense_accounts = [], []
     revenue_total = cogs_total = operating_total = 0.0
+    turnover_caht_70 = 0.0
     entries_count = await db.journal_entries.count_documents({"date": {"$gte": start, "$lt": end_excl}})
     async for row in db.journal_entries.aggregate(pipeline):
         code = str(row.get("_id") or "")
@@ -1511,6 +1512,8 @@ async def get_tax_summary(
             revenue_total += amt
             if amt:
                 revenue_accounts.append({"account_code": code, "account_name": row.get("account_name"), "amount": amt})
+            if code.startswith("70"):
+                turnover_caht_70 += amt
         elif code.startswith("600"):
             amt = round(row["total_debit"] - row["total_credit"], 2)
             cogs_total += amt
@@ -1523,6 +1526,7 @@ async def get_tax_summary(
                 expense_accounts.append({"account_code": code, "account_name": row.get("account_name"), "amount": amt})
 
     revenue_total = round(revenue_total, 2)
+    turnover_caht_70 = round(turnover_caht_70, 2)
     cogs_total = round(cogs_total, 2)
     operating_total = round(operating_total, 2)
     deductible = round(cogs_total + operating_total, 2)
@@ -1559,8 +1563,10 @@ async def get_tax_summary(
         "tax_rate": tax_rate,
         "estimated_tax": round(taxable_income * tax_rate, 2),
         "tax_breakdown": {
-            "TAP": round(revenue_total * _tap_r, 2),
-            "tap_base": "revenue_total",
+            "TAP": round(turnover_caht_70 * _tap_r, 2),
+            "turnover_caht": turnover_caht_70,
+            "non_turnover_class7_total": round(revenue_total - turnover_caht_70, 2),
+            "tap_base": "turnover_caht_70",
             "TVA": round(revenue_total * _tva_r, 2),
             "IBS": round(taxable_income * _ibs_r, 2),
         },
