@@ -108,6 +108,8 @@ const QrMenuPage = lazy(() => import("./pages/QrMenuPage"));  // p311
 const OrderBoardPage = lazy(() => import("./pages/OrderBoardPage"));  // p314
 const TvMenuPage = lazy(() => import("./pages/TvMenuPage"));  // p320
 const WorkerBalancePage = lazy(() => import("./pages/WorkerBalancePage"));  // p666
+const CostsPage = lazy(() => import("./pages/CostsPage"));  // p667
+const JobsPublicPage = lazy(() => import("./pages/JobsPublicPage"));  // p667
 const CustomerDisplayPage = lazy(() => import("./pages/CustomerDisplayPage"));  // p625
 const TvHubPage = lazy(() => import("./pages/TvHubPage"));  // p322
 const NeighborsPage = lazy(() => import("./pages/NeighborsPage"));  // p335
@@ -408,6 +410,7 @@ function AppRoutes() {
       <Route path="/kiosk/:tenantId" element={<KioskPage />} />  {/* p360: كشك الطلب الذاتي داخل المحل */}
       <Route path="/board/:tenantId" element={<OrderBoardPage />} />  {/* p314: public order status board */}
       <Route path="/worker-balance/:tenantId/:token" element={<WorkerBalancePage />} />  {/* p666: رصيد العامل عبر QR — عام بلا دخول */}
+      <Route path="/jobs/:tenantId" element={<JobsPublicPage />} />  {/* p667: استمارة التوظيف العامة — رابط إعلاني */}
       <Route path="/tv/menu/:tenantId" element={<TvMenuPage />} />  {/* p320: public TV menu board (live stock) */}
       <Route path="/customer-display" element={<CustomerDisplayPage />} />  {/* p625: شاشة الزبون الخلفية — عامة */}
       <Route path="/tv/catalog/:tenantId" element={<TvCatalogPage />} />  {/* p329: public catalog board — أي نشاط */}
@@ -1358,6 +1361,14 @@ function AppRoutes() {
         element={
           <ProtectedRoute featureKey="restaurant">
             <WorkersPage />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/costs"
+        element={
+          <ProtectedRoute featureKey="restaurant">
+            <CostsPage />
           </ProtectedRoute>
         }
       />

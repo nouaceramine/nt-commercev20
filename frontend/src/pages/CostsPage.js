@@ -1,0 +1,432 @@
+// p667: صفحة «التكاليف» — دمج العمال والمصاريف في سطح واحد.
+// تكلفة اليوم = أجور الحاضرين + الحصة اليومية من التكاليف الدورية + مصاريف اليوم.
+// تسديد مستحقات كل عامل، وتسديد كل تكلفة دورية لدورتها الحالية بنقرة.
+import { useState, useEffect, useCallback, useMemo } from 'react';
+import apiClient from '../lib/apiClient';
+import { errText } from '../lib/errorText';
+import { useLanguage } from '../contexts/LanguageContext';
+import { Layout } from '../components/Layout';
+import { Button } from '../components/ui/button';
+import { Input } from '../components/ui/input';
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from '../components/ui/dialog';
+import {
+  Wallet, Users, Receipt, RefreshCw, HandCoins, Banknote, QrCode,
+  Copy, Briefcase, Trash2, Plus, TrendingUp, Link2, CheckCircle2,
+  CalendarClock
+} from 'lucide-react';
+import { QRCodeSVG } from 'qrcode.react';
+import { toast } from 'sonner';
+
+const fmt = (n) => (Number(n) || 0).toLocaleString('fr-FR');
+const PERIOD_AR = { weekly: 'أسبوعي', monthly: 'شهري', quarterly: 'ربع سنوي', yearly: 'سنوي' };
+const STATUS_AR = { new: 'جديد', contacted: 'تم الاتصال', hired: 'تم التوظيف', rejected: 'مرفوض' };
+
+export default function CostsPage() {
+  const { language } = useLanguage();
+  const isAr = language === 'ar';
+  const today = new Date().toISOString().slice(0, 10);
+
+  const [date, setDate] = useState(today);
+  const [sum, setSum] = useState(null);      // ملخص التكاليف
+  const [boxId, setBoxId] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  // سلفة / تسديد عامل
+  const [moneyOpen, setMoneyOpen] = useState(null); // {kind, worker}
+  const [moneyAmt, setMoneyAmt] = useState('');
+  const [moneyNotes, setMoneyNotes] = useState('');
+
+  // QR عامل
+  const [qr, setQr] = useState(null);
+
+  // مصروف سريع
+  const [expOpen, setExpOpen] = useState(false);
+  const [expTitle, setExpTitle] = useState('');
+  const [expAmt, setExpAmt] = useState('');
+
+  // طلبات التوظيف
+  const [appsOpen, setAppsOpen] = useState(false);
+  const [apps, setApps] = useState(null);    // {items, counts}
+  const [appFilter, setAppFilter] = useState('new');
+
+  const tenantId = useMemo(() => {
+    try { return JSON.parse(localStorage.getItem('user') || '{}').tenant_id || ''; }
+    catch (_e) { return ''; }
+  }, []);
+  const jobsUrl = `${window.location.origin}/jobs/${tenantId}`;
+
+  const fetchAll = useCallback(async () => {
+    try {
+      const [s, b, a] = await Promise.all([
+        apiClient.get(`/restaurant/costs-summary?date=${date}`),
+        apiClient.get('/cash-boxes').catch(() => ({ data: [] })),
+        apiClient.get('/restaurant/job-applications').catch(() => ({ data: { items: [], counts: {} } })),
+      ]);
+      setSum(s.data);
+      const boxes = Array.isArray(b.data) ? b.data : (b.data?.items || []);
+      setBoxId(prev => prev || (boxes[0]?.id || ''));
+      setApps(a.data);
+    } catch (_e) { /* صامت */ }
+  }, [date]);
+
+  useEffect(() => { fetchAll(); }, [fetchAll]);
+
+  const toggleAtt = async (w) => {
+    try {
+      await apiClient.post(`/restaurant/workers/${w.id}/attendance`, { date, present: !w.present });
+      fetchAll();
+    } catch (e) { toast.error(errText(e)); }
+  };
+
+  const openMoney = (kind, w) => {
+    setMoneyOpen({ kind, worker: w });
+    setMoneyAmt(kind === 'payout' && w.balance > 0 ? String(w.balance) : '');
+    setMoneyNotes('');
+  };
+
+  const submitMoney = async () => {
+    const amt = Number(moneyAmt);
+    if (!amt || amt <= 0) { toast.error(isAr ? 'أدخل مبلغًا صحيحًا' : 'Montant invalide'); return; }
+    const { kind, worker } = moneyOpen;
+    setBusy(true);
+    try {
+      const expRes = await apiClient.post('/expenses', {
+        title: `${kind === 'advance' ? (isAr ? 'سلفة' : 'Avance') : (isAr ? 'تسديد مستحقات' : 'Paiement dues')} — ${worker.name}`,
+        category: kind === 'advance' ? 'سلف عمال' : 'أجور عمال',
+        amount: amt,
+        payment_method: boxId || '',
+        notes: moneyNotes.trim(),
+      });
+      await apiClient.post(`/restaurant/workers/${worker.id}/${kind}`, {
+        amount: amt, expense_id: expRes.data?.id || null, notes: moneyNotes.trim(), date,
+      });
+      toast.success(kind === 'advance' ? (isAr ? 'سُجّلت السلفة' : 'Avance') : (isAr ? 'سُجّل التسديد' : 'Paiement'));
+      setMoneyOpen(null);
+      fetchAll();
+    } catch (e) { toast.error(errText(e)); }
+    finally { setBusy(false); }
+  };
+
+  const settleRecurring = async (r) => {
+    if (!window.confirm(isAr ? `تسديد «${r.title}» (${fmt(r.amount)} دج) عن هذه الدورة؟` : 'Regler ?')) return;
+    setBusy(true);
+    try {
+      await apiClient.post(`/restaurant/costs-summary/settle-recurring/${r.id}`);
+      toast.success(isAr ? `سُدّدت «${r.title}»` : 'Regle');
+      fetchAll();
+    } catch (e) { toast.error(errText(e)); }
+    finally { setBusy(false); }
+  };
+
+  const quickExpense = async () => {
+    const amt = Number(expAmt);
+    if (!expTitle.trim()) { toast.error(isAr ? 'أدخل عنوان المصروف' : 'Titre requis'); return; }
+    if (!amt || amt <= 0) { toast.error(isAr ? 'أدخل مبلغًا صحيحًا' : 'Montant invalide'); return; }
+    setBusy(true);
+    try {
+      await apiClient.post('/expenses', {
+        title: expTitle.trim(), category: 'متفرقات', amount: amt,
+        payment_method: boxId || '',
+      });
+      toast.success(isAr ? 'سُجّل المصروف' : 'Depense ajoutee');
+      setExpOpen(false); setExpTitle(''); setExpAmt('');
+      fetchAll();
+    } catch (e) { toast.error(errText(e)); }
+    finally { setBusy(false); }
+  };
+
+  const openQr = async (w) => {
+    setQr({ worker: w, url: '' });
+    try {
+      const r = await apiClient.get(`/restaurant/workers/${w.id}/qr`);
+      setQr({ worker: w, url: `${window.location.origin}${r.data?.portal_path || ''}` });
+    } catch (e) { toast.error(errText(e)); setQr(null); }
+  };
+
+  const copyText = async (txt, msg) => {
+    try { await navigator.clipboard.writeText(txt); toast.success(msg || (isAr ? 'نُسخ' : 'Copie')); }
+    catch (_e) { toast.error(isAr ? 'تعذّر النسخ' : 'Copie impossible'); }
+  };
+
+  const setAppStatus = async (a, st) => {
+    try {
+      await apiClient.put(`/restaurant/job-applications/${a.id}`, { status: st });
+      fetchAll();
+    } catch (e) { toast.error(errText(e)); }
+  };
+
+  const delApp = async (a) => {
+    if (!window.confirm(isAr ? `حذف طلب «${a.name}»؟` : 'Supprimer ?')) return;
+    try { await apiClient.delete(`/restaurant/job-applications/${a.id}`); fetchAll(); }
+    catch (e) { toast.error(errText(e)); }
+  };
+
+  const newApps = apps?.counts?.new || 0;
+  const filteredApps = (apps?.items || []).filter(a => appFilter === 'all' || a.status === appFilter);
+
+  return (
+    <Layout>
+      <div className="space-y-3" dir="rtl">
+        {/* الترويسة */}
+        <div className="flex items-center justify-between flex-wrap gap-2">
+          <h1 className="text-xl font-black flex items-center gap-2">
+            <Wallet className="h-5 w-5" />{isAr ? 'التكاليف' : 'Couts'}
+          </h1>
+          <div className="flex items-center gap-2 flex-wrap">
+            <Input type="date" value={date} onChange={e => setDate(e.target.value)} className="h-10 w-40" data-testid="costs-date" />
+            <Button variant="outline" size="sm" onClick={fetchAll} data-testid="costs-refresh"><RefreshCw className="h-4 w-4" /></Button>
+            <Button variant="outline" size="sm" className="gap-1" onClick={() => copyText(jobsUrl, isAr ? 'نُسخ رابط التوظيف — انشره حيث تريد' : 'Lien copie')} data-testid="costs-jobs-link">
+              <Link2 className="h-4 w-4" />{isAr ? 'رابط التوظيف' : 'Lien recrutement'}
+            </Button>
+            <Button variant="outline" size="sm" className="gap-1 relative" onClick={() => setAppsOpen(true)} data-testid="costs-apps-open">
+              <Briefcase className="h-4 w-4" />{isAr ? 'طلبات التوظيف' : 'Candidatures'}
+              {newApps > 0 && <span className="absolute -top-1.5 -left-1.5 bg-red-600 text-white text-[10px] font-bold rounded-full h-5 min-w-5 px-1 flex items-center justify-center" data-testid="costs-apps-badge">{newApps}</span>}
+            </Button>
+          </div>
+        </div>
+
+        {/* بطاقات الملخص */}
+        {sum && (
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-2">
+            <div className="rounded-xl border-2 border-primary/40 p-3 text-center" data-testid="costs-card-total">
+              <Wallet className="h-4 w-4 mx-auto text-primary" />
+              <div className="text-[11px] text-muted-foreground mt-1">{isAr ? 'تكلفة هذا اليوم' : 'Cout du jour'}</div>
+              <div className="text-lg font-black">{fmt(sum.daily_total)} دج</div>
+            </div>
+            <div className="rounded-xl border p-3 text-center" data-testid="costs-card-wages">
+              <Users className="h-4 w-4 mx-auto text-orange-500" />
+              <div className="text-[11px] text-muted-foreground mt-1">{isAr ? 'أجور الحاضرين' : 'Salaires'}</div>
+              <div className="text-lg font-black text-orange-600">{fmt(sum.wages_today)} دج</div>
+            </div>
+            <div className="rounded-xl border p-3 text-center" data-testid="costs-card-recurring">
+              <CalendarClock className="h-4 w-4 mx-auto text-blue-500" />
+              <div className="text-[11px] text-muted-foreground mt-1">{isAr ? 'حصة اليوم من التكاليف الثابتة' : 'Part fixe'}</div>
+              <div className="text-lg font-black text-blue-600">{fmt(sum.recurring_daily)} دج</div>
+              <div className="text-[10px] text-muted-foreground">{isAr ? `≈ ${fmt(sum.recurring_monthly)} شهريًا` : ''}</div>
+            </div>
+            <div className="rounded-xl border p-3 text-center" data-testid="costs-card-expenses">
+              <Receipt className="h-4 w-4 mx-auto text-purple-500" />
+              <div className="text-[11px] text-muted-foreground mt-1">{isAr ? 'مصاريف اليوم' : 'Depenses'}</div>
+              <div className="text-lg font-black text-purple-600">{fmt(sum.expenses_today)} دج</div>
+            </div>
+            <div className="rounded-xl border p-3 text-center" data-testid="costs-card-dues">
+              <TrendingUp className="h-4 w-4 mx-auto text-red-500" />
+              <div className="text-[11px] text-muted-foreground mt-1">{isAr ? 'مستحقات العمال' : 'Dues'}</div>
+              <div className="text-lg font-black text-red-600">{fmt(sum.workers_dues_total)} دج</div>
+            </div>
+          </div>
+        )}
+
+        {/* العمال والأجور */}
+        <div className="rounded-xl border overflow-hidden" data-testid="costs-workers">
+          <div className="bg-muted/60 px-3 py-2 text-sm font-bold flex items-center gap-2">
+            <Users className="h-4 w-4" />{isAr ? 'العمال والأجور' : 'Employes'}
+          </div>
+          {(sum?.wages_workers || []).length === 0 ? (
+            <p className="text-center text-muted-foreground py-6 text-sm">{isAr ? 'لا عمال' : 'Aucun'}</p>
+          ) : (sum?.wages_workers || []).map(w => (
+            <div key={w.id} className="flex items-center gap-2 px-3 py-2 border-t text-sm flex-wrap" data-testid={`costs-worker-${w.id}`}>
+              <div className="min-w-0 flex-1">
+                <div className="font-bold truncate">{w.name}</div>
+                {w.role && <div className="text-[10px] text-muted-foreground truncate">{w.role}</div>}
+              </div>
+              <button onClick={() => toggleAtt(w)} data-testid={`costs-att-${w.id}`}
+                className={`px-2.5 py-1 rounded-full text-[11px] font-bold border ${w.present ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-background'}`}>
+                {w.present ? (isAr ? 'حاضر' : 'Present') : (isAr ? 'غائب' : 'Absent')}
+              </button>
+              <div className="text-center w-20">
+                <div className="text-[10px] text-muted-foreground">{isAr ? 'الأجرة' : 'Salaire'}</div>
+                <div className="font-bold">{fmt(w.daily_wage)}</div>
+              </div>
+              <div className={`text-center w-24 font-black ${w.balance > 0 ? 'text-red-600' : 'text-emerald-600'}`}>
+                <div className="text-[10px] font-normal text-muted-foreground">{isAr ? 'الرصيد' : 'Solde'}</div>
+                {fmt(w.balance)}
+              </div>
+              <div className="flex items-center gap-1">
+                <Button variant="outline" size="sm" className="h-8 px-2 text-xs" disabled={w.balance <= 0}
+                  onClick={() => openMoney('payout', w)} data-testid={`costs-payout-${w.id}`}>
+                  <Banknote className="h-3.5 w-3.5 ml-1" />{isAr ? 'تسديد' : 'Payer'}
+                </Button>
+                <Button variant="outline" size="sm" className="h-8 px-2 text-xs"
+                  onClick={() => openMoney('advance', w)} data-testid={`costs-advance-${w.id}`}>
+                  <HandCoins className="h-3.5 w-3.5 ml-1" />{isAr ? 'سلفة' : 'Avance'}
+                </Button>
+                <Button variant="ghost" size="sm" className="h-8 px-2" onClick={() => openQr(w)} data-testid={`costs-qr-${w.id}`}>
+                  <QrCode className="h-4 w-4" />
+                </Button>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* التكاليف الثابتة الدورية */}
+        <div className="rounded-xl border overflow-hidden" data-testid="costs-recurring">
+          <div className="bg-muted/60 px-3 py-2 text-sm font-bold flex items-center gap-2">
+            <CalendarClock className="h-4 w-4" />{isAr ? 'التكاليف الثابتة الدورية — تُحسب يوميًا من الشهرية' : 'Charges fixes'}
+          </div>
+          {(sum?.recurring || []).length === 0 ? (
+            <p className="text-center text-muted-foreground py-6 text-sm">{isAr ? 'لا تكاليف دورية — أضفها من صفحة المصاريف بخيار «متكرر»' : 'Aucune'}</p>
+          ) : (sum?.recurring || []).map(r => (
+            <div key={r.id} className="flex items-center gap-2 px-3 py-2 border-t text-sm flex-wrap" data-testid={`costs-rec-${r.id}`}>
+              <div className="min-w-0 flex-1">
+                <div className="font-bold truncate">{r.title}</div>
+                <div className="text-[10px] text-muted-foreground">{r.category}</div>
+              </div>
+              <div className="text-center w-24">
+                <div className="font-bold">{fmt(r.amount)} <span className="text-[10px] font-normal text-muted-foreground">/ {PERIOD_AR[r.period] || r.period}</span></div>
+                <div className="text-[10px] text-muted-foreground">{isAr ? `يوميًا ${fmt(r.daily_share)} · شهريًا ${fmt(r.monthly_eq)}` : ''}</div>
+              </div>
+              {r.settled ? (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-700" data-testid={`costs-rec-settled-${r.id}`}>
+                  <CheckCircle2 className="h-3.5 w-3.5" />{isAr ? `مسددة حتى ${r.next_due}` : 'Payee'}
+                </span>
+              ) : (
+                <Button size="sm" className="h-8 px-3 text-xs" disabled={busy}
+                  onClick={() => settleRecurring(r)} data-testid={`costs-rec-settle-${r.id}`}>
+                  <Banknote className="h-3.5 w-3.5 ml-1" />{isAr ? 'تسديد' : 'Payer'}
+                </Button>
+              )}
+            </div>
+          ))}
+        </div>
+
+        {/* مصاريف اليوم */}
+        <div className="rounded-xl border overflow-hidden" data-testid="costs-expenses">
+          <div className="bg-muted/60 px-3 py-2 text-sm font-bold flex items-center justify-between">
+            <span className="flex items-center gap-2"><Receipt className="h-4 w-4" />{isAr ? 'مصاريف هذا اليوم' : 'Depenses du jour'}</span>
+            <Button variant="outline" size="sm" className="h-7 text-xs gap-1" onClick={() => setExpOpen(true)} data-testid="costs-exp-add-open">
+              <Plus className="h-3.5 w-3.5" />{isAr ? 'مصروف' : 'Ajouter'}
+            </Button>
+          </div>
+          {(sum?.expenses_today_items || []).length === 0 ? (
+            <p className="text-center text-muted-foreground py-6 text-sm">{isAr ? 'لا مصاريف في هذا التاريخ' : 'Aucune'}</p>
+          ) : (sum?.expenses_today_items || []).map(e => (
+            <div key={e.id} className="flex items-center justify-between px-3 py-2 border-t text-sm" data-testid={`costs-exp-${e.id}`}>
+              <div className="min-w-0">
+                <span className="font-bold">{e.title}</span>
+                <span className="text-[10px] text-muted-foreground"> · {e.category}{e.by ? ` · ${e.by}` : ''}</span>
+              </div>
+              <span className="font-bold text-purple-600" dir="ltr">{fmt(e.amount)}</span>
+            </div>
+          ))}
+        </div>
+
+        {/* سلفة / تسديد عامل */}
+        <Dialog open={!!moneyOpen} onOpenChange={(o) => !o && setMoneyOpen(null)}>
+          <DialogContent dir="rtl" data-testid="costs-money-dialog">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2">
+                {moneyOpen?.kind === 'advance' ? <HandCoins className="h-4 w-4" /> : <Banknote className="h-4 w-4" />}
+                {moneyOpen?.kind === 'advance'
+                  ? (isAr ? `سلفة — ${moneyOpen?.worker?.name || ''}` : 'Avance')
+                  : (isAr ? `تسديد مستحقات — ${moneyOpen?.worker?.name || ''}` : 'Paiement')}
+              </DialogTitle>
+            </DialogHeader>
+            <div className="space-y-3">
+              {moneyOpen?.kind === 'payout' && (
+                <p className="text-xs text-muted-foreground">{isAr ? `الرصيد الحالي: ${fmt(moneyOpen?.worker?.balance || 0)} دج` : ''}</p>
+              )}
+              <Input type="number" inputMode="decimal" min="0" placeholder={isAr ? 'المبلغ (دج)' : 'Montant'} value={moneyAmt}
+                onChange={e => setMoneyAmt(e.target.value)} className="text-lg font-bold" data-testid="costs-money-amount" />
+              <Input placeholder={isAr ? 'ملاحظة (اختياري)' : 'Note'} value={moneyNotes} onChange={e => setMoneyNotes(e.target.value)} data-testid="costs-money-notes" />
+              <Button onClick={submitMoney} disabled={busy} className="w-full font-bold" data-testid="costs-money-submit">
+                {moneyOpen?.kind === 'advance' ? (isAr ? 'تسجيل السلفة' : 'Enregistrer') : (isAr ? 'تسديد الحقوق' : 'Enregistrer')}
+              </Button>
+            </div>
+          </DialogContent>
+        </Dialog>
+
+        {/* QR رصيد العامل */}
+        <Dialog open={!!qr} onOpenChange={(o) => !o && setQr(null)}>
+          <DialogContent dir="rtl" className="text-center" data-testid="costs-qr-dialog">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2 justify-center">
+                <QrCode className="h-4 w-4" />{isAr ? `رابط الرصيد — ${qr?.worker?.name || ''}` : 'QR'}
+              </DialogTitle>
+            </DialogHeader>
+            {qr && (
+              <div className="space-y-3">
+                {qr.url ? (
+                  <div className="inline-block rounded-xl border bg-white p-4" data-testid="costs-qr-code">
+                    <QRCodeSVG value={qr.url} size={180} level="M" includeMargin />
+                  </div>
+                ) : <div className="py-8 text-muted-foreground text-sm">…</div>}
+                {qr.url && <p className="text-[10px] text-muted-foreground break-all" dir="ltr">{qr.url}</p>}
+                <Button variant="outline" size="sm" onClick={() => copyText(qr.url)} disabled={!qr.url} data-testid="costs-qr-copy">
+                  <Copy className="h-3.5 w-3.5 ml-1" />{isAr ? 'نسخ الرابط' : 'Copier'}
+                </Button>
+              </div>
+            )}
+          </DialogContent>
+        </Dialog>
+
+        {/* مصروف سريع */}
+        <Dialog open={expOpen} onOpenChange={setExpOpen}>
+          <DialogContent dir="rtl" data-testid="costs-exp-dialog">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2"><Plus className="h-4 w-4" />{isAr ? 'مصروف سريع' : 'Depense'}</DialogTitle>
+            </DialogHeader>
+            <div className="space-y-3">
+              <Input placeholder={isAr ? 'العنوان — مثال: غاز، خبز، نقل' : 'Titre'} value={expTitle} onChange={e => setExpTitle(e.target.value)} data-testid="costs-exp-title" />
+              <Input type="number" inputMode="decimal" min="0" placeholder={isAr ? 'المبلغ (دج)' : 'Montant'} value={expAmt} onChange={e => setExpAmt(e.target.value)} data-testid="costs-exp-amount" />
+              <Button onClick={quickExpense} disabled={busy} className="w-full font-bold" data-testid="costs-exp-submit">{isAr ? 'تسجيل' : 'Ajouter'}</Button>
+            </div>
+          </DialogContent>
+        </Dialog>
+
+        {/* طلبات التوظيف */}
+        <Dialog open={appsOpen} onOpenChange={setAppsOpen}>
+          <DialogContent dir="rtl" className="max-w-2xl max-h-[85vh] overflow-y-auto" data-testid="costs-apps-dialog">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2"><Briefcase className="h-4 w-4" />{isAr ? 'طلبات التوظيف الواردة' : 'Candidatures'}</DialogTitle>
+            </DialogHeader>
+            <div className="space-y-3">
+              <div className="flex items-center gap-1 flex-wrap">
+                {['all', ...Object.keys(STATUS_AR)].map(s => (
+                  <button key={s} onClick={() => setAppFilter(s)} data-testid={`costs-apps-filter-${s}`}
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-bold border ${appFilter === s ? 'bg-primary text-primary-foreground border-primary' : 'bg-background'}`}>
+                    {s === 'all' ? (isAr ? 'الكل' : 'Tous') : STATUS_AR[s]}
+                    {s !== 'all' && apps?.counts?.[s] ? ` (${apps.counts[s]})` : ''}
+                  </button>
+                ))}
+              </div>
+              {filteredApps.length === 0 && (
+                <p className="text-center text-xs text-muted-foreground py-6" data-testid="costs-apps-empty">
+                  {isAr ? 'لا طلبات — انشر رابط التوظيف على مواقع التواصل ليصلك المتقدمون هنا' : 'Aucune candidature'}
+                </p>
+              )}
+              {filteredApps.map(a => (
+                <div key={a.id} className="rounded-lg border p-2.5 text-sm space-y-1" data-testid={`costs-app-${a.id}`}>
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="font-bold">{a.name} {a.age ? <span className="text-xs font-normal text-muted-foreground">({a.age} سنة)</span> : ''}</div>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${a.status === 'new' ? 'bg-blue-100 text-blue-700' : a.status === 'hired' ? 'bg-emerald-100 text-emerald-700' : a.status === 'rejected' ? 'bg-red-100 text-red-700' : 'bg-amber-100 text-amber-700'}`}>
+                      {STATUS_AR[a.status] || a.status}
+                    </span>
+                  </div>
+                  <div className="text-xs text-muted-foreground flex flex-wrap gap-x-3">
+                    <span dir="ltr">{a.phone}</span>
+                    {a.position && <span>· {a.position}</span>}
+                    <span dir="ltr">· {(a.created_at || '').replace('T', ' ').slice(0, 16)}</span>
+                  </div>
+                  {a.experience && <div className="text-xs">{isAr ? 'الخبرة: ' : ''}{a.experience}</div>}
+                  {a.notes && <div className="text-xs text-muted-foreground">{a.notes}</div>}
+                  <div className="flex items-center gap-1 pt-1">
+                    {Object.keys(STATUS_AR).filter(s => s !== a.status).map(s => (
+                      <Button key={s} variant="outline" size="sm" className="h-7 px-2 text-[11px]"
+                        onClick={() => setAppStatus(a, s)} data-testid={`costs-app-${a.id}-${s}`}>
+                        {STATUS_AR[s]}
+                      </Button>
+                    ))}
+                    <Button variant="ghost" size="sm" className="h-7 px-2 text-muted-foreground" onClick={() => delApp(a)} data-testid={`costs-app-${a.id}-del`}>
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </DialogContent>
+        </Dialog>
+      </div>
+    </Layout>
+  );
+}

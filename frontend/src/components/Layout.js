@@ -836,6 +836,7 @@ export const Layout = ({ children }) => {
         { path: '/cash', icon: Wallet, label: t.cashManagement },
         { path: '/expenses', icon: Receipt, label: language === 'ar' ? 'المصاريف' : 'Dépenses', featureKey: 'expenses' },
         { path: '/workers', icon: Users, label: language === 'ar' ? 'العمال' : 'Employes', featureKey: 'restaurant' },
+        { path: '/costs', icon: Wallet, label: language === 'ar' ? 'التكاليف' : 'Couts', featureKey: 'restaurant' }, // p667
         { path: '/daily-report', icon: Calendar, label: language === 'ar' ? 'التقرير اليومي' : 'Rapport journalier' },
         { path: '/reports', icon: BarChart3, label: language === 'ar' ? 'التقارير' : 'Rapports', featureKey: 'reports' },
       ]

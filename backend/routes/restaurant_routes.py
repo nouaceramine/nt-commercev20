@@ -1,5 +1,5 @@
 # p186: Restaurant mode — tables + kitchen orders (POS adaptation, not a new module)
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException
 from utils.sale_sanitize import finite_or_zero
 from utils.permissions import create_permission_checker
 from services.reporting import (
@@ -93,6 +93,46 @@ def compute_worker_fin(present_dates, daily_wage, advances, payouts):
         "payouts_total": pay,
         "balance": round(accrued - adv - pay, 2),
     }
+
+
+# ============ p667: صفحة التكاليف الموحدة + طلبات التوظيف العامة ============
+
+# نفس خريطة p167 (expenses/estimated-cost) — مصدر واحد للحقيقة
+_RECURRING_PER_DAYS = {"weekly": 7.0, "monthly": 30.0, "quarterly": 90.0,
+                       "yearly": 365.0}
+
+
+def recurring_cost_shares(amount, period):
+    """p667: (الحصة اليومية، المعادل الشهري) لمصروف دوري.
+
+    «التكلفة اليومية حسب الشهرية»: الشهري ÷ 30، الأسبوعي ÷ 7،
+    الربعي ÷ 90، السنوي ÷ 365؛ فترة مجهولة تُعامل شهرية (fail-safe)."""
+    x = finite_or_zero(amount)
+    days = _RECURRING_PER_DAYS.get(period or "monthly", 30.0)
+    return round(x / days, 2), round(x * 30.0 / days, 2)
+
+
+JOB_APPLICATION_STATUSES = ("new", "contacted", "hired", "rejected")
+
+
+class JobApplicationIn(BaseModel):
+    """p667: طلب توظيف من الرابط العام — بلا أي مصادقة."""
+    name: str = Field(max_length=200)
+    phone: str = Field(max_length=50)
+    position: Optional[str] = Field(default="", max_length=100)
+    age: Optional[int] = Field(default=None, ge=14, le=100)
+    experience: Optional[str] = Field(default="", max_length=500)
+    notes: Optional[str] = Field(default="", max_length=500)
+    # مصيدة الروبوتات: حقل مخفي في النموذج — تعبئته = بوت، ننجح صمتًا بلا تخزين
+    website: Optional[str] = Field(default="", max_length=200)
+
+
+def clean_phone(v):
+    """p667: هاتف المتقدم — 8..15 رقمًا مع + اختيارية، بلا حروف."""
+    s = re.sub(r"[\s\-.()]", "", (v or "").strip())
+    if not re.fullmatch(r"\+?\d{8,15}", s):
+        raise ValueError("رقم هاتف غير صالح")
+    return s
 
 
 class TableCreate(BaseModel):
@@ -3975,6 +4015,200 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         if res.matched_count != 1:
             raise HTTPException(status_code=404, detail="العامل غير موجود")
         return await worker_qr(wid, user)
+
+    # ---------- p667: ملخص التكاليف الموحد (عمال + مصاريف دورية + مصاريف اليوم) ----------
+    _costs_view = _perm("employees.view")
+    _costs_edit = _perm("expenses.edit")
+
+    @router.get("/costs-summary")
+    async def costs_summary(
+        date: Optional[str] = None, user: dict = Depends(_costs_view)
+    ):
+        from services.expense_accrual import (
+            next_recurring_due, parse_expense_date)
+
+        day = _day_iso(date)
+        now = _now()
+        # 1) أجور اليوم: حاضرو التاريخ × المعدل اليومي
+        ws = await db.workers.find(
+            {"active": {"$ne": False}},
+            {"_id": 0, "id": 1, "name": 1, "role": 1, "daily_wage": 1},
+        ).to_list(500)
+        att = await db.worker_attendance.find(
+            {"date": day, "present": True},
+            {"_id": 0, "worker_id": 1}).to_list(1000)
+        present_ids = {a.get("worker_id") for a in att}
+        wages_rows, wages_today, dues_total = [], 0.0, 0.0
+        for w in ws:
+            wid = w.get("id")
+            if not isinstance(wid, str) or not wid:
+                continue
+            fin = await _worker_fin(wid)
+            wage = _fnum(w.get("daily_wage"))
+            present = wid in present_ids
+            if present:
+                wages_today += wage
+            if fin["balance"] > 0:
+                dues_total += fin["balance"]
+            wages_rows.append({
+                "id": wid, "name": w.get("name") or "",
+                "role": w.get("role") or "", "daily_wage": wage,
+                "present": present, "balance": fin["balance"]})
+        # 2) التكاليف الدورية: الحصة اليومية/الشهرية + حالة الدورة
+        tpls = await db.expenses.find(
+            {"recurring": True},
+            {"_id": 0, "id": 1, "title": 1, "category": 1, "amount": 1,
+             "recurring_period": 1, "date": 1, "payment_method": 1,
+             "currency": 1}).to_list(200)
+        rec_rows, rec_daily, rec_monthly = [], 0.0, 0.0
+        for t in tpls:
+            daily, monthly = recurring_cost_shares(
+                t.get("amount"), t.get("recurring_period"))
+            last = parse_expense_date(t.get("date"), fallback=now)
+            due = next_recurring_due(last, t.get("recurring_period"))
+            settled = due > now  # تاريخ القالب مُقدَّم = الدورة الحالية مسددة
+            rec_daily += daily
+            rec_monthly += monthly
+            rec_rows.append({
+                "id": t.get("id"), "title": t.get("title") or "",
+                "category": t.get("category") or "",
+                "amount": _fnum(t.get("amount")),
+                "period": t.get("recurring_period") or "monthly",
+                "daily_share": daily, "monthly_eq": monthly,
+                "currency": t.get("currency") or "DZD",
+                "settled": settled, "next_due": due.date().isoformat()})
+        # 3) مصاريف اليوم الفعلية (غير القوالب)
+        exps = await db.expenses.find(
+            {"recurring": {"$ne": True}, "date": {"$regex": f"^{day}"}},
+            {"_id": 0, "id": 1, "title": 1, "category": 1, "amount": 1,
+             "created_by": 1}).to_list(500)
+        exp_items = [{"id": e.get("id"), "title": e.get("title") or "",
+                      "category": e.get("category") or "",
+                      "amount": _fnum(e.get("amount")),
+                      "by": e.get("created_by") or ""} for e in exps]
+        exp_today = round(sum(e["amount"] for e in exp_items), 2)
+        return {
+            "date": day,
+            "wages_today": round(wages_today, 2),
+            "wages_workers": wages_rows,
+            "workers_dues_total": round(dues_total, 2),
+            "recurring": rec_rows,
+            "recurring_daily": round(rec_daily, 2),
+            "recurring_monthly": round(rec_monthly, 2),
+            "expenses_today": exp_today,
+            "expenses_today_items": exp_items,
+            "daily_total": round(wages_today + rec_daily + exp_today, 2),
+        }
+
+    @router.post("/costs-summary/settle-recurring/{expense_id}", status_code=201)
+    async def settle_recurring(expense_id: str, user: dict = Depends(_costs_edit)):
+        """تسديد دورة واحدة لقالب دوري — يدويًا وقبل أوانها إن رغب.
+
+        نفس ذرية expense_accrual.accrue_due (مصروف ابن + حركة صندوق + outbox
+        + تقديم القالب) ونفس منع الازدواج (accrued_from + accrue_period) —
+        التسديد اليدوي يمنع الاستحقاق التلقائي لنفس الدورة."""
+        from services.expense_accrual import (
+            build_accrued_doc, next_recurring_due, parse_expense_date)
+        from services.code_generator import generate_code
+        from services.outbox import outbox_write
+        from config.database import client as _client, main_db as _main_db
+
+        tpl = await db.expenses.find_one(
+            {"id": expense_id, "recurring": True}, {"_id": 0})
+        if not tpl:
+            raise HTTPException(status_code=404, detail="التكلفة الدورية غير موجودة")
+        now = _now()
+        last = parse_expense_date(tpl.get("date"), fallback=now)
+        due = next_recurring_due(last, tpl.get("recurring_period"))
+        due_iso = due.isoformat()
+        exists = await db.expenses.find_one(
+            {"accrued_from": tpl["id"], "accrue_period": due_iso},
+            {"_id": 0, "id": 1})
+        if exists:
+            raise HTTPException(status_code=409, detail="مسدّدة لهذه الدورة")
+        code = await generate_code(db, "expenses", "CH", 5, with_year=True)
+        doc = build_accrued_doc(tpl, due, str(uuid.uuid4()), code, now)
+        if doc is None:
+            raise HTTPException(
+                status_code=400,
+                detail="لا يمكن تسديدها تلقائيًا (مبلغ فاسد أو عملة أجنبية)")
+        doc["created_by"] = user.get("name", "")
+        doc["auto_accrued"] = False
+        doc["manual_settled"] = True
+        tid = str(user.get("tenant_id") or "platform")
+        async with await _client.start_session() as _tx:
+            async with _tx.start_transaction():
+                await db.expenses.insert_one(dict(doc), session=_tx)
+                pm = doc["payment_method"]
+                moved = await db.cash_boxes.update_one(
+                    {"id": pm},
+                    {"$inc": {"balance": -doc["amount"]},
+                     "$set": {"updated_at": now.isoformat()}},
+                    session=_tx)
+                if moved.matched_count == 1:
+                    await db.transactions.insert_one(
+                        {"id": str(uuid.uuid4()), "cash_box_id": pm,
+                         "type": "expense", "amount": doc["amount"],
+                         "description": "تسديد تكلفة دورية - " + doc["title"],
+                         "reference_type": "expense",
+                         "reference_id": doc["id"],
+                         "created_at": now.isoformat(),
+                         "created_by": user.get("name", "")},
+                        session=_tx)
+                await outbox_write(
+                    _main_db, "expense.created",
+                    {"expense_id": doc["id"], "code": doc["code"],
+                     "title": doc["title"], "amount": doc["amount"],
+                     "currency": "DZD", "category": doc["category"],
+                     "payment_method": pm, "auto_accrued": False,
+                     "manual_settled": True},
+                    tenant_id=tid, source="costs_settle", session=_tx)
+                await db.expenses.update_one(
+                    {"id": tpl["id"]}, {"$set": {"date": due_iso}},
+                    session=_tx)
+        doc.pop("_id", None)
+        return doc
+
+    # ---------- p667: طلبات التوظيف (إدارة) ----------
+    @router.get("/job-applications")
+    async def list_job_applications(
+        status: Optional[str] = None, user: dict = Depends(_workers_view)
+    ):
+        q = {}
+        if status in JOB_APPLICATION_STATUSES:
+            q["status"] = status
+        items = await db.job_applications.find(q, {"_id": 0}).sort(
+            "created_at", -1).to_list(500)
+        counts = {s: 0 for s in JOB_APPLICATION_STATUSES}
+        for it in await db.job_applications.find(
+                {}, {"_id": 0, "status": 1}).to_list(2000):
+            s = it.get("status")
+            if s in counts:
+                counts[s] += 1
+        return {"items": items, "counts": counts}
+
+    @router.put("/job-applications/{aid}")
+    async def update_job_application(
+        aid: str, data: dict = Body(default={}),
+        user: dict = Depends(_workers_edit)
+    ):
+        st = (data or {}).get("status")
+        if st not in JOB_APPLICATION_STATUSES:
+            raise HTTPException(status_code=400, detail="حالة غير صالحة")
+        res = await db.job_applications.update_one(
+            {"id": aid},
+            {"$set": {"status": st, "status_at": _now().isoformat(),
+                      "status_by": user.get("name", "")}})
+        if res.matched_count != 1:
+            raise HTTPException(status_code=404, detail="الطلب غير موجود")
+        return {"ok": True, "status": st}
+
+    @router.delete("/job-applications/{aid}")
+    async def delete_job_application(aid: str, user: dict = Depends(_workers_edit)):
+        res = await db.job_applications.delete_one({"id": aid})
+        if res.deleted_count != 1:
+            raise HTTPException(status_code=404, detail="الطلب غير موجود")
+        return {"ok": True}
 
     @router.get("/workers/{wid}/ledger")
     async def worker_ledger(wid: str, user: dict = Depends(_workers_view)):
@@ -10904,6 +11138,62 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             "rows": rows[:100],
             **fin,
         }
+
+    # ---------- p667: التوظيف العام — رابط إعلاني بلا تسجيل دخول ----------
+    @router.get("/public/jobs/{tenant_id}")
+    async def public_jobs_info(tenant_id: str):
+        from config.database import get_tenant_db
+
+        t = await _qr_tenant(tenant_id)
+        tdb = get_tenant_db(tenant_id)
+        # المهن المعروضة = مهام عماله النشطين الفعلية («حسب قائمة العمال التي لدي»)
+        roles = await tdb.workers.distinct(
+            "role", {"active": {"$ne": False}})
+        positions = sorted({(r or "").strip() for r in roles if (r or "").strip()})
+        return {
+            "restaurant_name": t.get("company_name") or t.get("name") or "",
+            "positions": positions,
+        }
+
+    @router.post("/public/jobs/{tenant_id}/apply", status_code=201)
+    async def public_job_apply(tenant_id: str, data: JobApplicationIn):
+        from config.database import get_tenant_db
+
+        await _qr_tenant(tenant_id)
+        tdb = get_tenant_db(tenant_id)
+        if (data.website or "").strip():
+            return {"ok": True}  # بوت — نجاح صامت بلا تخزين
+        name = (data.name or "").strip()
+        if len(name) < 2:
+            raise HTTPException(status_code=400, detail="الاسم مطلوب")
+        try:
+            phone = clean_phone(data.phone)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        position = (data.position or "").strip()[:100]
+        # منع الغرق: نفس الهاتف لنفس المهنة خلال 24 ساعة = طلب واحد
+        day_ago = (_now() - timedelta(hours=24)).isoformat()
+        dup = await tdb.job_applications.find_one(
+            {"phone": phone, "position": position,
+             "created_at": {"$gte": day_ago}},
+            {"_id": 0, "id": 1})
+        if dup:
+            return {"ok": True, "duplicate": True}
+        doc = {
+            "id": str(uuid.uuid4()),
+            "name": name,
+            "phone": phone,
+            "position": position,
+            "age": data.age,
+            "experience": (data.experience or "").strip(),
+            "notes": (data.notes or "").strip(),
+            "status": "new",
+            "created_at": _now().isoformat(),
+            "created_via": "public_link",
+        }
+        await tdb.job_applications.insert_one(doc)
+        doc.pop("_id", None)
+        return {"ok": True, "id": doc["id"]}
 
     @router.get("/public/board/{tenant_id}")
     async def public_order_board(tenant_id: str):
