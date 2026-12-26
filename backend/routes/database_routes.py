@@ -575,7 +575,9 @@ async def convert_access_database(
         # Verify paths stay within expected directories
         if temp_db_path.resolve().parent != Path("/tmp"):
             raise HTTPException(status_code=400, detail="Invalid file path")
-        if not str(output_path.resolve()).startswith(str(EXPORTS_DIR.resolve())):
+        try:
+            output_path.resolve().relative_to(EXPORTS_DIR.resolve())
+        except ValueError:
             raise HTTPException(status_code=400, detail="Invalid output path")
         
         # Run conversion script with safe arguments (no shell=True)

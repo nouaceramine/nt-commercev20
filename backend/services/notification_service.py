@@ -43,6 +43,32 @@ class NotificationService:
                 logger.warning("NotificationService.send_to_admins called without db; skipping persist")
                 return doc
             await self.db.push_notifications.insert_one(doc)
+            # Remediation: also deliver to tenant bell (notifications in tenant DB), admins only — never broadcast user_id=None
+            # because robot alerts include net_profit and the bell returns user_id=None to cashiers as well.
+            try:
+                from config.database import get_tenant_db as _gtdb
+                _tdb = _gtdb(tenant_id)
+                if _tdb is not None:
+                    _admins = await _tdb.users.find(
+                        {"role": {"$in": ["admin", "tenant_admin", "super_admin"]}},
+                        {"_id": 0, "id": 1}).to_list(200)
+                    for _a in _admins:
+                        _aid = _a.get("id")
+                        if not _aid:
+                            continue
+                        _bid = f"rb_{doc['id']}_{_aid}"
+                        _bell = {
+                            "id": _bid, "tenant_id": tenant_id, "user_id": _aid,
+                            "type": severity, "category": category,
+                            "title": title, "message": message,
+                            "data": {"source": "robot", "category": category, "origin_id": doc["id"]},
+                            "read": False, "is_read": False, "read_by": [],
+                            "created_at": doc["created_at"],
+                        }
+                        await _tdb.notifications.update_one(
+                            {"id": _bid}, {"$setOnInsert": _bell}, upsert=True)
+            except Exception as _bell_exc:
+                logger.warning("tenant bell mirror failed for tenant %s: %s", tenant_id, _bell_exc)
             doc.pop("_id", None)
         except Exception as e:
             logger.error(f"Failed to send notification: {e}")

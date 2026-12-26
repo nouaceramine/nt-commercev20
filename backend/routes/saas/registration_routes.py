@@ -79,11 +79,21 @@ async def ensure_active_verification_code(tenant: dict) -> bool:
 
 
 def _max_tenants() -> int:
-    """Return the configured ceiling for active tenants. 0 = unlimited."""
+    """Return the configured ceiling for active tenants. Reads container env first then AppSettings (.env)."""
+    raw = os.environ.get("MAX_TENANTS")
+    if raw is not None and str(raw).strip() != "":
+        try:
+            return int(raw)
+        except ValueError:
+            pass
     try:
-        return int(os.environ.get("MAX_TENANTS", "0") or 0)
-    except ValueError:
-        return 0
+        from config.settings import get_app_settings
+        _s = get_app_settings()
+        if _s is not None and getattr(_s, "max_tenants", None) is not None:
+            return int(_s.max_tenants)
+    except Exception:
+        pass
+    return 0
 
 
 # ── p622-002: the cap check was check-then-act — 4 concurrent registrations ──
@@ -122,7 +132,8 @@ async def _release_register_slot(token) -> None:
 
 
 @router.post("/saas/register")
-async def register_tenant(tenant: TenantCreate):
+@_rate_limited(os.environ.get("RATE_LIMIT_REGISTER", "5/minute"))
+async def register_tenant(request: Request, tenant: TenantCreate):
     # Enforce the platform-wide tenant cap when MAX_TENANTS > 0
     cap = _max_tenants()
     if cap > 0:

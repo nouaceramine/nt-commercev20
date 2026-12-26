@@ -1214,20 +1214,57 @@ def _sanitize_finite(doc):  # p617-002: legacy poison (NaN/inf) must not 500 the
 
 @router.get("/auto-reports")
 async def get_auto_reports(
-    report_type: str = None, limit: int = Query(50, ge=1, le=200), user: dict = Depends(block_cashier)  # p527-002/p554
+    report_type: str = None,
+    scope: str = Query("platform", pattern="^(platform|tenant_robots|all)$"),
+    limit: int = Query(50, ge=1, le=200),
+    user: dict = Depends(block_cashier),  # p527-002/p554
 ):
-    query = {}
-    if report_type:
-        query["type"] = report_type
-    if user.get("tenant_id") and user.get("user_type") != "super_admin":
-        query["tenant_id"] = user["tenant_id"]
-    reports = (
-        await main_db.auto_reports.find(query, {"_id": 0})
-        .sort("created_at", -1)
-        .limit(limit)
-        .to_list(limit)
-    )
-    return [_sanitize_finite(r) for r in reports]  # p617-002
+    # Default scope="platform" preserves exact legacy behavior of AutoReportsPage.
+    results = []
+    is_super = user.get("user_type") == "super_admin"
+    tid = user.get("tenant_id")
+
+    if scope in ("platform", "all"):
+        q_main = {}
+        if report_type:
+            q_main["type"] = report_type
+        if tid and not is_super:
+            q_main["tenant_id"] = tid
+        plat = (
+            await main_db.auto_reports.find(q_main, {"_id": 0})
+            .sort("created_at", -1)
+            .limit(limit)
+            .to_list(limit)
+        )
+        for _r in plat:
+            _r["report_type"] = _r.get("report_type") or _r.get("type")
+            _r["category"] = _r.get("category") or "platform_summary"
+        results.extend(plat)
+
+    if scope in ("tenant_robots", "all") and tid:
+        from config.database import get_tenant_db as _gtdb
+        _kinds = ["profit_analysis", "prediction"]
+        _tdb = _gtdb(tid)
+        q_t = {"$or": [{"type": {"$in": _kinds}}, {"report_type": {"$in": _kinds}}]}
+        if report_type:
+            q_t = {"$and": [q_t, {"$or": [{"type": report_type}, {"report_type": report_type}]}]}
+        tdocs = (
+            await _tdb.auto_reports.find(q_t, {"_id": 0})
+            .sort("created_at", -1)
+            .limit(limit)
+            .to_list(limit)
+        )
+        for _d in tdocs:
+            _kind = _d.get("type") or _d.get("report_type") or "tenant_robot"
+            _d["type"] = _kind
+            _d["report_type"] = _d.get("report_type") or _kind
+            _d["stats"] = _d.get("stats") if isinstance(_d.get("stats"), dict) else {}
+            _d["category"] = "tenant_robot"
+            _d["tenant_id"] = tid
+            results.append(_d)
+
+    results.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+    return [_sanitize_finite(r) for r in results[:limit]]
 
 
 @router.get("/auto-reports/{report_id}")
@@ -1235,14 +1272,28 @@ async def get_auto_report_detail(
     report_id: str, user: dict = Depends(block_cashier)  # p527-002
 ):
     report = await main_db.auto_reports.find_one({"id": report_id}, {"_id": 0})
-    if not report:
-        raise HTTPException(status_code=404, detail="التقرير غير موجود")
-    # p527-001: mirror the list route's tenant filter — a tenant must never
-    # resolve another tenant's (or a platform) report by id.
-    if user.get("tenant_id") and user.get("user_type") != "super_admin" \
-            and report.get("tenant_id") != user["tenant_id"]:
-        raise HTTPException(status_code=404, detail="التقرير غير موجود")
-    return _sanitize_finite(report)  # p617-002
+    if report:
+        # p527-001: mirror the list route's tenant filter
+        if user.get("tenant_id") and user.get("user_type") != "super_admin" \
+                and report.get("tenant_id") != user["tenant_id"]:
+            raise HTTPException(status_code=404, detail="التقرير غير موجود")
+        return _sanitize_finite(report)  # p617-002
+
+    # Fallback: tenant-scoped robot reports live in the tenant's own DB.
+    tid = user.get("tenant_id")
+    if tid and user.get("user_type") != "super_admin":
+        from config.database import get_tenant_db as _gtdb
+        _d = await _gtdb(tid).auto_reports.find_one({"id": report_id}, {"_id": 0})
+        if _d:
+            _kind = _d.get("type") or _d.get("report_type") or "tenant_robot"
+            _d["type"] = _kind
+            _d["report_type"] = _d.get("report_type") or _kind
+            _d["stats"] = _d.get("stats") if isinstance(_d.get("stats"), dict) else {}
+            _d["category"] = "tenant_robot"
+            _d["tenant_id"] = tid
+            return _sanitize_finite(_d)
+
+    raise HTTPException(status_code=404, detail="التقرير غير موجود")
 
 
 @router.get("/collection-reports")

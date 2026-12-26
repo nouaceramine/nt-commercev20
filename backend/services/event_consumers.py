@@ -51,7 +51,7 @@ async def handle_purchase_created(event: Event) -> None:
         t = it.get("type") or "other"
         by_type[t] = by_type.get(t, 0) + int(it.get("quantity", 0) or 0)
 
-    await main_db.inventory_movements.insert_one({
+    await main_db.inventory_movements.update_one({"id": event.event_id}, {"$setOnInsert": {
         "id": event.event_id,            # event_id used as PK — guarantees idempotency
         "event_type": "purchase.created",
         "purchase_id": purchase_id,
@@ -59,7 +59,7 @@ async def handle_purchase_created(event: Event) -> None:
         "tenant_id": event.tenant_id,
         "created_at": _utc_now_iso(),
         "correlation_id": event.metadata.correlation_id,
-    })
+    }}, upsert=True)
     log.info("Inventory movement logged for purchase=%s items=%s", purchase_id, by_type)
 
 
@@ -68,7 +68,7 @@ async def handle_purchase_codes_uploaded(event: Event) -> None:
     The actual stock insert is still handled synchronously in the route
     (dual-write per user instruction), this just creates the audit row."""
     p = event.payload or {}
-    await main_db.inventory_movements.insert_one({
+    await main_db.inventory_movements.update_one({"id": event.event_id}, {"$setOnInsert": {
         "id": event.event_id,
         "event_type": "purchase.codes_uploaded",
         "purchase_id": p.get("purchase_id"),
@@ -77,7 +77,7 @@ async def handle_purchase_codes_uploaded(event: Event) -> None:
         "tenant_id": event.tenant_id,
         "created_at": _utc_now_iso(),
         "correlation_id": event.metadata.correlation_id,
-    })
+    }}, upsert=True)
     log.info("Codes upload audit-logged: purchase=%s count=%s", p.get("purchase_id"), p.get("count"))
 
 
@@ -93,7 +93,7 @@ async def handle_sale_completed(event: Event) -> None:
     if not sale_id:
         log.warning("sale.completed missing sale_id — skipping")
         return
-    await main_db.inventory_movements.insert_one({
+    await main_db.inventory_movements.update_one({"id": event.event_id}, {"$setOnInsert": {
         "id": event.event_id,
         "event_type": "sale.completed",
         "sale_id": sale_id,
@@ -103,7 +103,7 @@ async def handle_sale_completed(event: Event) -> None:
         "channel": p.get("channel", "pos"),
         "created_at": _utc_now_iso(),
         "correlation_id": event.metadata.correlation_id,
-    })
+    }}, upsert=True)
     log.info("Sale audit-logged: tenant=%s sale=%s", tenant_id, sale_id)
 
     # p190: auto journal entry from the event (tenant DB, idempotent per sale)
@@ -112,7 +112,8 @@ async def handle_sale_completed(event: Event) -> None:
             from services.accounting_auto import post_sale_entry
             await post_sale_entry(get_tenant_db(tenant_id), p)
         except Exception as exc:
-            log.warning("auto-accounting sale %s failed: %s", sale_id, exc)
+            log.exception("auto-accounting sale %s failed: %s", sale_id, exc)
+            raise
 
     # p221: commission engine (tenant rules)
     if tenant_id and tenant_id != "platform":
@@ -125,7 +126,7 @@ async def handle_sale_completed(event: Event) -> None:
 
 async def handle_sale_refunded(event: Event) -> None:
     p = event.payload or {}
-    await main_db.inventory_movements.insert_one({
+    await main_db.inventory_movements.update_one({"id": event.event_id}, {"$setOnInsert": {
         "id": event.event_id,
         "event_type": "sale.refunded",
         "sale_id": p.get("sale_id"),
@@ -134,7 +135,7 @@ async def handle_sale_refunded(event: Event) -> None:
         "reason": p.get("reason", ""),
         "created_at": _utc_now_iso(),
         "correlation_id": event.metadata.correlation_id,
-    })
+    }}, upsert=True)
 
     # p190: auto reversal entry
     if event.tenant_id and event.tenant_id != "platform":
@@ -142,7 +143,8 @@ async def handle_sale_refunded(event: Event) -> None:
             from services.accounting_auto import post_sale_reversal
             await post_sale_reversal(get_tenant_db(event.tenant_id), p, "refund", "إرجاع فاتورة")
         except Exception as exc:
-            log.warning("auto-accounting refund %s failed: %s", p.get("sale_id"), exc)
+            log.exception("auto-accounting refund %s failed: %s", p.get("sale_id"), exc)
+            raise
 
     # p221: cancel pending commissions of this sale
     if event.tenant_id and event.tenant_id != "platform":
@@ -156,7 +158,7 @@ async def handle_sale_refunded(event: Event) -> None:
 async def handle_sale_deleted(event: Event) -> None:
     """p190: sale deleted → audit row + auto reversal journal entry."""
     p = event.payload or {}
-    await main_db.inventory_movements.insert_one({
+    await main_db.inventory_movements.update_one({"id": event.event_id}, {"$setOnInsert": {
         "id": event.event_id,
         "event_type": "sale.deleted",
         "sale_id": p.get("sale_id"),
@@ -165,13 +167,14 @@ async def handle_sale_deleted(event: Event) -> None:
         "reason": p.get("reason", ""),
         "created_at": _utc_now_iso(),
         "correlation_id": event.metadata.correlation_id,
-    })
+    }}, upsert=True)
     if event.tenant_id and event.tenant_id != "platform":
         try:
             from services.accounting_auto import post_sale_reversal
             await post_sale_reversal(get_tenant_db(event.tenant_id), p, "delete", "حذف فاتورة")
         except Exception as exc:
-            log.warning("auto-accounting delete %s failed: %s", p.get("sale_id"), exc)
+            log.exception("auto-accounting delete %s failed: %s", p.get("sale_id"), exc)
+            raise
 
     # p221: cancel pending commissions of this sale
     if event.tenant_id and event.tenant_id != "platform":
@@ -297,7 +300,7 @@ async def handle_ecom_order_confirmed(event: Event) -> None:
 
     # Always write the audit row (idempotent via event_id PK)
     try:
-        await main_db.inventory_movements.insert_one({
+        await main_db.inventory_movements.update_one({"id": event.event_id}, {"$setOnInsert": {
             "id": event.event_id,
             "event_type": "ecom_order.confirmed",
             "order_id": order_id,
@@ -305,7 +308,7 @@ async def handle_ecom_order_confirmed(event: Event) -> None:
             "items": items,
             "created_at": _utc_now_iso(),
             "correlation_id": event.metadata.correlation_id,
-        })
+        }}, upsert=True)
     except Exception:
         pass  # duplicate event_id is fine
     log.info("E-com order stock-deducted: tenant=%s order=%s items=%d", tenant_id, order_id, len(items))
@@ -340,14 +343,14 @@ async def handle_ecom_order_cancelled(event: Event) -> None:
                 {"$set": {"_eda_stock_deducted": False, "_eda_restored_at": _utc_now_iso()}},
             )
     try:
-        await main_db.inventory_movements.insert_one({
+        await main_db.inventory_movements.update_one({"id": event.event_id}, {"$setOnInsert": {
             "id": event.event_id,
             "event_type": "ecom_order.cancelled",
             "order_id": order_id,
             "tenant_id": tenant_id,
             "created_at": _utc_now_iso(),
             "correlation_id": event.metadata.correlation_id,
-        })
+        }}, upsert=True)
     except Exception:
         pass
 
@@ -437,13 +440,13 @@ async def handle_tenant_subscription_renewed(event: Event) -> None:
 # ── Generic: test.ping (used by tests / smoke checks) ──────────────────────
 async def handle_test_ping(event: Event) -> None:
     log.info("PING received: id=%s payload=%s", event.event_id, event.payload)
-    await main_db.inventory_movements.insert_one({
+    await main_db.inventory_movements.update_one({"id": event.event_id}, {"$setOnInsert": {
         "id": event.event_id,
         "event_type": "test.ping",
         "tenant_id": event.tenant_id,
         "payload": event.payload,
         "created_at": _utc_now_iso(),
-    })
+    }}, upsert=True)
 
 
 # ── Registry wiring ─────────────────────────────────────────────────────────
@@ -458,7 +461,8 @@ async def handle_purchase_recorded(event: Event) -> None:
         await post_purchase_entry(get_tenant_db(event.tenant_id), p)
         log.info("purchase auto-entry: tenant=%s purchase=%s", event.tenant_id, p.get("purchase_id"))
     except Exception as exc:
-        log.warning("auto-accounting purchase %s failed: %s", p.get("purchase_id"), exc)
+        log.exception("auto-accounting purchase %s failed: %s", p.get("purchase_id"), exc)
+        raise
 
 
 async def handle_purchase_payment_adjusted(event: Event) -> None:
@@ -470,7 +474,8 @@ async def handle_purchase_payment_adjusted(event: Event) -> None:
         from services.accounting_auto import post_purchase_payment_adjustment
         await post_purchase_payment_adjustment(get_tenant_db(event.tenant_id), p)
     except Exception as exc:
-        log.warning("auto-accounting purchase payment %s failed: %s", p.get("purchase_id"), exc)
+        log.exception("auto-accounting purchase payment %s failed: %s", p.get("purchase_id"), exc)
+        raise
 
 
 async def handle_purchase_reopened(event: Event) -> None:
@@ -482,7 +487,8 @@ async def handle_purchase_reopened(event: Event) -> None:
         from services.accounting_auto import post_purchase_reopen
         await post_purchase_reopen(get_tenant_db(event.tenant_id), p)
     except Exception as exc:
-        log.warning("auto-accounting purchase reopen %s failed: %s", p.get("purchase_id"), exc)
+        log.exception("auto-accounting purchase reopen %s failed: %s", p.get("purchase_id"), exc)
+        raise
 
 
 async def handle_purchase_reactivated(event: Event) -> None:
@@ -494,7 +500,8 @@ async def handle_purchase_reactivated(event: Event) -> None:
         from services.accounting_auto import post_purchase_reactivation
         await post_purchase_reactivation(get_tenant_db(event.tenant_id), p)
     except Exception as exc:
-        log.warning("auto-accounting purchase reactivation %s failed: %s", p.get("purchase_id"), exc)
+        log.exception("auto-accounting purchase reactivation %s failed: %s", p.get("purchase_id"), exc)
+        raise
 
 
 async def handle_purchase_deleted(event: Event) -> None:
@@ -506,7 +513,8 @@ async def handle_purchase_deleted(event: Event) -> None:
         from services.accounting_auto import post_purchase_reversal
         await post_purchase_reversal(get_tenant_db(event.tenant_id), p)
     except Exception as exc:
-        log.warning("auto-accounting purchase delete %s failed: %s", p.get("purchase_id"), exc)
+        log.exception("auto-accounting purchase delete %s failed: %s", p.get("purchase_id"), exc)
+        raise
 
 
 async def handle_expense_created(event: Event) -> None:
@@ -518,7 +526,8 @@ async def handle_expense_created(event: Event) -> None:
         from services.accounting_auto import post_expense_entry
         await post_expense_entry(get_tenant_db(event.tenant_id), p)
     except Exception as exc:
-        log.warning("auto-accounting expense %s failed: %s", p.get("expense_id"), exc)
+        log.exception("auto-accounting expense %s failed: %s", p.get("expense_id"), exc)
+        raise
 
 
 async def handle_expense_deleted(event: Event) -> None:
@@ -530,7 +539,8 @@ async def handle_expense_deleted(event: Event) -> None:
         from services.accounting_auto import post_expense_reversal
         await post_expense_reversal(get_tenant_db(event.tenant_id), p)
     except Exception as exc:
-        log.warning("auto-accounting expense-delete %s failed: %s", p.get("expense_id"), exc)
+        log.exception("auto-accounting expense-delete %s failed: %s", p.get("expense_id"), exc)
+        raise
 
 
 async def handle_expense_updated(event: Event) -> None:
@@ -542,7 +552,8 @@ async def handle_expense_updated(event: Event) -> None:
         from services.accounting_auto import post_expense_adjustment
         await post_expense_adjustment(get_tenant_db(event.tenant_id), p)
     except Exception as exc:
-        log.warning("auto-accounting expense-update %s failed: %s", p.get("expense_id"), exc)
+        log.exception("auto-accounting expense-update %s failed: %s", p.get("expense_id"), exc)
+        raise
 
 
 async def handle_cashbox_transfer(event: Event) -> None:
@@ -554,7 +565,8 @@ async def handle_cashbox_transfer(event: Event) -> None:
         from services.accounting_auto import post_box_transfer
         await post_box_transfer(get_tenant_db(event.tenant_id), p)
     except Exception as exc:
-        log.warning("auto-accounting box transfer %s failed: %s", p.get("transfer_id"), exc)
+        log.exception("auto-accounting box transfer %s failed: %s", p.get("transfer_id"), exc)
+        raise
 
 
 async def handle_cashbox_adjusted(event: Event) -> None:
@@ -566,7 +578,8 @@ async def handle_cashbox_adjusted(event: Event) -> None:
         from services.accounting_auto import post_box_adjustment
         await post_box_adjustment(get_tenant_db(event.tenant_id), p)
     except Exception as exc:
-        log.warning("auto-accounting box adjustment %s failed: %s", p.get("adjustment_id"), exc)
+        log.exception("auto-accounting box adjustment %s failed: %s", p.get("adjustment_id"), exc)
+        raise
 
 
 async def handle_rental_payment_received(event: Event) -> None:
@@ -578,7 +591,8 @@ async def handle_rental_payment_received(event: Event) -> None:
         from services.accounting_auto import post_rental_payment_entry
         await post_rental_payment_entry(get_tenant_db(event.tenant_id), p)
     except Exception as exc:
-        log.warning("auto-accounting rental-payment %s failed: %s", p.get("payment_id"), exc)
+        log.exception("auto-accounting rental-payment %s failed: %s", p.get("payment_id"), exc)
+        raise
 
 
 async def handle_supplier_advance_paid(event: Event) -> None:
@@ -590,7 +604,8 @@ async def handle_supplier_advance_paid(event: Event) -> None:
         from services.accounting_auto import post_supplier_advance_entry
         await post_supplier_advance_entry(get_tenant_db(event.tenant_id), p)
     except Exception as exc:
-        log.warning("auto-accounting supplier-advance %s failed: %s", p.get("payment_id"), exc)
+        log.exception("auto-accounting supplier-advance %s failed: %s", p.get("payment_id"), exc)
+        raise
 
 
 async def handle_installment_paid(event: Event) -> None:
@@ -602,7 +617,8 @@ async def handle_installment_paid(event: Event) -> None:
         from services.accounting_auto import post_installment_payment_entry
         await post_installment_payment_entry(get_tenant_db(event.tenant_id), p)
     except Exception as exc:
-        log.warning("auto-accounting installment %s failed: %s", p.get("payment_id"), exc)
+        log.exception("auto-accounting installment %s failed: %s", p.get("payment_id"), exc)
+        raise
 
 
 # p206: rental deposit & close-out accounting
@@ -614,7 +630,8 @@ async def _rental_post(event, fn_name, warn_key):
         from services import accounting_auto
         await getattr(accounting_auto, fn_name)(get_tenant_db(event.tenant_id), p)
     except Exception as exc:
-        log.warning("auto-accounting %s %s failed: %s", fn_name, p.get(warn_key), exc)
+        log.exception("auto-accounting %s %s failed: %s", fn_name, p.get(warn_key), exc)
+        raise
 
 
 async def handle_rental_deposit_held(event: Event) -> None:
@@ -644,7 +661,8 @@ async def handle_customer_payment_received(event: Event) -> None:
         await post_customer_payment_entry(get_tenant_db(event.tenant_id), p)
         log.info("customer-payment auto-entry: tenant=%s payment=%s", event.tenant_id, p.get("payment_id"))
     except Exception as exc:
-        log.warning("auto-accounting customer-payment %s failed: %s", p.get("payment_id"), exc)
+        log.exception("auto-accounting customer-payment %s failed: %s", p.get("payment_id"), exc)
+        raise
 
 
 async def handle_supplier_payment_made(event: Event) -> None:
@@ -657,7 +675,8 @@ async def handle_supplier_payment_made(event: Event) -> None:
         await post_supplier_payment_entry(get_tenant_db(event.tenant_id), p)
         log.info("supplier-payment auto-entry: tenant=%s payment=%s", event.tenant_id, p.get("payment_id"))
     except Exception as exc:
-        log.warning("auto-accounting supplier-payment %s failed: %s", p.get("payment_id"), exc)
+        log.exception("auto-accounting supplier-payment %s failed: %s", p.get("payment_id"), exc)
+        raise
 
 
 # ── p227: unified marketplace catalog ────────────────────────────────────────

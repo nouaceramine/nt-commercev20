@@ -93,6 +93,10 @@ class PredictionRobot:
                     {"$set": {
                         "id": f"prediction-{day}",
                         "report_type": "prediction",
+                        "type": "prediction",
+                        "date": day,
+                        "category": "tenant_robot",
+                        "stats": {},
                         "robot_name": self.name,
                         "day": day,
                         "data": results,

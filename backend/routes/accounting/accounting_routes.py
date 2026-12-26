@@ -1481,14 +1481,17 @@ async def get_tax_summary(
     journal detail."""
     if len(period) == 4 and period.isdigit():
         start, end = f"{period}-01-01", f"{period}-12-31"
+        end_excl = f"{int(period) + 1}-01-01"
     elif (len(period) == 7 and period[4] == "-" and period[:4].isdigit() and period[5:].isdigit()
           and 1 <= int(period[5:]) <= 12):  # p545: "2026-13" used to return a zero report (200)
-        start, end = f"{period}-01", f"{period}-31"  # ISO strings compare lexicographically
+        start, end = f"{period}-01", f"{period}-31"  # end kept for legacy display
+        _yy, _mm = int(period[:4]), int(period[5:7])
+        end_excl = f"{_yy + 1}-01-01" if _mm == 12 else f"{_yy}-{_mm + 1:02d}-01"
     else:
         raise HTTPException(status_code=400, detail="period بصيغة YYYY أو YYYY-MM")
 
     pipeline = [
-        {"$match": {"date": {"$gte": start, "$lte": end}}},
+        {"$match": {"date": {"$gte": start, "$lt": end_excl}}},
         {"$unwind": "$lines"},
         {"$match": _FIN_LINE},  # p582-006
         {"$group": {
@@ -1500,7 +1503,7 @@ async def get_tax_summary(
     ]
     revenue_accounts, expense_accounts = [], []
     revenue_total = cogs_total = operating_total = 0.0
-    entries_count = await db.journal_entries.count_documents({"date": {"$gte": start, "$lte": end}})
+    entries_count = await db.journal_entries.count_documents({"date": {"$gte": start, "$lt": end_excl}})
     async for row in db.journal_entries.aggregate(pipeline):
         code = str(row.get("_id") or "")
         if code[:1] == "7":
@@ -1524,10 +1527,30 @@ async def get_tax_summary(
     operating_total = round(operating_total, 2)
     deductible = round(cogs_total + operating_total, 2)
     taxable_income = round(max(0.0, revenue_total - deductible), 2)
-    tax_rate = 0.19  # Algeria: TAP/TVA/IBS estimate (unchanged from legacy)
+    import math as _math
+    try:
+        _rates_docs = await db.tax_rates.find(
+            {"is_active": {"$ne": False}}, {"_id": 0, "type": 1, "rate": 1, "name": 1}
+        ).sort("rate", -1).to_list(50)
+    except Exception:
+        _rates_docs = []
+
+    def _pick_rate(_types, _fallback_pct):
+        for _d in _rates_docs:
+            if _d.get("type") in _types:
+                _rv = _d.get("rate")
+                if isinstance(_rv, (int, float)) and not isinstance(_rv, bool) and _math.isfinite(_rv) and _rv >= 0:
+                    return float(_rv) / 100.0
+        return _fallback_pct
+
+    _tap_r = _pick_rate({"professional"}, 0.02)
+    _tva_r = _pick_rate({"vat"}, 0.19)
+    _ibs_r = _pick_rate({"income"}, 0.26)
+    # Legacy key kept; estimated_tax computed from tenant IBS rate, breakdown exposes all three.
+    tax_rate = round(_ibs_r, 4)
     return _sft({  # p603-004: saturation doctrine (P593-005)
         "period": period,
-        "window": {"start_date": start, "end_date": end},
+        "window": {"start_date": start, "end_date": end, "end_exclusive": end_excl},
         "total_revenue": revenue_total,
         "total_deductible_expenses": deductible,
         "cogs_total": cogs_total,
@@ -1536,14 +1559,15 @@ async def get_tax_summary(
         "tax_rate": tax_rate,
         "estimated_tax": round(taxable_income * tax_rate, 2),
         "tax_breakdown": {
-            "TAP": round(taxable_income * 0.01, 2),
-            "TVA": round(revenue_total * 0.19, 2),
-            "IBS": round(taxable_income * 0.19, 2),
+            "TAP": round(taxable_income * _tap_r, 2),
+            "TVA": round(revenue_total * _tva_r, 2),
+            "IBS": round(taxable_income * _ibs_r, 2),
         },
+        "rates_used": {"TAP": _tap_r, "TVA": _tva_r, "IBS": _ibs_r},
+        "basis": "journal_lines",
         "revenue_accounts": revenue_accounts,
         "expense_accounts": expense_accounts,
         "entries_count": entries_count,
-        "basis": "journal_lines",
         "recommendations": [
             "تأكد من توثيق جميع المصروفات القابلة للخصم",
             "احتفظ بجميع الفواتير لمدة 10 سنوات",

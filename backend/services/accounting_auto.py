@@ -125,14 +125,22 @@ async def _insert_entry(tdb, *, reference, reference_id, source_tag, description
     # schemes collide (seen live: auto RCP entry and a UI entry both numbered
     # JE000008 on a tenant DB missing the entry_number unique index).
     # The auto_entry_unique dup guard still propagates.
-    from services.code_generator import next_code
-    doc["entry_number"] = await next_code(
-        tdb, "journal_entries", "JE", 6, False, "entry_number", session=session)
-    await tdb.journal_entries.insert_one(doc, session=session)
-    for line in lines:
-        change = line["debit"] - line["credit"]
-        if change:
-            await tdb.accounts.update_one({"id": line["account_id"]}, {"$inc": {"balance": change}}, session=session)
+    async def _write_entry_atomic(_sess):
+        from services.code_generator import next_code
+        doc["entry_number"] = await next_code(
+            tdb, "journal_entries", "JE", 6, False, "entry_number", session=_sess)
+        await tdb.journal_entries.insert_one(doc, session=_sess)
+        for line in lines:
+            change = line["debit"] - line["credit"]
+            if change:
+                await tdb.accounts.update_one({"id": line["account_id"]}, {"$inc": {"balance": change}}, session=_sess)
+
+    if session is not None:
+        await _write_entry_atomic(session)
+    else:
+        async with await tdb.client.start_session() as _own_sess:
+            async with _own_sess.start_transaction():
+                await _write_entry_atomic(_own_sess)
     doc.pop("_id", None)
     return doc
 

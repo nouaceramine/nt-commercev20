@@ -99,6 +99,10 @@ class ProfitRobot:
                     {"$set": {
                         "id": f"profit-{day}",
                         "report_type": "profit_analysis",
+                        "type": "profit_analysis",
+                        "date": day,
+                        "category": "tenant_robot",
+                        "stats": {},
                         "robot_name": self.name,
                         "day": day,
                         "data": results,

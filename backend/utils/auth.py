@@ -2,6 +2,7 @@
 Authentication utilities for NT Commerce
 """
 import jwt
+import uuid
 import bcrypt
 from datetime import datetime, timezone, timedelta
 from fastapi import Depends, HTTPException, Request
@@ -232,6 +233,7 @@ def verify_password(password: str, hashed: str) -> bool:
 
 def create_access_token(data: dict) -> str:
     to_encode = data.copy()
+    to_encode.setdefault("jti", uuid.uuid4().hex)
     expire = datetime.now(timezone.utc) + timedelta(hours=ACCESS_TOKEN_EXPIRE_HOURS)
     to_encode.update({"exp": expire})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
@@ -254,6 +256,8 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
     """
     try:
         payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=[ALGORITHM])
+        if payload.get("type") == "kitchen_agent":
+            raise HTTPException(status_code=403, detail="Agent token restricted to printer endpoints")
         await ensure_active_impersonation(payload)
         await ensure_token_not_revoked(payload)
         allow_expired = expired_subscription_allowed(request) or bool(payload.get('impersonation_session_id'))
@@ -323,6 +327,8 @@ async def get_tenant_user(credentials: HTTPAuthorizationCredentials = Depends(se
     """Get tenant user - sets up tenant DB context"""
     try:
         payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=[ALGORITHM])
+        if payload.get("type") == "kitchen_agent":
+            raise HTTPException(status_code=403, detail="Agent token restricted to printer endpoints")
         await ensure_active_impersonation(payload)
         await ensure_token_not_revoked(payload)
         allow_expired = expired_subscription_allowed(request) or bool(payload.get('impersonation_session_id'))
@@ -407,6 +413,9 @@ async def get_super_admin(credentials: HTTPAuthorizationCredentials = Depends(se
     """Require super admin access"""
     try:
         payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=[ALGORITHM])
+        if payload.get("type") == "kitchen_agent":
+            raise HTTPException(status_code=403, detail="Agent token restricted to printer endpoints")
+        await ensure_token_not_revoked(payload)
         user_id = payload.get("sub")
         user_type = payload.get("type", "tenant")
         role = payload.get("role")

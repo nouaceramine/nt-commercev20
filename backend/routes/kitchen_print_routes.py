@@ -8,7 +8,7 @@ import math
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException  # p635
+from fastapi import APIRouter, Depends, HTTPException, Request  # p635
 from pydantic import BaseModel, Field
 
 from services.escpos import (
@@ -151,6 +151,44 @@ def _json_safe(obj):
 
 def create_kitchen_print_routes(db, get_current_user, get_tenant_admin) -> dict:
     router = APIRouter(prefix="/kitchen-print", tags=["kitchen-print"])
+    from fastapi.security import HTTPBearer as _HTTPBearer
+    from utils.permissions import create_cashier_block as _create_cashier_block
+    _block_cashier = _create_cashier_block(get_current_user)
+    _agent_bearer = _HTTPBearer(auto_error=False)
+
+    async def _agent_or_user(request: Request, credentials=Depends(_agent_bearer)) -> dict:
+        # Accept scoped kitchen_agent tokens on printer endpoints ONLY; delegate normal users.
+        if credentials is not None:
+            import jwt as _jwt
+            from utils.jwt_config import SECRET_KEY as _SK, ALGORITHM as _ALG
+            try:
+                _payload = _jwt.decode(credentials.credentials, _SK, algorithms=[_ALG])
+            except Exception:
+                _payload = None
+            if _payload and _payload.get("type") == "kitchen_agent":
+                from utils.auth import ensure_token_not_revoked as _etr
+                if not _payload.get("jti"):
+                    raise HTTPException(status_code=401, detail="Agent token missing jti")
+                await _etr(_payload)
+                _tid = _payload.get("tenant_id")
+                if not _tid:
+                    raise HTTPException(status_code=401, detail="Agent token missing tenant")
+                from config.database import get_tenant_db, set_tenant_context, main_db as _mdb
+                _tenant = await _mdb.saas_tenants.find_one(
+                    {"id": _tid}, {"_id": 0, "id": 1, "is_active": 1, "active": 1})
+                if not _tenant or _tenant.get("is_active") is False or _tenant.get("active") is False:
+                    raise HTTPException(status_code=403, detail="Tenant inactive")
+                set_tenant_context(get_tenant_db(_tid))
+                try:
+                    from middleware.request_context import set_tenant_context as _rtc
+                    _rtc(tenant_id=_tid, user_id=_payload.get("sub"))
+                except Exception:
+                    pass
+                return {"id": _payload.get("sub"), "tenant_id": _tid,
+                        "role": "kitchen_agent", "user_type": "kitchen_agent"}
+        if credentials is None:
+            raise HTTPException(status_code=401, detail="Authentication required")
+        return await get_current_user(credentials, request)
 
     @router.get("/settings")
     async def get_kp_settings(user: dict = Depends(get_current_user)):
@@ -254,7 +292,7 @@ def create_kitchen_print_routes(db, get_current_user, get_tenant_admin) -> dict:
 
     # ── p623: LAN print agent (الطابعة على شبكة المطعم المحلية) ──
     @router.get("/agent/jobs")
-    async def agent_poll_jobs(limit: int = 5, user: dict = Depends(get_current_user)):
+    async def agent_poll_jobs(limit: int = 5, user: dict = Depends(_agent_or_user)):
         """يسحب الوكيل التذاكر المعلّقة. التسليم lease لـ90 ثانية: إن لم يؤكّد
         الوكيل الطباعة يعود الطلب pending تلقائيًا."""
         from datetime import datetime, timezone, timedelta
@@ -286,7 +324,7 @@ def create_kitchen_print_routes(db, get_current_user, get_tenant_admin) -> dict:
         return {"jobs": jobs}
 
     @router.post("/agent/jobs/{job_id}/ack")
-    async def agent_ack_job(job_id: str, body: dict, user: dict = Depends(get_current_user)):
+    async def agent_ack_job(job_id: str, body: dict, user: dict = Depends(_agent_or_user)):
         from datetime import datetime, timezone
         ok = bool((body or {}).get("ok"))
         err = str((body or {}).get("error") or "")[:300] or None
@@ -361,22 +399,32 @@ def create_kitchen_print_routes(db, get_current_user, get_tenant_admin) -> dict:
         return {"requeued": r.modified_count}
 
     # ── p625: تنزيل وكيل طابعة المطبخ من زر «تثبيت» في الواجهة ──
-    def _tenant_from_query_token(t: str) -> str:
+    async def _tenant_from_query_token(t: str) -> str:
         import jwt as _jwt
         from utils.jwt_config import SECRET_KEY, ALGORITHM
+        from utils.auth import ensure_token_not_revoked as _etr
         try:
             payload = _jwt.decode(t or "", SECRET_KEY, algorithms=[ALGORITHM])
-        except Exception:  # noqa: BLE001
+        except Exception:
             raise HTTPException(status_code=401, detail="invalid token")
-        tid = payload.get("tenant_id") or payload.get("sub")
-        if not tid or payload.get("type") not in (None, "tenant"):
+        ptype = payload.get("type")
+        tid = payload.get("tenant_id") or (payload.get("sub") if ptype != "kitchen_agent" else None)
+        if not tid or ptype not in (None, "tenant", "kitchen_agent"):
             raise HTTPException(status_code=401, detail="invalid token")
+        if ptype == "kitchen_agent" and not payload.get("jti"):
+            raise HTTPException(status_code=401, detail="invalid agent token")
+        await _etr(payload)
+        from config.database import main_db as _mdb
+        _tenant = await _mdb.saas_tenants.find_one(
+            {"id": tid}, {"_id": 0, "id": 1, "is_active": 1, "active": 1})
+        if not _tenant or _tenant.get("is_active") is False or _tenant.get("active") is False:
+            raise HTTPException(status_code=403, detail="Tenant inactive")
         return tid
 
     @router.get("/agent/download-exe")
     async def agent_download_exe(t: str = ""):
         """يبث ملف الوكيل التنفيذي — محمي برمز مستأجر صالح (30 يومًا) في الاستعلام."""
-        _tenant_from_query_token(t)
+        await _tenant_from_query_token(t)
         import os as _os
         from fastapi.responses import FileResponse
         path = "/app/downloads/NT-Kitchen-Agent.exe"
@@ -388,7 +436,7 @@ def create_kitchen_print_routes(db, get_current_user, get_tenant_admin) -> dict:
     @router.get("/agent/download-config")
     async def agent_download_config(t: str = ""):
         """يولّد config.json للوكيل من إعدادات طابعة المستأجر صاحب الرمز."""
-        tid = _tenant_from_query_token(t)
+        tid = await _tenant_from_query_token(t)
         from config.database import get_tenant_db
         tdb = get_tenant_db(tid)
         doc = await tdb.printer_settings.find_one({"id": "default"}, {"_id": 0}) or {}
@@ -440,7 +488,7 @@ def create_kitchen_print_routes(db, get_current_user, get_tenant_admin) -> dict:
     async def agent_display_total(t: str = ""):
         """الوكيل يستطلع آخر مجموع مدفوع — 0 بعد انتهاء الصلاحية (شاشة ترحيب)."""
         from datetime import datetime, timezone
-        tid = _tenant_from_query_token(t)
+        tid = await _tenant_from_query_token(t)
         from config.database import get_tenant_db
         tdb = get_tenant_db(tid)
         doc = await tdb.vfd_state.find_one({"id": "display_total"}, {"_id": 0}) or {}
@@ -456,14 +504,24 @@ def create_kitchen_print_routes(db, get_current_user, get_tenant_admin) -> dict:
         return {"total": total}
 
     @router.get("/agent/installer")
-    async def agent_installer(user: dict = Depends(get_current_user)):
-        """يولّد مثبّت .bat يحوي رمز خدمة جديدًا (30 يومًا) — ينزّل الوكيل
-        وإعداداته ويثبّت التشغيل التلقائي المخفي بأيقونة صينية."""
+    async def agent_installer(user: dict = Depends(get_tenant_admin), _bc: dict = Depends(_block_cashier)):
+        # SEC-C-01 fix: admins only (cashier blocked), mint scoped kitchen_agent token (jti, no admin role).
         tid = user.get("tenant_id") or user.get("sub")
-        from routes.saas.helpers import create_access_token
+        import uuid as _uuid
+        import jwt as _jwt
+        from datetime import datetime, timezone, timedelta
+        from utils.jwt_config import SECRET_KEY, ALGORITHM
         from fastapi.responses import Response
-        tok = create_access_token({"sub": tid, "tenant_id": tid,
-                                   "type": "tenant", "role": "admin"})
+        _now = datetime.now(timezone.utc)
+        tok = _jwt.encode({
+            "sub": f"kp_agent:{_uuid.uuid4().hex[:16]}",
+            "tenant_id": tid,
+            "type": "kitchen_agent",
+            "role": "kitchen_agent",
+            "jti": _uuid.uuid4().hex,
+            "iat": _now,
+            "exp": _now + timedelta(days=14),
+        }, SECRET_KEY, algorithm=ALGORITHM)
         base = "https://nt-commerce.net/api/kitchen-print/agent"
         bat = (
             "@echo off\r\n"
