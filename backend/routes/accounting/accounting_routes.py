@@ -1543,7 +1543,7 @@ async def get_tax_summary(
                     return float(_rv) / 100.0
         return _fallback_pct
 
-    _tap_r = _pick_rate({"professional"}, 0.02)
+    _tap_r = _pick_rate({"professional", "tap"}, 0.02)
     _tva_r = _pick_rate({"vat"}, 0.19)
     _ibs_r = _pick_rate({"income"}, 0.26)
     # Legacy key kept; estimated_tax computed from tenant IBS rate, breakdown exposes all three.
@@ -1559,7 +1559,8 @@ async def get_tax_summary(
         "tax_rate": tax_rate,
         "estimated_tax": round(taxable_income * tax_rate, 2),
         "tax_breakdown": {
-            "TAP": round(taxable_income * _tap_r, 2),
+            "TAP": round(revenue_total * _tap_r, 2),
+            "tap_base": "revenue_total",
             "TVA": round(revenue_total * _tva_r, 2),
             "IBS": round(taxable_income * _ibs_r, 2),
         },
