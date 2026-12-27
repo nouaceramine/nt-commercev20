@@ -50,6 +50,54 @@ def report_date_bounds(start_date=None, end_date=None, days: int = 30):
     return start_local.astimezone(timezone.utc), end_local.astimezone(timezone.utc), start_d.isoformat(), end_d.isoformat()
 
 
+def revenue_bucket_specs(mode: str, now=None):
+    """Last N local buckets for the dashboard bar chart (daily/weekly/monthly)."""
+    if mode not in ("daily", "weekly", "monthly"):
+        raise ValueError("الوضع يجب أن يكون daily أو weekly أو monthly")
+    current = (now or datetime.now(timezone.utc))
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    local_today = current.astimezone(_REPORT_TZ).date()
+    specs = []
+    if mode == "daily":
+        for i in range(13, -1, -1):
+            d = local_today - timedelta(days=i)
+            specs.append({"key": d.isoformat(), "start_d": d, "end_d": d + timedelta(days=1)})
+    elif mode == "weekly":
+        # Business week starts Saturday.
+        days_since_sat = (local_today.weekday() + 2) % 7
+        this_sat = local_today - timedelta(days=days_since_sat)
+        for i in range(7, -1, -1):
+            d = this_sat - timedelta(days=7 * i)
+            specs.append({"key": d.isoformat(), "start_d": d, "end_d": d + timedelta(days=7)})
+    else:
+        y, m = local_today.year, local_today.month
+        keys = []
+        for i in range(5, -1, -1):
+            mm = m - i
+            yy = y
+            while mm <= 0:
+                mm += 12
+                yy -= 1
+            keys.append((yy, mm))
+        for yy, mm in keys:
+            ny, nm = (yy + 1, 1) if mm == 12 else (yy, mm + 1)
+            specs.append({"key": f"{yy:04d}-{mm:02d}", "start_d": date(yy, mm, 1), "end_d": date(ny, nm, 1)})
+    for spec in specs:
+        spec["start"] = datetime.combine(spec["start_d"], time.min, tzinfo=_REPORT_TZ).astimezone(timezone.utc)
+        spec["end"] = datetime.combine(spec["end_d"], time.min, tzinfo=_REPORT_TZ).astimezone(timezone.utc)
+    return specs
+
+
+def _revenue_bucket_key(local_key: str, mode: str) -> str:
+    d = date.fromisoformat(local_key)
+    if mode == "daily":
+        return local_key
+    if mode == "weekly":
+        return (d - timedelta(days=(d.weekday() + 2) % 7)).isoformat()
+    return local_key[:7]
+
+
 def _field_window(field: str, start, end):
     return {"$or": [
         {field: {"$gte": start, "$lt": end}},
@@ -596,6 +644,63 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
                            "total_purchases": row["total_purchases"],
                            "sales_count": row["sales_count"]})
         return sanitize_finite_tree(result)
+
+    # ── p669: exact date summary independent of AI cache and independent of AI feature flag ──
+    @router.get("/reports/day-summary")
+    async def get_day_summary(date: Optional[str] = None, user: dict = Depends(block_cashier)):
+        from services.reporting import active_sales_window
+        day = date or datetime.now(_REPORT_TZ).date().isoformat()
+        try:
+            start, end, sk, ek = report_date_bounds(day, day, 1)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        sales = await db.sales.find(
+            {**active_sales_window(start, end), "total": dict(FINITE_BAND)}, {"_id": 0, "total": 1, "paid_amount": 1, "created_at": 1}
+        ).to_list(10000)
+        expenses = await db.expenses.find(
+            {**_field_window("date", start, end), "amount": dict(FINITE_BAND)}, {"_id": 0, "amount": 1}
+        ).to_list(10000)
+        sales = [x for x in sales if _local_day_key(x.get("created_at")) == sk]
+        expenses = [x for x in expenses if _local_day_key(x.get("date")) == sk]
+        revenue = round(sum(finite_or_zero(x.get("total")) for x in sales), 2)
+        cash_in = round(sum(finite_or_zero(x.get("paid_amount")) for x in sales), 2)
+        exp_total = round(sum(finite_or_zero(x.get("amount")) for x in expenses), 2)
+        net = round(revenue - exp_total, 2)
+        highlights = [
+            f"عدد فواتير البيع {len(sales)}، والمحصّل {cash_in:.2f} دج.",
+            f"المصروفات المسجّلة {exp_total:.2f} دج، وصافي الإيراد بعد المصاريف {net:.2f} دج.",
+        ]
+        return sanitize_finite_tree({
+            "date": sk, "revenue": revenue, "cash_in": cash_in, "expenses": exp_total,
+            "net_income": net, "transactions_count": len(sales) + len(expenses),
+            "sales_count": len(sales), "expenses_count": len(expenses), "highlights": highlights,
+        })
+
+    @router.get("/reports/revenue-bars")
+    async def get_revenue_bars(mode: str = "daily", user: dict = Depends(block_cashier)):
+        from services.reporting import active_sales_window
+        try:
+            specs = revenue_bucket_specs(mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        start, end = specs[0]["start"], specs[-1]["end"]
+        rows = await db.sales.find(
+            {**active_sales_window(start, end), "total": dict(FINITE_BAND)}, {"_id": 0, "created_at": 1, "total": 1}
+        ).to_list(50000)
+        buckets = {sp["key"]: {"key": sp["key"], "total": 0.0, "count": 0} for sp in specs}
+        for sale in rows:
+            lk = _local_day_key(sale.get("created_at"))
+            if not lk:
+                continue
+            try:
+                key = _revenue_bucket_key(lk, mode)
+            except ValueError:
+                continue
+            if key in buckets:
+                buckets[key]["total"] += finite_or_zero(sale.get("total"))
+                buckets[key]["count"] += 1
+        items = [{"key": k, "total": round(v["total"], 2), "count": v["count"]} for k, v in buckets.items()]
+        return sanitize_finite_tree({"mode": mode, "items": items, "total": round(sum(x["total"] for x in items), 2)})
 
     # ── p668: unified exact-period report (local YYYY-MM-DD, inclusive) ──
     @router.get("/reports/period")

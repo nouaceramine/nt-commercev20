@@ -11,6 +11,7 @@ import { LoadingState } from '../components/LoadingState';
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card';
 import { Button } from '../components/ui/button';
 import { Badge } from '../components/ui/badge';
+import { BarChart as ReBarChart, Bar as ReBar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { SmartNotifications } from '../components/SmartNotifications';
 import { SmartDashboardContent } from './SmartDashboardPage'; // p160: unified dashboard
 import { DashboardCustomizer, useDashboardWidgets } from '../components/DashboardCustomizer';
@@ -71,6 +72,19 @@ export default function DashboardPage() {
   const [walletOverdue, setWalletOverdue] = useState(false);
   const [loading, setLoading] = useState(true);
   const [costOverview, setCostOverview] = useState(null);
+  const [revenueMode, setRevenueMode] = useState('daily');
+  const [revenueBars, setRevenueBars] = useState({ items: [], total: 0 });
+  const [revenueLoading, setRevenueLoading] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setRevenueLoading(true);
+    apiClient.get(`/reports/revenue-bars?mode=${revenueMode}`)
+      .then(r => { if (!cancelled) setRevenueBars(r.data || { items: [], total: 0 }); })
+      .catch(() => { if (!cancelled) setRevenueBars({ items: [], total: 0 }); })
+      .finally(() => { if (!cancelled) setRevenueLoading(false); });
+    return () => { cancelled = true; };
+  }, [revenueMode]);
 
   const showCostControl = ['restaurant', 'production'].includes(user?.business_type);
   useEffect(() => {
@@ -199,7 +213,7 @@ export default function DashboardPage() {
 
   return (
     <Layout>
-      <div className="space-y-8 animate-fade-in" data-testid="dashboard-page">
+      <div className="space-y-5 animate-fade-in" data-testid="dashboard-page">
         {/* Header */}
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
           <div>
@@ -230,21 +244,63 @@ export default function DashboardPage() {
           </div>
         </div>
 
+        <Card data-testid="dashboard-revenue-bars" className="border-primary/20 shadow-sm">
+          <CardHeader className="py-3 px-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <CardTitle className="flex items-center gap-2 text-base">
+                <BarChart3 className="h-5 w-5 text-primary" />
+                {language === 'ar' ? 'رسم المداخيل — يومي / أسبوعي / شهري' : 'Chiffre d’affaires'}
+              </CardTitle>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {[['daily', language === 'ar' ? 'يومية' : 'Journalier'], ['weekly', language === 'ar' ? 'أسبوعية' : 'Hebdomadaire'], ['monthly', language === 'ar' ? 'شهرية' : 'Mensuel']].map(([key, label]) => (
+                  <Button key={key} size="sm" className="h-8 text-xs font-bold" variant={revenueMode === key ? 'default' : 'outline'}
+                    onClick={() => setRevenueMode(key)} data-testid={`revenue-mode-${key}`}>{label}</Button>
+                ))}
+                <span className="text-xs font-bold text-muted-foreground ms-2" data-testid="revenue-bars-total">
+                  {language === 'ar' ? 'المجموع: ' : 'Total : '}{Number(revenueBars.total || 0).toLocaleString()} {t.currency}
+                </span>
+              </div>
+            </div>
+          </CardHeader>
+          <CardContent className="px-3 pb-3 pt-0">
+            <div className="h-56 w-full" dir="ltr" data-testid="revenue-bars-chart">
+              {revenueLoading ? (
+                <div className="h-full flex items-center justify-center text-sm text-muted-foreground">…</div>
+              ) : (
+                <ResponsiveContainer width="100%" height="100%">
+                  <ReBarChart data={(revenueBars.items || []).map(d => ({
+                    ...d,
+                    label: revenueMode === 'monthly' ? d.key : d.key.slice(5).split('-').reverse().join('/'),
+                  }))} margin={{ top: 10, right: 12, left: 0, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} />
+                    <XAxis dataKey="label" tick={{ fontSize: 10 }} interval={revenueMode === 'daily' ? 1 : 0} tickMargin={6} />
+                    <YAxis tick={{ fontSize: 10 }} tickFormatter={v => Number(v) >= 1000 ? `${Math.round(Number(v) / 1000)}k` : v} />
+                    <Tooltip formatter={v => [`${Number(v).toLocaleString()} ${t.currency}`, language === 'ar' ? 'المداخيل' : 'Revenu']}
+                      labelFormatter={l => `${language === 'ar' ? 'الفترة' : 'Période'}: ${l}`} />
+                    <ReBar dataKey="total" fill="#0f766e" radius={[4, 4, 0, 0]} maxBarSize={38} />
+                  </ReBarChart>
+                </ResponsiveContainer>
+              )}
+            </div>
+            <p className="text-[11px] text-muted-foreground text-center mt-1">{language === 'ar' ? 'مبيعات الفواتير الفعلية غير المرتجعة — متاحة لجميع أنشطة النظام' : 'Ventes nettes — tous les secteurs'}</p>
+          </CardContent>
+        </Card>
+
         {/* Stats Cards */}
         {isWidgetVisible('stats') && (
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
+        <div className="grid grid-cols-3 sm:grid-cols-4 lg:grid-cols-6 2xl:grid-cols-7 gap-2" data-testid="quick-stats-compact-grid">
           {statsCards.map((stat, index) => (
-            <Link key={`stat-${index}-${stat.link}`} to={stat.link}>
-              <Card className="stats-card cursor-pointer hover:shadow-md hover:scale-[1.01] transition-all duration-200" data-testid={`stat-card-${index}`}>
-                <CardContent className="p-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <p className="text-xs font-medium text-muted-foreground truncate">{stat.title}</p>
-                      <p className="text-base font-bold mt-1 truncate">{stat.value}</p>
-                      {stat.subValue && <p className="text-[11px] text-muted-foreground truncate">{stat.subValue}</p>}
+            <Link key={`stat-${index}-${stat.link}`} to={stat.link} className="min-w-0" title={`${stat.title} — ${stat.value}`}>
+              <Card className="h-full cursor-pointer hover:shadow-sm transition-shadow" data-testid={`stat-card-${index}`}>
+                <CardContent className="p-2">
+                  <div className="flex items-start justify-between gap-1.5">
+                    <div className="min-w-0 flex-1">
+                      <p className="text-[11px] font-semibold leading-4 text-muted-foreground line-clamp-2 min-h-[1.75rem]">{stat.title}</p>
+                      <p className="text-sm font-extrabold leading-5 mt-0.5 text-foreground break-words">{stat.value}</p>
+                      {stat.subValue && <p className="text-[10px] leading-3.5 text-muted-foreground mt-0.5 line-clamp-2">{stat.subValue}</p>}
                     </div>
-                    <div className={`p-2 rounded-lg shrink-0 ${stat.bgColor}`}>
-                      <stat.icon className={`h-4 w-4 ${stat.color}`} />
+                    <div className={`p-1.5 rounded-md shrink-0 ${stat.bgColor}`}>
+                      <stat.icon className={`h-3.5 w-3.5 ${stat.color}`} />
                     </div>
                   </div>
                 </CardContent>
@@ -255,7 +311,7 @@ export default function DashboardPage() {
         )}
 
         {isAdmin && showCostControl && costOverview && (
-          <Link to="/cost-control" className="block" data-testid="dashboard-cost-control-card">
+          <Link to="/costs?section=control" className="block" data-testid="dashboard-cost-control-card">
             <Card className="border-primary/20 bg-gradient-to-r from-primary/5 to-transparent transition-shadow hover:shadow-md">
               <CardContent className="flex flex-col gap-4 p-4 sm:flex-row sm:items-center">
                 <div className="rounded-xl bg-primary/10 p-3"><BarChart3 className="h-6 w-6 text-primary" /></div>

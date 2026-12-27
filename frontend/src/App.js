@@ -1288,7 +1288,7 @@ function AppRoutes() {
         path="/expenses"
         element={
           <ProtectedRoute featureKey="expenses">
-            <ExpensesPage />
+            <CostsPage />
           </ProtectedRoute>
         }
       />
@@ -1320,7 +1320,7 @@ function AppRoutes() {
         path="/cost-control"
         element={
           <ProtectedRoute adminOnly featureKey="production">
-            <CostControlPage />
+            <CostsPage />
           </ProtectedRoute>
         }
       />
@@ -1360,7 +1360,7 @@ function AppRoutes() {
         path="/workers"
         element={
           <ProtectedRoute featureKey="restaurant">
-            <WorkersPage />
+            <CostsPage />
           </ProtectedRoute>
         }
       />

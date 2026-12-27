@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import apiClient from '../lib/apiClient';
+import { localDateKey } from '../lib/periodRanges';
 import { useLanguage } from '../contexts/LanguageContext';
 import { useAuth } from '../contexts/AuthContext';
 import { useDateFormat } from '../contexts/DateFormatContext';
@@ -7,6 +8,7 @@ import { Layout } from '../components/Layout';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '../components/ui/card';
 import { Button } from '../components/ui/button';
 import { Badge } from '../components/ui/badge';
+import { Input } from '../components/ui/input';
 import { Progress as _Progress } from '../components/ui/progress';
 import { Tabs as _Tabs, TabsContent as _TabsContent, TabsList as _TabsList, TabsTrigger as _TabsTrigger } from '../components/ui/tabs';
 import {
@@ -66,6 +68,10 @@ export function SmartDashboardContent() {
   const [insights, setInsights] = useState([]);
   const [alerts, setAlerts] = useState([]);
   const [dailySummary, setDailySummary] = useState(null);
+  const [summaryMode, setSummaryMode] = useState('today');
+  const [summaryDate, setSummaryDate] = useState(() => localDateKey());
+  const [customSummaryDate, setCustomSummaryDate] = useState(() => localDateKey());
+  const [summaryBusy, setSummaryBusy] = useState(false);
   const [forecast, setForecast] = useState(null);
   const [revenueData, setRevenueData] = useState([]);
   const [_expenseData, _setExpenseData] = useState([]);
@@ -76,7 +82,6 @@ export function SmartDashboardContent() {
       setFinancialHealth(null);
       setInsights([]);
       setAlerts([]);
-      setDailySummary(null);
       setForecast(null);
       setRevenueData([]);
       setLoading(false);
@@ -84,17 +89,15 @@ export function SmartDashboardContent() {
       return;
     }
     try {
-      const [healthRes, insightsRes, summaryRes, forecastRes] = await Promise.all([
+      const [healthRes, insightsRes, forecastRes] = await Promise.all([
         apiClient.get(`/ai/financial-health`).catch(() => ({ data: null })),
         apiClient.get(`/ai/insights`).catch(() => ({ data: { insights: [], alerts: [] } })),
-        apiClient.get(`/ai/daily-summary`).catch(() => ({ data: null })),
         apiClient.get(`/ai/forecast/revenue?periods=6`).catch(() => ({ data: null }))
       ]);
       
       setFinancialHealth(healthRes.data);
       setInsights(insightsRes.data?.insights || []);
       setAlerts(insightsRes.data?.alerts || []);
-      setDailySummary(summaryRes.data);
       setForecast(forecastRes.data);
       
       // Process revenue data for chart
@@ -117,6 +120,20 @@ export function SmartDashboardContent() {
     fetchDashboardData();
   }, [fetchDashboardData]);
   
+  const fetchExactDaySummary = useCallback(async () => {
+    setSummaryBusy(true);
+    try {
+      const r = await apiClient.get(`/reports/day-summary?date=${summaryDate}`);
+      setDailySummary(r.data || null);
+    } catch (_e) {
+      setDailySummary({ date: summaryDate, revenue: 0, expenses: 0, net_income: 0, transactions_count: 0, highlights: [] });
+    } finally {
+      setSummaryBusy(false);
+    }
+  }, [summaryDate]);
+
+  useEffect(() => { fetchExactDaySummary(); }, [fetchExactDaySummary]);
+
   const handleRefresh = () => {
     setRefreshing(true);
     fetchDashboardData();
@@ -409,51 +426,76 @@ export function SmartDashboardContent() {
           </Card>
         )}
 
-        {/* Daily Summary */}
-        {dailySummary && (
-          <Card data-testid="daily-summary">
-            <CardHeader>
+        {/* Daily Summary — exact local date, independent from AI */}
+        <Card data-testid="daily-summary">
+          <CardHeader className="pb-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <CardTitle className="flex items-center gap-2">
                 <Clock className="h-5 w-5" />
                 {language === 'ar' ? 'ملخص اليوم' : 'Résumé du Jour'}
+                {dailySummary?.date && <span className="text-xs font-normal text-muted-foreground" dir="ltr">{dailySummary.date}</span>}
+                {summaryBusy && <RefreshCw className="h-4 w-4 animate-spin text-muted-foreground" />}
               </CardTitle>
-            </CardHeader>
-            <CardContent>
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-4">
-                <div className="text-center p-4 rounded-lg bg-emerald-50 dark:bg-emerald-900/20">
-                  <p className="text-2xl font-bold text-emerald-600">{formatCurrency(dailySummary.revenue)}</p>
-                  <p className="text-sm text-muted-foreground">{language === 'ar' ? 'الإيرادات' : 'Revenus'}</p>
-                </div>
-                <div className="text-center p-4 rounded-lg bg-red-50 dark:bg-red-900/20">
-                  <p className="text-2xl font-bold text-red-600">{formatCurrency(dailySummary.expenses)}</p>
-                  <p className="text-sm text-muted-foreground">{language === 'ar' ? 'المصروفات' : 'Dépenses'}</p>
-                </div>
-                <div className="text-center p-4 rounded-lg bg-blue-50 dark:bg-blue-900/20">
-                  <p className="text-2xl font-bold text-blue-600">{formatCurrency(dailySummary.net_income)}</p>
-                  <p className="text-sm text-muted-foreground">{language === 'ar' ? 'صافي الدخل' : 'Revenu Net'}</p>
-                </div>
-                <div className="text-center p-4 rounded-lg bg-purple-50 dark:bg-purple-900/20">
-                  <p className="text-2xl font-bold text-purple-600">{dailySummary.transactions_count || 0}</p>
-                  <p className="text-sm text-muted-foreground">{language === 'ar' ? 'المعاملات' : 'Transactions'}</p>
-                </div>
+              <div className="flex flex-wrap items-center gap-1.5" data-testid="summary-date-controls">
+                {[
+                  ['today', language === 'ar' ? 'اليوم' : 'Aujourd’hui'],
+                  ['yesterday', language === 'ar' ? 'الأمس' : 'Hier'],
+                  ['custom', language === 'ar' ? 'تخصيص اليوم' : 'Date'],
+                ].map(([key, label]) => (
+                  <Button key={key} size="sm" className="h-8 text-xs font-bold" variant={summaryMode === key ? 'default' : 'outline'}
+                    data-testid={`summary-mode-${key}`}
+                    onClick={() => {
+                      setSummaryMode(key);
+                      if (key === 'today') setSummaryDate(localDateKey());
+                      else if (key === 'yesterday') { const d = new Date(); d.setDate(d.getDate() - 1); setSummaryDate(localDateKey(d)); }
+                    }}>{label}</Button>
+                ))}
               </div>
-              
-              {dailySummary.highlights?.length > 0 && (
-                <div className="mt-4">
-                  <h4 className="font-medium mb-2">{language === 'ar' ? 'أبرز النقاط' : 'Points Clés'}</h4>
-                  <ul className="space-y-2">
+            </div>
+          </CardHeader>
+          <CardContent>
+            {summaryMode === 'custom' && (
+              <div className="flex flex-wrap items-center gap-2 mb-4 rounded-lg border p-2 bg-muted/20" data-testid="summary-custom-row">
+                <Input type="date" value={customSummaryDate} onChange={e => setCustomSummaryDate(e.target.value)} className="w-40" dir="ltr" data-testid="summary-custom-date" />
+                <Button size="sm" className="h-9 font-bold" disabled={!customSummaryDate || summaryBusy}
+                  onClick={() => setSummaryDate(customSummaryDate)} data-testid="summary-custom-apply">
+                  {language === 'ar' ? 'عرض اليوم' : 'Afficher'}
+                </Button>
+              </div>
+            )}
+            {dailySummary ? (
+              <>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
+                  <div className="text-center p-3 rounded-lg bg-emerald-50 dark:bg-emerald-900/20">
+                    <p className="text-xl font-bold text-emerald-600" data-testid="summary-revenue">{formatCurrency(dailySummary.revenue)}</p>
+                    <p className="text-xs text-muted-foreground">{language === 'ar' ? 'الإيرادات' : 'Revenus'}</p>
+                  </div>
+                  <div className="text-center p-3 rounded-lg bg-red-50 dark:bg-red-900/20">
+                    <p className="text-xl font-bold text-red-600" data-testid="summary-expenses">{formatCurrency(dailySummary.expenses)}</p>
+                    <p className="text-xs text-muted-foreground">{language === 'ar' ? 'المصروفات' : 'Dépenses'}</p>
+                  </div>
+                  <div className="text-center p-3 rounded-lg bg-blue-50 dark:bg-blue-900/20">
+                    <p className="text-xl font-bold text-blue-600" data-testid="summary-net">{formatCurrency(dailySummary.net_income)}</p>
+                    <p className="text-xs text-muted-foreground">{language === 'ar' ? 'صافي الدخل' : 'Revenu Net'}</p>
+                  </div>
+                  <div className="text-center p-3 rounded-lg bg-purple-50 dark:bg-purple-900/20">
+                    <p className="text-xl font-bold text-purple-600" data-testid="summary-transactions">{dailySummary.transactions_count || 0}</p>
+                    <p className="text-xs text-muted-foreground">{language === 'ar' ? 'المعاملات' : 'Transactions'}</p>
+                  </div>
+                </div>
+                {dailySummary.highlights?.length > 0 && (
+                  <ul className="space-y-1.5">
                     {dailySummary.highlights.map((highlight, index) => (
-                      <li key={`rec-${index}`} className="flex items-center gap-2 text-sm">
-                        <CheckCircle className="h-4 w-4 text-emerald-500" />
-                        {highlight}
+                      <li key={`hl-${index}`} className="flex items-center gap-2 text-xs text-muted-foreground">
+                        <CheckCircle className="h-3.5 w-3.5 text-emerald-500" />{highlight}
                       </li>
                     ))}
                   </ul>
-                </div>
-              )}
-            </CardContent>
-          </Card>
-        )}
+                )}
+              </>
+            ) : <p className="text-center text-sm text-muted-foreground py-4">…</p>}
+          </CardContent>
+        </Card>
 
         {/* Forecast Section */}
         {forecast && (

@@ -32,7 +32,8 @@ const REASON_FR = {
   supplier_measurement: 'Mesure fournisseur', other: 'Autre',
 };
 
-export default function CostControlPage() {
+export default function CostControlPage({ embedded = false }) {
+  const PageWrapper = embedded ? 'div' : Layout;
   const { language } = useLanguage();
   const ar = language === 'ar';
   const [periodType, setPeriodType] = useState('daily');
@@ -161,13 +162,13 @@ export default function CostControlPage() {
     }
   };
 
-  if (loading) return <Layout><LoadingState minHeight="60vh" /></Layout>;
+  if (loading) return <PageWrapper><LoadingState minHeight="60vh" /></PageWrapper>;
 
   const food = report?.food_cost;
   const statusClass = report?.status === 'measured' ? 'bg-emerald-100 text-emerald-800' : report?.status === 'provisional' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-700';
 
   return (
-    <Layout>
+    <PageWrapper>
       <div className="space-y-6 animate-fade-in" data-testid="cost-control-page">
         <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
           <div>
@@ -313,6 +314,6 @@ export default function CostControlPage() {
         </Card>
         </>}
       </div>
-    </Layout>
+    </PageWrapper>
   );
 }

@@ -21,7 +21,8 @@ const fmt = (n) => (Number(n) || 0).toLocaleString('fr-FR');
 // p666: أسماء الأيام بصيغة JS (0=الأحد … 6=السبت) — نفس عقد الخلفية
 const DAY_AR = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
 
-export default function WorkersPage() {
+export default function WorkersPage({ embedded = false }) {
+  const PageWrapper = embedded ? 'div' : Layout;
   const { language } = useLanguage();
   const isAr = language === 'ar';
   const today = new Date().toISOString().slice(0, 10);
@@ -236,7 +237,7 @@ export default function WorkersPage() {
   );
 
   return (
-    <Layout>
+    <PageWrapper>
       <div className="space-y-3" dir="rtl">
         {/* الترويسة */}
         <div className="flex items-center justify-between flex-wrap gap-2">
@@ -556,6 +557,6 @@ export default function WorkersPage() {
           </DialogContent>
         </Dialog>
       </div>
-    </Layout>
+    </PageWrapper>
   );
 }

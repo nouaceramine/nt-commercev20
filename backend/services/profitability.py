@@ -5,6 +5,7 @@ Fixed-cost rules are analytical accruals: they never create expenses, cash moves
 payroll entries or stock movements.
 """
 import calendar
+import math
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -127,7 +128,21 @@ def _active_employee(employee):
     }
 
 
-def allocate_labor(employees, settings, period_start, period_end, timezone_name):
+def _worker_monthly_salary(worker: dict) -> float:
+    period = worker.get("wage_period") or "daily"
+    divisor = {"daily": 1.0, "weekly": 6.0, "monthly": 30.0}.get(period, 1.0)
+    amount = worker.get("wage_amount")
+    if not _sound_number_local(amount):
+        amount = worker.get("daily_wage")
+    base = _finite(amount)
+    return base / divisor * 30.0 if base > 0 and divisor > 0 else 0.0
+
+
+def _sound_number_local(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def allocate_labor(employees, settings, period_start, period_end, timezone_name, workers=None):
     mode = settings.get("labor_cost_mode", "employee_salaries")
     if mode == "excluded":
         return {"mode": mode, "total": 0.0, "employees": [], "basis": "excluded"}
@@ -143,10 +158,24 @@ def allocate_labor(employees, settings, period_start, period_end, timezone_name)
             "monthly_amount": _money(settings.get("manual_monthly_labor_cost")),
             "basis": "manual_monthly_prorated",
         }
+    source_rows = []
+    if mode == "workers_payroll":
+        for w in (workers or []):
+            if w.get("active") is False:
+                continue
+            monthly = _worker_monthly_salary(w)
+            if monthly <= 0:
+                continue
+            source_rows.append({
+                "id": w.get("id"), "name": w.get("name") or "", "salary": monthly,
+                "hire_date": None, "termination_date": None,
+            })
+    else:
+        for e in (employees or []):
+            if _active_employee(e):
+                source_rows.append(e)
     rows = []
-    for employee in employees:
-        if not _active_employee(employee):
-            continue
+    for employee in source_rows:
         entry = {
             "amount": employee.get("salary"), "frequency": "monthly", "is_active": True,
             "start_date": employee.get("hire_date") or None,
@@ -163,7 +192,7 @@ def allocate_labor(employees, settings, period_start, period_end, timezone_name)
     return {
         "mode": mode, "total": _money(sum(row["allocated_amount"] for row in rows)),
         "employees": sorted(rows, key=lambda row: (row["name"], row["employee_id"] or "")),
-        "basis": "current_base_salaries_prorated",
+        "basis": "workers_wage_period_prorated" if mode == "workers_payroll" else "current_base_salaries_prorated",
         "commissions_included": False, "advances_included": False,
     }
 
@@ -315,11 +344,17 @@ async def build_profitability_report(db, period_type, anchor_date, admin, sessio
         fixed_entries, period_start_dt, period_end_dt, cost_settings["timezone"],
     )
     employees = await db.employees.find({}, {"_id": 0}, session=session).to_list(5000)
+    workers = await db.workers.find({"active": {"$ne": False}}, {"_id": 0}, session=session).to_list(5000)
+    labor_settings = dict(settings)
+    has_employee_salaries = any(_active_employee(e) and _finite(e.get("salary")) > 0 for e in employees)
+    if labor_settings.get("labor_cost_mode") == "employee_salaries" and not has_employee_salaries and workers:
+        # Never silently return zero labor when the restaurant payroll lives in `workers`.
+        labor_settings["labor_cost_mode"] = "workers_payroll"
     labor_accrued = allocate_labor(
-        employees, settings, period_start_dt, analysis_end_dt, cost_settings["timezone"],
+        employees, labor_settings, period_start_dt, analysis_end_dt, cost_settings["timezone"], workers=workers,
     )
     labor_full = allocate_labor(
-        employees, settings, period_start_dt, period_end_dt, cost_settings["timezone"],
+        employees, labor_settings, period_start_dt, period_end_dt, cost_settings["timezone"], workers=workers,
     )
     accrued_break_even = calculate_break_even(fixed_accrued["total"], labor_accrued["total"], margin_ratio)
     full_break_even = calculate_break_even(fixed_full["total"], labor_full["total"], margin_ratio)

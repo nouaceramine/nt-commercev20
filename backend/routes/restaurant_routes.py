@@ -3999,8 +3999,10 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
     # ---------- p666: رابط QR لرصيد العامل (بوابة عامة بلا دخول) ----------
     @router.get("/workers/{wid}/qr")
     async def worker_qr(wid: str, user: dict = Depends(_workers_view)):
-        w = await db.workers.find_one({"id": wid}, {"_id": 0, "portal_token": 1})
-        if not w:
+        w = await db.workers.find_one({"id": wid}, {"_id": 0, "id": 1, "portal_token": 1})
+        # p669 audit fix: projection of a missing portal_token returns {} (falsy), not None.
+        # The old `if not w` wrongly 404'd every pre-p666 worker before lazy token creation.
+        if w is None:
             raise HTTPException(status_code=404, detail="العامل غير موجود")
         tok = await _ensure_portal_token(wid, w)
         tid = str(user.get("tenant_id") or "")
@@ -4099,6 +4101,161 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             "expenses_today_items": exp_items,
             "daily_total": round(wages_today + rec_daily + exp_today, 2),
         }
+
+    @router.get("/costs-unified")
+    async def costs_unified(
+        start_date: Optional[str] = None, end_date: Optional[str] = None,
+        days: int = 1, user: dict = Depends(_costs_view),
+    ):
+        """تكلفة موحّدة بلا ازدواج: الأجر استحقاق، الحصة الدورية استحقاق، والسحب/التسديد حركة نقدية."""
+        from routes.stats_routes import report_date_bounds, _local_day_key, _field_window
+        from utils.money import sanitize_finite_tree
+        from math import isfinite
+        try:
+            start, end, sk, ek = report_date_bounds(start_date, end_date, days)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        pstart = datetime.fromisoformat(sk).date()
+        pend = datetime.fromisoformat(ek).date()
+        period_days = (pend - pstart).days + 1
+
+        def _num(v):
+            try:
+                x = float(v)
+                return x if math.isfinite(x) else 0.0
+            except (TypeError, ValueError):
+                return 0.0
+
+        # Active sales + item COGS.
+        sales = await db.sales.find(
+            {**_field_window("created_at", start, end), "status": {"$nin": ["returned", "cancelled"]}},
+            {"_id": 0, "total": 1, "paid_amount": 1, "remaining": 1, "items": 1, "created_at": 1},
+        ).to_list(10000)
+        sales = [x for x in sales if _local_day_key(x.get("created_at")) == sk]
+        pids = {it.get("product_id") for x in sales for it in (x.get("items") or []) if isinstance(it, dict) and it.get("product_id")}
+        prods = await db.products.find({"id": {"$in": list(pids)}}, {"_id": 0, "id": 1, "purchase_price": 1}).to_list(10000) if pids else []
+        pmap = {x["id"]: _num(x.get("purchase_price")) for x in prods}
+        cogs = 0.0
+        for sale in sales:
+            for it in (sale.get("items") or []):
+                if not isinstance(it, dict):
+                    continue
+                qty = _num(it.get("quantity"))
+                pp = it.get("purchase_price")
+                unit = _num(pp) if isinstance(pp, (int, float)) and not isinstance(pp, bool) and math.isfinite(float(pp)) else pmap.get(it.get("product_id"), 0.0)
+                cogs += qty * unit
+        revenue = round(sum(_num(x.get("total")) for x in sales), 2)
+        cogs = round(cogs, 2)
+
+        # Actual wages by attendance, using effective wage period.
+        ws = await db.workers.find({"active": {"$ne": False}}, {"_id": 0, "id": 1, "name": 1, "wage_amount": 1, "wage_period": 1, "daily_wage": 1}).to_list(500)
+        att = await db.worker_attendance.find(
+            {"date": {"$gte": sk, "$lte": ek}, "present": True}, {"_id": 0, "worker_id": 1, "date": 1}
+        ).to_list(10000)
+        att_map = {}
+        for a in att:
+            if a.get("worker_id") and isinstance(a.get("date"), str):
+                att_map.setdefault(a["worker_id"], set()).add(a["date"][:10])
+        labor_rows = []
+        labor_total = 0.0
+        for w in ws:
+            wid = w.get("id")
+            if not wid:
+                continue
+            period = w.get("wage_period") or "daily"
+            base = w.get("wage_amount") if w.get("wage_amount") is not None else w.get("daily_wage")
+            try:
+                rate = effective_daily_wage(base, period)
+            except ValueError:
+                rate = _num(w.get("daily_wage"))
+            days_n = len(att_map.get(wid, set()))
+            amount = round(rate * days_n, 2)
+            labor_total += amount
+            if days_n or rate:
+                labor_rows.append({"worker_id": wid, "name": w.get("name") or "", "daily_rate": rate, "present_days": days_n, "amount": amount})
+
+        # Expense documents: separate real operating expenses from template children and worker cash payouts.
+        exp_docs = await db.expenses.find(
+            _field_window("date", start, end), {"_id": 0, "id": 1, "title": 1, "category": 1, "amount": 1, "date": 1, "recurring": 1, "accrued_from": 1},
+        ).to_list(10000)
+        exp_docs = [e for e in exp_docs if _local_day_key(e.get("date")) == sk]
+        wage_cats = {"أجور عمال", "سلف عمال", "أجور العمال", "رواتب"}
+        op_by_cat, op_exp, recurring_payments, worker_payment_exp = {}, 0.0, 0.0, 0.0
+        for e in exp_docs:
+            amt = _num(e.get("amount"))
+            cat = e.get("category") or "أخرى"
+            if e.get("recurring") is True:
+                continue
+            if e.get("accrued_from"):
+                recurring_payments += amt
+            elif cat in wage_cats:
+                worker_payment_exp += amt
+            else:
+                op_exp += amt
+                op_by_cat[cat] = round(op_by_cat.get(cat, 0.0) + amt, 2)
+
+        # Recurring accrual estimate is separate from template cash settlements.
+        tpls = await db.expenses.find(
+            {"recurring": True}, {"_id": 0, "amount": 1, "recurring_period": 1}
+        ).to_list(200)
+        recurring_daily = round(sum(recurring_cost_shares(t.get("amount"), t.get("recurring_period"))[0] for t in tpls), 2)
+        recurring_accrual = round(recurring_daily * period_days, 2)
+
+        # Advances/payouts are cash movements, never added again to wage expense.
+        advs = await db.worker_advances.find(
+            {"date": {"$gte": sk, "$lte": ek}}, {"_id": 0, "amount": 1, "kind": 1}
+        ).to_list(10000)
+        pays = await db.worker_payouts.find(
+            {"date": {"$gte": sk, "$lte": ek}}, {"_id": 0, "amount": 1}
+        ).to_list(10000)
+        adv_cash = sum(_num(a.get("amount")) for a in advs if a.get("kind") != "staff_meal")
+        meal_deductions = sum(_num(a.get("amount")) for a in advs if a.get("kind") == "staff_meal")
+        payout_cash = sum(_num(x.get("amount")) for x in pays)
+
+        # Waste and staff-meal cost, plus inventory purchases/value (informational purchases, not double COGS).
+        waste_docs = await db.waste_log.find(
+            _field_window("created_at", start, end), {"_id": 0, "reason": 1, "total_cost": 1, "created_at": 1}
+        ).to_list(10000)
+        waste_cost, meal_cost = 0.0, 0.0
+        for w in waste_docs:
+            if _local_day_key(w.get("created_at")) != sk:
+                continue
+            if w.get("reason") == "staff_meal":
+                meal_cost += _num(w.get("total_cost"))
+            else:
+                waste_cost += _num(w.get("total_cost"))
+        pur_docs = await db.purchases.find(
+            _field_window("created_at", start, end), {"_id": 0, "total": 1, "paid_amount": 1}
+        ).to_list(10000)
+        pur_total = sum(_num(x.get("total")) for x in pur_docs)
+        pur_paid = sum(_num(x.get("paid_amount")) for x in pur_docs)
+        stock_rows = await db.products.find({}, {"_id": 0, "quantity": 1, "purchase_price": 1}).to_list(10000)
+        stock_value = round(sum(max(0.0, _num(x.get("quantity"))) * _num(x.get("purchase_price")) for x in stock_rows), 2)
+
+        total_cost = round(cogs + labor_total + recurring_accrual + op_exp + waste_cost + meal_cost, 2)
+        return sanitize_finite_tree({
+            "start_date": sk, "end_date": ek, "period_days": period_days,
+            "revenue": revenue,
+            "totals": {
+                "labor_wages": round(labor_total, 2), "recurring_accrual": recurring_accrual,
+                "operating_expenses": round(op_exp, 2), "cogs": cogs,
+                "waste_cost": round(waste_cost, 2), "staff_meal_cost": round(meal_cost, 2),
+                "total_cost": total_cost, "net_result": round(revenue - total_cost, 2),
+                "recurring_daily_reference": recurring_daily,
+            },
+            "labor_workers": labor_rows,
+            "operating_expenses_by_category": [{"category": k, "amount": v} for k, v in sorted(op_by_cat.items(), key=lambda kv: -kv[1])],
+            "cash_movements_not_added_again": {
+                "worker_payouts": round(payout_cash, 2), "worker_advances": round(adv_cash, 2),
+                "worker_payment_expense_docs": round(worker_payment_exp, 2),
+                "recurring_payments": round(recurring_payments, 2), "purchases_paid": round(pur_paid, 2),
+            },
+            "inventory": {
+                "purchases_total": round(pur_total, 2), "purchases_paid": round(pur_paid, 2), "stock_value": stock_value,
+                "note": "المشتريات تدخل المخزون ولا تُضاف إلى التكلفة فوق COGS؛ الدفعات النقدية والسلف ليست تكلفة إضافية.",
+            },
+            "staff_meal_deductions_info": round(meal_deductions, 2),
+        })
 
     @router.post("/costs-summary/settle-recurring/{expense_id}", status_code=201)
     async def settle_recurring(expense_id: str, user: dict = Depends(_costs_edit)):

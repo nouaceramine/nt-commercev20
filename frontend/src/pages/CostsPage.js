@@ -5,6 +5,11 @@ import { useState, useEffect, useCallback, useMemo } from 'react';
 import apiClient from '../lib/apiClient';
 import { errText } from '../lib/errorText';
 import { useLanguage } from '../contexts/LanguageContext';
+import { useLocation, useNavigate } from 'react-router-dom';
+import WorkersPage from './WorkersPage';
+import ExpensesPage from './ExpensesPage';
+import CostControlPage from './CostControlPage';
+import { localDateKey } from '../lib/periodRanges';
 import { Layout } from '../components/Layout';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
@@ -21,10 +26,33 @@ const fmt = (n) => (Number(n) || 0).toLocaleString('fr-FR');
 const PERIOD_AR = { weekly: 'أسبوعي', monthly: 'شهري', quarterly: 'ربع سنوي', yearly: 'سنوي' };
 const STATUS_AR = { new: 'جديد', contacted: 'تم الاتصال', hired: 'تم التوظيف', rejected: 'مرفوض' };
 
+const SECTIONS = ['overview', 'workers', 'expenses', 'control'];
+const sectionFromUrl = (pathname, search) => {
+  const q = new URLSearchParams(search || '').get('section');
+  if (SECTIONS.includes(q)) return q;
+  if (pathname.endsWith('/workers')) return 'workers';
+  if (pathname.endsWith('/expenses')) return 'expenses';
+  if (pathname.endsWith('/cost-control')) return 'control';
+  return 'overview';
+};
+
 export default function CostsPage() {
   const { language } = useLanguage();
   const isAr = language === 'ar';
-  const today = new Date().toISOString().slice(0, 10);
+  const location = useLocation();
+  const navigate = useNavigate();
+  const today = localDateKey();
+  const [section, setSection] = useState(() => sectionFromUrl(location.pathname, location.search));
+  const [unified, setUnified] = useState(null);
+
+  useEffect(() => {
+    setSection(sectionFromUrl(location.pathname, location.search));
+  }, [location.pathname, location.search]);
+
+  const chooseSection = (next) => {
+    setSection(next);
+    navigate(next === 'overview' ? '/costs' : `/costs?section=${next}`, { replace: true });
+  };
 
   const [date, setDate] = useState(today);
   const [sum, setSum] = useState(null);      // ملخص التكاليف
@@ -57,12 +85,14 @@ export default function CostsPage() {
 
   const fetchAll = useCallback(async () => {
     try {
-      const [s, b, a] = await Promise.all([
+      const [s, b, a, u] = await Promise.all([
         apiClient.get(`/restaurant/costs-summary?date=${date}`),
         apiClient.get('/cash-boxes').catch(() => ({ data: [] })),
         apiClient.get('/restaurant/job-applications').catch(() => ({ data: { items: [], counts: {} } })),
+        apiClient.get(`/restaurant/costs-unified?start_date=${date}&end_date=${date}`).catch(() => ({ data: null })),
       ]);
       setSum(s.data);
+      setUnified(u.data);
       const boxes = Array.isArray(b.data) ? b.data : (b.data?.items || []);
       setBoxId(prev => prev || (boxes[0]?.id || ''));
       setApps(a.data);
@@ -170,10 +200,10 @@ export default function CostsPage() {
         {/* الترويسة */}
         <div className="flex items-center justify-between flex-wrap gap-2">
           <h1 className="text-xl font-black flex items-center gap-2">
-            <Wallet className="h-5 w-5" />{isAr ? 'التكاليف' : 'Couts'}
+            <Wallet className="h-5 w-5" />{isAr ? 'نظام التكاليف والعمال والمخزون' : 'Coûts, ouvriers et stock'}
           </h1>
           <div className="flex items-center gap-2 flex-wrap">
-            <Input type="date" value={date} onChange={e => setDate(e.target.value)} className="h-10 w-40" data-testid="costs-date" />
+            {section === 'overview' && <Input type="date" value={date} onChange={e => setDate(e.target.value)} className="h-10 w-40" data-testid="costs-date" />}
             <Button variant="outline" size="sm" onClick={fetchAll} data-testid="costs-refresh"><RefreshCw className="h-4 w-4" /></Button>
             <Button variant="outline" size="sm" className="gap-1" onClick={() => copyText(jobsUrl, isAr ? 'نُسخ رابط التوظيف — انشره حيث تريد' : 'Lien copie')} data-testid="costs-jobs-link">
               <Link2 className="h-4 w-4" />{isAr ? 'رابط التوظيف' : 'Lien recrutement'}
@@ -185,34 +215,61 @@ export default function CostsPage() {
           </div>
         </div>
 
-        {/* بطاقات الملخص */}
-        {sum && (
-          <div className="grid grid-cols-2 lg:grid-cols-5 gap-2">
-            <div className="rounded-xl border-2 border-primary/40 p-3 text-center" data-testid="costs-card-total">
-              <Wallet className="h-4 w-4 mx-auto text-primary" />
-              <div className="text-[11px] text-muted-foreground mt-1">{isAr ? 'تكلفة هذا اليوم' : 'Cout du jour'}</div>
-              <div className="text-lg font-black">{fmt(sum.daily_total)} دج</div>
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2 rounded-xl border bg-muted/30 p-2" data-testid="unified-costs-tabs">
+          {[
+            ['overview', isAr ? 'الملخص الموحّد' : 'Vue unifiée'],
+            ['workers', isAr ? 'العمال والرواتب' : 'العمال'],
+            ['expenses', isAr ? 'المصاريف' : 'المصاريف'],
+            ['control', isAr ? 'ضبط التكاليف والمخزون' : 'ضبط التكاليف'],
+          ].map(([key, label]) => (
+            <Button key={key} variant={section === key ? 'default' : 'outline'} className="font-bold"
+              onClick={() => chooseSection(key)} data-testid={`costs-section-${key}`}>{label}</Button>
+          ))}
+        </div>
+
+        {section === 'workers' ? <div className="pt-2" data-testid="hub-workers-embedded"><WorkersPage embedded /></div> :
+         section === 'expenses' ? <div className="pt-2" data-testid="hub-expenses-embedded"><ExpensesPage embedded /></div> :
+         section === 'control' ? <div className="pt-2" data-testid="hub-control-embedded"><CostControlPage embedded /></div> : (
+        <>
+        {/* بطاقات الملخص الموحّد بلا ازدواج */}
+
+        {unified && (
+          <div className="space-y-2" data-testid="unified-costs-summary">
+            <div className="rounded-xl border-2 border-primary/30 bg-primary/5 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground mb-2">
+                <b className="text-foreground">{isAr ? 'الصورة الكلية المترابطة للفترة المحددة' : 'Vue consolidée'}</b>
+                <span dir="ltr">{unified.start_date} — {unified.end_date}</span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-2">
+                {[
+                  ['الإيرادات', unified.revenue, 'text-emerald-700'],
+                  ['التكلفة الكلية (مع COGS)', unified.totals.total_cost, 'text-primary'],
+                  ['النتيجة بعد كل التكاليف', unified.totals.net_result, unified.totals.net_result >= 0 ? 'text-emerald-700' : 'text-red-700'],
+                  ['أجور العمال (حضور)', unified.totals.labor_wages, 'text-orange-700'],
+                  ['الحصة الاستحقاقية للثابتة', unified.totals.recurring_accrual, 'text-blue-700'],
+                  ['مصاريف تشغيل (بلا سلف/تسديد دوري)', unified.totals.operating_expenses, 'text-purple-700'],
+                  ['تكلفة البضاعة المباعة COGS', unified.totals.cogs, ''],
+                  ['تكلفة الهدر والهالك', unified.totals.waste_cost, 'text-red-700'],
+                  ['تكلفة وجبات الموظفين', unified.totals.staff_meal_cost, 'text-amber-700'],
+                ].map(([label, value, cls], idx) => (
+                  <div key={label} className="rounded-lg bg-background border p-2.5 text-center" data-testid={`unified-cost-card-${idx}`}>
+                    <div className="text-[11px] font-semibold text-muted-foreground leading-4">{label}</div>
+                    <div className={`text-base font-black mt-1 ${cls}`}>{fmt(value)}</div>
+                    <div className="text-[10px] text-muted-foreground">دج</div>
+                  </div>
+                ))}
+              </div>
             </div>
-            <div className="rounded-xl border p-3 text-center" data-testid="costs-card-wages">
-              <Users className="h-4 w-4 mx-auto text-orange-500" />
-              <div className="text-[11px] text-muted-foreground mt-1">{isAr ? 'أجور الحاضرين' : 'Salaires'}</div>
-              <div className="text-lg font-black text-orange-600">{fmt(sum.wages_today)} دج</div>
-            </div>
-            <div className="rounded-xl border p-3 text-center" data-testid="costs-card-recurring">
-              <CalendarClock className="h-4 w-4 mx-auto text-blue-500" />
-              <div className="text-[11px] text-muted-foreground mt-1">{isAr ? 'حصة اليوم من التكاليف الثابتة' : 'Part fixe'}</div>
-              <div className="text-lg font-black text-blue-600">{fmt(sum.recurring_daily)} دج</div>
-              <div className="text-[10px] text-muted-foreground">{isAr ? `≈ ${fmt(sum.recurring_monthly)} شهريًا` : ''}</div>
-            </div>
-            <div className="rounded-xl border p-3 text-center" data-testid="costs-card-expenses">
-              <Receipt className="h-4 w-4 mx-auto text-purple-500" />
-              <div className="text-[11px] text-muted-foreground mt-1">{isAr ? 'مصاريف اليوم' : 'Depenses'}</div>
-              <div className="text-lg font-black text-purple-600">{fmt(sum.expenses_today)} دج</div>
-            </div>
-            <div className="rounded-xl border p-3 text-center" data-testid="costs-card-dues">
-              <TrendingUp className="h-4 w-4 mx-auto text-red-500" />
-              <div className="text-[11px] text-muted-foreground mt-1">{isAr ? 'مستحقات العمال' : 'Dues'}</div>
-              <div className="text-lg font-black text-red-600">{fmt(sum.workers_dues_total)} دج</div>
+            <div className="rounded-xl border bg-muted/30 p-3 text-xs space-y-2" data-testid="unified-cash-not-added">
+              <b>{isAr ? 'حركات نقدية للمتابعة — غير مضافة مرة أخرى إلى التكلفة:' : 'Flux de trésorerie (non additionnés) :'}</b>
+              <div className="flex flex-wrap gap-x-4 gap-y-1">
+                <span>{isAr ? 'تسديد عمال' : 'Paiements'}: <b>{fmt(unified.cash_movements_not_added_again.worker_payouts)}</b></span>
+                <span>{isAr ? 'سلف عمال' : 'Avances'}: <b>{fmt(unified.cash_movements_not_added_again.worker_advances)}</b></span>
+                <span>{isAr ? 'مدفوعات التكاليف الدورية' : 'الدورية'}: <b>{fmt(unified.cash_movements_not_added_again.recurring_payments)}</b></span>
+                <span>{isAr ? 'مشتريات مدفوعة' : 'Achats payés'}: <b>{fmt(unified.cash_movements_not_added_again.purchases_paid)}</b></span>
+                <span>{isAr ? 'قيمة المخزون الحالية' : 'Stock value'}: <b>{fmt(unified.inventory.stock_value)}</b></span>
+              </div>
+              <p className="text-muted-foreground">{isAr ? 'المشتريات تدخل المخزون ولا تُجمع فوق تكلفة البضاعة المباعة. الأجور تُحسب من الحضور، والتكاليف الثابتة من الاستحقاق، والسحب والتسديد لا يُكرران في المصروف.' : 'No double counting.'}</p>
             </div>
           </div>
         )}
@@ -310,6 +367,10 @@ export default function CostsPage() {
             </div>
           ))}
         </div>
+
+        </>
+        )
+        }
 
         {/* سلفة / تسديد عامل */}
         <Dialog open={!!moneyOpen} onOpenChange={(o) => !o && setMoneyOpen(null)}>

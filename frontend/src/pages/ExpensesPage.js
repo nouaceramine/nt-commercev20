@@ -64,7 +64,8 @@ const EXPENSE_CATEGORIES = [
   { id: 'other', name_ar: 'أخرى', name_fr: 'Autres', icon: MoreHorizontal, color: 'bg-gray-500' },
 ];
 
-export default function ExpensesPage() {
+export default function ExpensesPage({ embedded = false }) {
+  const PageWrapper = embedded ? 'div' : Layout;
   const { language, t } = useLanguage();
   const [expenses, setExpenses] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -316,7 +317,7 @@ export default function ExpensesPage() {
   };
 
   return (
-    <Layout>
+    <PageWrapper>
       <div className="space-y-6" data-testid="expenses-page">
         {/* Reminders Alert */}
         {reminders.length > 0 && (
@@ -920,6 +921,6 @@ export default function ExpensesPage() {
           </DialogContent>
         </Dialog>
       </div>
-    </Layout>
+    </PageWrapper>
   );
 }

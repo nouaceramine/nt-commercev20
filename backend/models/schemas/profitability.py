@@ -58,7 +58,7 @@ class FixedCostUpdate(BaseModel):
 class ProfitabilitySettings(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    labor_cost_mode: Literal["employee_salaries", "manual_monthly", "excluded"] = "employee_salaries"
+    labor_cost_mode: Literal["employee_salaries", "workers_payroll", "manual_monthly", "excluded"] = "employee_salaries"
     manual_monthly_labor_cost: float = Field(default=0.0, ge=0, le=1e12, allow_inf_nan=False)
     currency: Literal["DZD"] = "DZD"
 
@@ -66,7 +66,7 @@ class ProfitabilitySettings(BaseModel):
 class ProfitabilitySettingsUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    labor_cost_mode: Optional[Literal["employee_salaries", "manual_monthly", "excluded"]] = None
+    labor_cost_mode: Optional[Literal["employee_salaries", "workers_payroll", "manual_monthly", "excluded"]] = None
     manual_monthly_labor_cost: Optional[float] = Field(default=None, ge=0, le=1e12, allow_inf_nan=False)
 
 
