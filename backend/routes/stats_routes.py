@@ -106,6 +106,16 @@ def _field_window(field: str, start, end):
 
 
 def _local_day_key(value) -> str:
+    # p670: date-only strings and plain dates are local calendar keys directly.
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, str):
+        s = value.strip()
+        if len(s) == 10 and s[4] == "-" and s[7] == "-":
+            try:
+                return date.fromisoformat(s).isoformat()
+            except ValueError:
+                return ""
     try:
         dt = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
         if dt.tzinfo is None:
@@ -113,6 +123,41 @@ def _local_day_key(value) -> str:
         return dt.astimezone(_REPORT_TZ).date().isoformat()
     except (TypeError, ValueError):
         return ""
+
+
+def _sale_remaining_amount(sale: dict) -> float:
+    """p670: outstanding credit of a sale — GostoFood partial rows store `remaining`
+    while `debt_amount` is 0. Fall back to total - paid_amount only when absent."""
+    rem = sale.get("remaining")
+    if _sound_number(rem):
+        return max(0.0, float(rem))
+    return round(max(0.0, finite_or_zero(sale.get("total")) - finite_or_zero(sale.get("paid_amount"))), 2)
+
+
+def _in_local_range(value, start_key: str, end_key: str) -> bool:
+    key = _local_day_key(value)
+    return bool(key) and start_key <= key <= end_key
+
+
+def _ts_sort_value(value) -> float:
+    """p670: chronological sort key for mixed BSON datetime / ISO string rows."""
+    try:
+        dt = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def _wide_field_window(field: str, start, end, pad_days: int = 2):
+    """Wider Mongo prefilter (catches date-only and non-UTC offset strings);
+    callers MUST post-filter in Python with _in_local_range / _local_day_key."""
+    ws, we = start - timedelta(days=pad_days), end + timedelta(days=pad_days)
+    return {"$or": [
+        {field: {"$gte": ws, "$lt": we}},
+        {field: {"$gte": ws.isoformat(), "$lt": we.isoformat()}},
+    ]}
 
 
 def _item_list(sale) -> list:
@@ -352,66 +397,61 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         _hit = cache.get(_ck)
         if _hit:
             return _hit
+        # p670: Algeria local month-to-date window, exact local-day Python filter.
+        # Previously used UTC string comparisons (`created_at >= "YYYY-MM-01"`) which
+        # dropped local-midnight sales (2026-11-30T23:00Z = Dec 1 00:00 local) and
+        # never excluded cancelled sales or BSON datetime expense dates.
+        from services.reporting import INACTIVE_SALE_STATUSES
         now = datetime.now(timezone.utc)
-        month_start = now.strftime("%Y-%m-01")
-        # p548: bound the month window — a future-dated expense (user typo or
-        # a scheduled recurring row) must not inflate the CURRENT month
-        next_month_start = (now.replace(day=1) + timedelta(days=32)).strftime("%Y-%m-01")
+        local_today = now.astimezone(_REPORT_TZ).date()
+        month_start_d = local_today.replace(day=1)
+        next_month_d = (month_start_d.replace(day=28) + timedelta(days=8)).replace(day=1)
+        month_start = datetime.combine(month_start_d, time.min, tzinfo=_REPORT_TZ).astimezone(timezone.utc)
+        month_end = datetime.combine(next_month_d, time.min, tzinfo=_REPORT_TZ).astimezone(timezone.utc)
+        sk, ek = month_start_d.isoformat(), local_today.isoformat()
 
-        sales_result = await db.sales.aggregate([
-            {"$match": {"created_at": {"$gte": month_start}, "status": {"$ne": "returned"},
-                        "total": dict(FINITE_BAND)}},  # p581-001
-            {"$group": {"_id": None, "total": {"$sum": "$total"}}}
-        ]).to_list(1)
-        monthly_revenue = sales_result[0]["total"] if sales_result else 0
+        monthly_sales = await db.sales.find(
+            {
+                "status": {"$nin": list(INACTIVE_SALE_STATUSES)},
+                "total": dict(FINITE_BAND),
+                **_wide_field_window("created_at", month_start, month_end),
+            },
+            {"_id": 0},
+        ).to_list(50000)
+        monthly_sales = [s for s in monthly_sales if _in_local_range(s.get("created_at"), sk, ek)]
+        monthly_revenue = round(sum(finite_or_zero(s.get("total")) for s in monthly_sales), 2)
 
-        monthly_purchase_cost = 0
+        monthly_purchase_cost = 0.0
+        ecom_revenue, ecom_cogs = 0.0, 0.0
         try:
-            monthly_sales = await db.sales.find({"created_at": {"$gte": month_start}, "status": {"$ne": "returned"}}, {"_id": 0, "items": 1}).to_list(5000)  # p643: cap x5 (P638-005/P642-013 parity — silent COGS truncation measured at 1005)
-            product_ids = {item.get("product_id") for sale in monthly_sales for item in _item_list(sale)}  # p643
+            product_ids = {it.get("product_id") for s in monthly_sales for it in _item_list(s)}
             products_cache = await product_price_map(db, product_ids)
             for sale in monthly_sales:
-                for item in _item_list(sale):  # p643
-                    # p581-003: `or` swallowed the LEGAL 0 snapshot — a 0-cost
-                    # gift line was re-costed at the LIVE product price
-                    # (phantom +300 proven on staging). None/non-finite only.
+                is_ecom = sale.get("source") == "webstore"
+                stotal = finite_or_zero(sale.get("total"))
+                if is_ecom:
+                    ecom_revenue += stotal
+                for item in _item_list(sale):
                     purchase_price = item.get("purchase_price")
                     if not _sound_number(purchase_price):
                         purchase_price = products_cache.get(item.get("product_id"), 0)
-                    monthly_purchase_cost += finite_or_zero(item.get("quantity")) * finite_or_zero(purchase_price)
+                    line_cost = finite_or_zero(item.get("quantity")) * finite_or_zero(purchase_price)
+                    monthly_purchase_cost += line_cost
+                    if is_ecom:
+                        ecom_cogs += line_cost
         except Exception:
-            monthly_purchase_cost = 0
+            monthly_purchase_cost = 0.0
+            ecom_revenue = round(sum(finite_or_zero(s.get("total")) for s in monthly_sales if s.get("source") == "webstore"), 2)
+            ecom_cogs = 0.0
+        monthly_purchase_cost = round(monthly_purchase_cost, 2)
+        ecom_revenue, ecom_cogs = round(ecom_revenue, 2), round(ecom_cogs, 2)
 
-        expenses_result = await db.expenses.aggregate([
-            {"$match": {"date": {"$gte": month_start, "$lt": next_month_start},
-                        "amount": dict(FINITE_BAND)}},  # p581-001
-            {"$group": {"_id": None, "total": {"$sum": "$amount"}}}
-        ]).to_list(1)
-        monthly_expenses = expenses_result[0]["total"] if expenses_result else 0
-
-        # p87: web-store orders are already inside `sales` (source=webstore),
-        # so revenue/COGS above include them — just expose the breakdown.
-        ecom_revenue = ecom_cogs = 0
-        try:
-            ecom_sales = await db.sales.find(
-                {"created_at": {"$gte": month_start}, "status": {"$ne": "returned"}, "source": "webstore"},
-                {"_id": 0, "total": 1, "items": 1},
-            ).to_list(5000)
-            ecom_revenue = round(sum(finite_or_zero(s.get("total")) for s in ecom_sales), 2)  # p581-001
-            # p564-010: legacy rows without a purchase_price snapshot fall back
-            # to the product cost (the POS loop right above already does) —
-            # a zero here silently understated the ecom COGS breakdown
-            _ecom_pmap = await product_price_map(
-                db, (it.get("product_id") for s in ecom_sales for it in (s.get("items") or [])))
-            for s in ecom_sales:
-                for it in _item_list(s):  # p643
-                    _pp = it.get("purchase_price")
-                    if not _sound_number(_pp):  # p581-001/003: keep legal 0, drop NaN/string
-                        _pp = _ecom_pmap.get(it.get("product_id"), 0)
-                    ecom_cogs += finite_or_zero(it.get("quantity")) * finite_or_zero(_pp)
-            ecom_cogs = round(ecom_cogs, 2)
-        except Exception:
-            ecom_revenue = ecom_cogs = 0
+        month_exp_docs = await db.expenses.find(
+            {"amount": dict(FINITE_BAND), **_wide_field_window("date", month_start, month_end)},
+            {"_id": 0, "amount": 1, "date": 1},
+        ).to_list(100000)
+        month_exp_docs = [e for e in month_exp_docs if _in_local_range(e.get("date"), sk, ek)]
+        monthly_expenses = round(sum(finite_or_zero(e.get("amount")) for e in month_exp_docs), 2)
 
         _out = {
             "monthly_revenue": monthly_revenue,
@@ -420,6 +460,8 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             "monthly_profit": round(monthly_revenue - monthly_purchase_cost - monthly_expenses, 2),
             "ecom_revenue": ecom_revenue,
             "ecom_cogs": ecom_cogs,
+            "period_start": sk,
+            "period_end": ek,
         }
         _out = sanitize_finite_tree(_out)  # p581-001
         cache.set(_ck, _out, ttl=60)  # p273
@@ -714,17 +756,27 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             start, end, start_key, end_key = report_date_bounds(start_date, end_date, days)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
+        # p670: wide Mongo prefilter then exact local-day Python filter so mixed
+        # datetime / ISO-offset / date-only rows never cross local midnight.
         sales = await db.sales.find(
-            {**active_sales_window(start, end), "total": dict(FINITE_BAND)},
+            {"status": {"$nin": ["returned", "cancelled"]}, "total": dict(FINITE_BAND),
+             **_wide_field_window("created_at", start, end)},
             {"_id": 0},
-        ).sort("created_at", -1).to_list(10000)
+        ).to_list(50000)
+        sales = [s for s in sales if _in_local_range(s.get("created_at"), start_key, end_key)]
+        sales.sort(key=lambda s: _ts_sort_value(s.get("created_at")), reverse=True)
         purchases = await db.purchases.find(
-            {**_field_window("created_at", start, end), "status": {"$nin": ["cancelled"]}},
+            {"status": {"$nin": ["cancelled"]},
+             **_wide_field_window("created_at", start, end)},
             {"_id": 0},
-        ).sort("created_at", -1).to_list(10000)
+        ).to_list(50000)
+        purchases = [p for p in purchases if _in_local_range(p.get("created_at"), start_key, end_key)]
+        purchases.sort(key=lambda p: _ts_sort_value(p.get("created_at")), reverse=True)
         expenses = await db.expenses.find(
-            _field_window("date", start, end), {"_id": 0, "amount": 1}
-        ).to_list(10000)
+            {**_wide_field_window("date", start, end), "amount": dict(FINITE_BAND)},
+            {"_id": 0, "amount": 1, "date": 1},
+        ).to_list(100000)
+        expenses = [e for e in expenses if _in_local_range(e.get("date"), start_key, end_key)]
 
         sales_by_day, pur_by_day = {}, {}
         for sale in sales:
@@ -800,6 +852,10 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             "sales": sanitize_finite_tree(sales),
             "purchases": sanitize_finite_tree(purchases),
             "expenses_total": round(sum(finite_or_zero(e.get("amount")) for e in expenses), 2),
+            "expenses_count": len(expenses),
+            "sales_count": len(sales),
+            "paid_total": round(sum(finite_or_zero(s.get("paid_amount")) for s in sales), 2),
+            "remaining_debt": round(sum(_sale_remaining_amount(s) for s in sales), 2),
         }
         return sanitize_finite_tree(result)
 
@@ -1029,7 +1085,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             "count": len(pos_active),
             "total": round(sum(finite_or_zero(s.get("total")) for s in pos_active), 2),  # p581-001
             "cash": round(sum(finite_or_zero(s.get("paid_amount")) for s in pos_active if s.get("payment_method") == "cash"), 2),
-            "debt": round(sum(finite_or_zero(s.get("debt_amount")) for s in pos_active), 2),
+            "debt": round(sum(_sale_remaining_amount(s) for s in pos_active), 2),
             "profit": round(pos_profit, 2),
             "returned_count": len(pos_returned),
             "returned_total": round(sum(finite_or_zero(s.get("total")) for s in pos_returned), 2),
@@ -1144,11 +1200,17 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
 
         # 6) Expenses + capital snapshot
         # p148: expenses.date is a full ISO datetime — exact string match never hits; use the day range
-        exp_agg = await db.expenses.aggregate([
-            {"$match": {"date": in_day, "amount": dict(FINITE_BAND)}},  # p614-005
-            {"$group": {"_id": None, "total": {"$sum": "$amount"}, "count": {"$sum": 1}}}
-        ]).to_list(1)
-        expenses = {"total": round(exp_agg[0]["total"], 2), "count": exp_agg[0]["count"]} if exp_agg else {"total": 0, "count": 0}
+        # p670: expenses date may be BSON datetime, ISO string or YYYY-MM-DD —
+        # string-only `in_day` missed BSON dates. Filter by exact local day in Python.
+        _exp_rows = await db.expenses.find(
+            {**_wide_field_window("date", day_start, day_end), "amount": dict(FINITE_BAND)},
+            {"_id": 0, "amount": 1, "date": 1, "payment_method": 1, "currency": 1},
+        ).to_list(50000)
+        _exp_rows = [e for e in _exp_rows if _local_day_key(e.get("date")) == day]
+        expenses = {
+            "total": round(sum(finite_or_zero(e.get("amount")) for e in _exp_rows), 2),
+            "count": len(_exp_rows),
+        }
         boxes = await db.cash_boxes.find({}, {"_id": 0, "id": 1, "name": 1, "balance": 1}).to_list(50)
         # p162: unified real-capital formula — stock value at cost + business boxes − unboxed today expenses
         boxes_total = round(sum(finite_or_zero(b.get("balance")) for b in boxes if b.get("id") != "personal"), 2)  # p581-001
@@ -1160,16 +1222,10 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             ]}}}}
         ]).to_list(1)
         stock_value2 = round(stock_val_agg2[0]["total"], 2) if stock_val_agg2 else 0
-        unboxed_exp_agg2 = await db.expenses.aggregate([
-            {"$match": {
-                "date": in_day,
-                "amount": dict(FINITE_BAND),  # p614-005
-                "$or": [{"payment_method": {"$exists": False}}, {"payment_method": None}, {"payment_method": ""}],
-                "currency": {"$ne": "USD"},
-            }},
-            {"$group": {"_id": None, "total": {"$sum": "$amount"}}}
-        ]).to_list(1)
-        unboxed_exp2 = round(unboxed_exp_agg2[0]["total"], 2) if unboxed_exp_agg2 else 0
+        unboxed_exp2 = round(sum(
+            finite_or_zero(e.get("amount")) for e in _exp_rows
+            if e.get("payment_method") in (None, "") and e.get("currency") != "USD"
+        ), 2)
 
         # p165: capital also counts the flexy/IPTV wallet and operator SIM balances
         flexy_wallet2 = 0.0

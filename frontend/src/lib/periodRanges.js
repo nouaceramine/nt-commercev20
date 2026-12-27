@@ -19,8 +19,9 @@ export const periodBounds = (preset, from = '', to = '', now = new Date()) => {
     start = dayStart(addDays(now, -6));
     end = addDays(dayStart(now), 1);
   } else if (preset === 'month') {
+    // p670: month-to-date (1st of local month through today), never future days.
     start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
-    end = new Date(now.getFullYear(), now.getMonth() + 1, 1, 0, 0, 0, 0);
+    end = addDays(dayStart(now), 1);
   } else if (preset === 'custom') {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(from || '') || !/^\d{4}-\d{2}-\d{2}$/.test(to || '')) {
       throw new Error('اختر تاريخ البداية وتاريخ النهاية');
