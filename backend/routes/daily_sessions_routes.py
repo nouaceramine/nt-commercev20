@@ -77,6 +77,11 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
         notes: str = ""
         created_by: str = ""
         cash_transferred_to_safe: Optional[float] = None  # p291
+        total_profit: float = 0
+        debt_collections: float = 0
+        debt_payouts: float = 0
+        cash_expenses: float = 0
+        cash_purchases: float = 0
 
     def _fix_session_fields(s, fallback_user_id="", fallback_name="") -> dict:
         if "user_id" not in s:
@@ -314,6 +319,40 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
             "total_difference": sum((_fc(s.get("closing_cash")) - _session_expected_cash(s.get("opening_cash"), s.get("cash_sales"), s.get("debt_collections"), s.get("debt_payouts"), s.get("cash_expenses"), s.get("cash_purchases"))) for s in sessions)  # p216/p582/p649
         }
         return {"period_days": days, "overall": overall, "by_user": list(user_stats.values())}
+
+    @router.get("/{session_id}/full")
+    async def get_full_session(session_id: str, user: dict = Depends(require_permission("daily_sessions.view"))):
+        """كل حقول الحصة (بلا إسقاط Pydantic) + الفواتير المرتبطة للقراءة فقط."""
+        doc = await db.daily_sessions.find_one({"id": session_id}, {"_id": 0})
+        if not doc:
+            raise HTTPException(status_code=404, detail="الحصة غير موجودة")
+        if user.get("role") not in ("admin", "super_admin") and doc.get("user_id") != user.get("id"):
+            raise HTTPException(status_code=403, detail="غير مصرح بعرض هذه الحصة")
+        opened_at = str(doc.get("opened_at") or "")
+        end_at = str(doc.get("closed_at") or datetime.now(timezone.utc).isoformat())
+        session_uid = doc.get("user_id")
+        session_name = doc.get("user_name") or doc.get("created_by", "")
+        owner_or = [{"employee_id": session_uid}, {"created_by": session_name}]
+        if not session_uid:
+            owner_or = [{"created_by": session_name}]
+        sales = await db.sales.find(
+            {"created_at": {"$gte": opened_at, "$lte": end_at},
+             "status": {"$nin": ["returned", "cancelled"]},
+             "$or": owner_or}, {"_id": 0}).sort("created_at", 1).to_list(10000)
+        expected = _session_expected_cash(
+            doc.get("opening_cash"), doc.get("cash_sales"), doc.get("debt_collections"),
+            doc.get("debt_payouts"), doc.get("cash_expenses"), doc.get("cash_purchases"))
+        return {
+            "session": doc,
+            "sales": sales,
+            "computed": {
+                "expected_cash": round(expected, 2),
+                "difference": round(_fc(doc.get("closing_cash")) - expected, 2) if doc.get("status") == "closed" else None,
+                "related_sales_count": len(sales),
+                "related_sales_total": round(sum(_fc(x.get("total")) for x in sales), 2),
+                "related_paid_total": round(sum(_fc(x.get("paid_amount")) for x in sales), 2),
+            },
+        }
 
     @router.put("/{session_id}/close")
     async def close_daily_session(session_id: str, closing_data: DailySessionClose, user: dict = Depends(require_permission("daily_sessions.view"))):

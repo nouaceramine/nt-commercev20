@@ -799,7 +799,7 @@ export const Layout = ({ children }) => {
         { path: '/kitchen', icon: ChefHat, label: language === 'ar' ? 'شاشة المطبخ' : 'Cuisine', featureKey: 'restaurant' },
         { path: '/waiter', icon: ChefHat, label: language === 'ar' ? 'واجهة النادل' : 'Serveur', featureKey: 'restaurant' },
         { path: '/delivery', icon: Bike, label: language === 'ar' ? 'طلبات التوصيل' : 'Livraisons', featureKey: 'restaurant' },
-        { path: '/sales', icon: Receipt, label: language === 'ar' ? 'سجل المبيعات' : 'Ventes' },
+        { path: '/daily-sessions', icon: Clock, label: language === 'ar' ? 'حصص العمل' : 'Sessions de travail' },
       ]
     },
     {
@@ -834,9 +834,8 @@ export const Layout = ({ children }) => {
       icon: Wallet,
       items: [
         { path: '/cash', icon: Wallet, label: t.cashManagement },
-        { path: '/expenses', icon: Receipt, label: language === 'ar' ? 'المصاريف' : 'Dépenses', featureKey: 'expenses' },
-        { path: '/workers', icon: Users, label: language === 'ar' ? 'العمال' : 'Employes', featureKey: 'restaurant' },
-        { path: '/costs', icon: Wallet, label: language === 'ar' ? 'التكاليف' : 'Couts', featureKey: 'restaurant' }, // p667
+        { path: '/costs', icon: Wallet, label: language === 'ar' ? 'التكاليف والمصاريف والعمال' : 'Coûts, dépenses et employés', featureKey: 'restaurant' }, // p668: عنوان واحد
+        { path: '/sales', icon: Receipt, label: language === 'ar' ? 'سجل المبيعات' : 'Historique des ventes' },
         { path: '/daily-report', icon: Calendar, label: language === 'ar' ? 'التقرير اليومي' : 'Rapport journalier' },
         { path: '/reports', icon: BarChart3, label: language === 'ar' ? 'التقارير' : 'Rapports', featureKey: 'reports' },
       ]

@@ -123,6 +123,8 @@ def create_expenses_routes(
     @router.get("")
     async def get_expenses(
         category: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
         user: dict = Depends(require_permission("expenses.view")),
     ):
         # p656/F5: استحقاق كسول خلف علم قابل للتراجع — معطّل افتراضيًا.
@@ -136,7 +138,14 @@ def create_expenses_routes(
         except Exception:
             pass  # فشل الاستحقاق لا يحجب قائمة المصروفات
         query = {"category": category} if category else {}
-        items = await db.expenses.find(query, {"_id": 0}).sort("date", -1).to_list(1000)
+        date_q = {}
+        if start_date:
+            date_q["$gte"] = start_date
+        if end_date:
+            date_q["$lte"] = end_date
+        if date_q:
+            query["date"] = date_q
+        items = await db.expenses.find(query, {"_id": 0}).sort("date", -1).to_list(5000)
         return _sft(items)  # p582-003: a poisoned legacy doc must not blind the list
 
     @router.post("/accrue-due")

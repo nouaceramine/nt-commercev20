@@ -43,11 +43,23 @@ class WasteCreate(BaseModel):
 
 
 class StaffMealCreate(BaseModel):
-    """p651/F7: وجبة موظف — منتج قابل للبيع يُستهلك بلا إيراد"""
+    """p651/F7 + p668: وجبة موظف — تُستهلك بلا إيراد وتُخصم من رصيد العامل."""
     product_id: str
     quantity: float = Field(gt=0, le=1e12, allow_inf_nan=False)
+    worker_id: Optional[str] = ""
     employee_name: Optional[str] = ""
     note: Optional[str] = ""
+
+
+def _meal_deduction_amount(unit_price, quantity) -> float:
+    """مبلغ خصم الوجبة من الراتب — سعر بيع الوحدة × الكمية، بحدود مالية آمنة."""
+    try:
+        amount = float(unit_price) * float(quantity)
+    except (TypeError, ValueError):
+        raise ValueError("مبلغ خصم وجبة الموظف غير صالح")
+    if not math.isfinite(amount) or amount <= 0 or amount > 1e12:
+        raise ValueError("مبلغ خصم وجبة الموظف غير صالح")
+    return round(amount, 2)
 
 
 # p651/F7: منطق نقي — استهلاك مكوّنات وجبة الموظف (قابل للاختبار)
@@ -483,6 +495,17 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
         p = await db.products.find_one({"id": data.product_id}, {"_id": 0})
         if not p:
             raise HTTPException(status_code=404, detail="المنتج غير موجود")
+        worker = None
+        if (data.worker_id or "").strip():
+            worker = await db.workers.find_one(
+                {"id": data.worker_id.strip(), "active": {"$ne": False}}, {"_id": 0})
+            if not worker:
+                raise HTTPException(status_code=404, detail="العامل غير موجود أو غير نشط")
+        try:
+            deduction_amount = _meal_deduction_amount(
+                p.get("retail_price"), data.quantity) if worker else 0.0
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
         now = datetime.now(timezone.utc).isoformat()
         smid = "sml_" + uuid.uuid4().hex[:12]  # p654: يُولَّد مبكرًا لختم حركات الدفتر
         recipe = await db.recipes.find_one(
@@ -543,13 +566,36 @@ def create_production_routes(db, get_current_user, get_tenant_admin) -> dict:
             "unit_cost": unit_cost,
             "total_cost": total_cost,
             "reason": "staff_meal",
-            "employee_name": (data.employee_name or "").strip(),
+            "worker_id": worker["id"] if worker else None,
+            "employee_name": (worker.get("name") if worker else (data.employee_name or "").strip()),
+            "deduction_amount": deduction_amount,
             "note": (data.note or "").strip(),
             "components": consumption,  # p651: تفصيل الاستهلاك للمراجعة
             "created_by": admin.get("name") or admin.get("email"),
             "created_at": now,
         }
         await db.waste_log.insert_one(dict(doc))
+        if worker and deduction_amount > 0:
+            # حركة خصم ضمن سلف/خصومات العامل: تظهر في كشفه وتنقص الرصيد، بلا حركة صندوق.
+            advance_doc = {
+                "id": "adv_" + uuid.uuid4().hex[:16],
+                "worker_id": worker["id"],
+                "amount": deduction_amount,
+                "expense_id": None,
+                "notes": ("وجبة موظف — " + str(doc["product_name"]) +
+                          " × " + str(data.quantity) +
+                          (" — " + doc["note"] if doc["note"] else "")),
+                "date": datetime.now(timezone.utc).astimezone(
+                    timezone(timedelta(hours=1))).date().isoformat(),
+                "created_at": now,
+                "created_by": admin.get("name") or admin.get("email") or "",
+                "kind": "staff_meal",
+                "reference_id": smid,
+            }
+            await db.worker_advances.insert_one(advance_doc)
+            doc["deduction_id"] = advance_doc["id"]
+            await db.waste_log.update_one(
+                {"id": smid}, {"$set": {"deduction_id": advance_doc["id"]}})
         try:
             from services.accounting_auto import (
                 ensure_accounts, _insert_entry, _line, already_posted)

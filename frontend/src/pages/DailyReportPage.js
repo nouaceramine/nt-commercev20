@@ -1,11 +1,13 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import apiClient from '../lib/apiClient';
+import { localDateKey, periodBounds } from '../lib/periodRanges';
 import { Layout } from '../components/Layout';
 import { useLanguage } from '../contexts/LanguageContext';
 import { useDateFormat } from '../contexts/DateFormatContext';
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
+import { Input } from '../components/ui/input';
 import { Link } from 'react-router-dom';
 import {
   ShoppingCart, Banknote, TrendingUp, TrendingDown, Package,
@@ -25,51 +27,50 @@ export default function DailyReportPage() {
   const [stats, setStats] = useState({ low_stock_count: 0, total_products: 0, total_customers: 0 });
   const [todayExpenses, setTodayExpenses] = useState(0);
   const [todaySales, setTodaySales] = useState([]);
+  const [periodSales, setPeriodSales] = useState([]);
   const [dailyFull, setDailyFull] = useState(null);
+  const [rangePreset, setRangePreset] = useState('today');
+  const [fromDate, setFromDate] = useState(() => localDateKey());
+  const [toDate, setToDate] = useState(() => localDateKey());
+  const [appliedFrom, setAppliedFrom] = useState(() => localDateKey());
+  const [appliedTo, setAppliedTo] = useState(() => localDateKey());
   const [lastUpdated, setLastUpdated] = useState(null);
 
-  const fetchAll = async () => {
+  const fetchAll = useCallback(async () => {
     setLoading(true);
     try {
-      const now = new Date();
-      const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-      const dayStart = new Date(now); dayStart.setHours(0, 0, 0, 0);
-      const nextDay = new Date(dayStart); nextDay.setDate(nextDay.getDate() + 1);
-      const salesStart = encodeURIComponent(dayStart.toISOString());
-      const salesEnd = encodeURIComponent(new Date(nextDay.getTime() - 1).toISOString());
-      // P654: browser-local day + an explicit sales range; `date` was not a
-      // supported sales-list parameter and used to return unrelated latest sales.
-      const [salesRes, profitRes, cashRes, statsRes, expRes, salesListRes, fullRes] = await Promise.allSettled([
+      const b = periodBounds(rangePreset, appliedFrom, appliedTo);
+      const todayKey = localDateKey();
+      const rangeUrl = `/reports/period?start_date=${b.fromKey}&end_date=${b.toKey}`;
+      const todayUrl = `/reports/period?start_date=${todayKey}&end_date=${todayKey}`;
+      const [todayReportRes, rangeReportRes, salesStatsRes, profitRes, cashRes, statsRes, fullRes] = await Promise.all([
+        apiClient.get(todayUrl),
+        apiClient.get(rangeUrl),
         apiClient.get('/dashboard/sales-stats'),
         apiClient.get('/dashboard/profit-stats'),
         apiClient.get('/cash-boxes'),
         apiClient.get('/stats'),
-        apiClient.get(`/expenses?start_date=${today}&end_date=${today}`),
-        apiClient.get(`/sales?start_date=${salesStart}&end_date=${salesEnd}`),
         apiClient.get('/reports/daily-full'),
       ]);
-      if (fullRes.status === 'fulfilled' && fullRes.value.data) setDailyFull(fullRes.value.data);
-
-      if (salesRes.status === 'fulfilled' && salesRes.value.data) setSalesStats(salesRes.value.data);
-      if (profitRes.status === 'fulfilled' && profitRes.value.data) setProfitStats(profitRes.value.data);
-      if (cashRes.status === 'fulfilled') setCashBoxes(cashRes.value.data || []);
-      if (statsRes.status === 'fulfilled' && statsRes.value.data) setStats(statsRes.value.data);
-      if (expRes.status === 'fulfilled') {
-        const expenses = expRes.value.data || [];
-        setTodayExpenses(expenses.reduce((sum, e) => sum + (e.amount || 0), 0));
-      }
-      if (salesListRes.status === 'fulfilled') {
-        setTodaySales((salesListRes.value.data || []).filter(s => !['returned', 'cancelled'].includes(s.status)).slice(0, 10));
-      }
+      const todayData = todayReportRes.data || {};
+      const rangeData = rangeReportRes.data || {};
+      setTodaySales(todayData.sales || []);
+      setPeriodSales(rangeData.sales || []);
+      setTodayExpenses(Number(todayData.expenses_total) || 0);
+      setSalesStats(salesStatsRes.data || { today: { total: 0, count: 0 }, month: { total: 0, count: 0 } });
+      setDailyFull(fullRes.data || null);
+      setProfitStats(profitRes.data || { monthly_profit: 0 });
+      setCashBoxes(cashRes.data || []);
+      setStats(statsRes.data || {});
       setLastUpdated(new Date());
-    } catch {
-      // silent
+    } catch (e) {
+      console.error('Daily report load failed', e);
     } finally {
       setLoading(false);
     }
-  };
+  }, [rangePreset, appliedFrom, appliedTo]);
 
-  useEffect(() => { fetchAll(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { fetchAll(); }, [fetchAll]);
 
   const today = new Date();
   const todayStr = today.toLocaleDateString(ar ? 'ar-DZ' : 'fr-FR', {
@@ -77,7 +78,8 @@ export default function DailyReportPage() {
   });
 
   const totalCash = cashBoxes.reduce((sum, b) => sum + (b.balance || 0), 0);
-  const todayRevenue = salesStats.today?.total || 0;
+  const todayRevenue = todaySales.reduce((sum, x) => sum + (Number(x.total) || 0), 0);
+  const periodLabel = (() => { try { const b = periodBounds(rangePreset, appliedFrom, appliedTo); return `${b.fromKey} — ${b.toKey}`; } catch (_e) { return ''; } })();
   const todayProfit = todayRevenue - todayExpenses;
   const monthProfit = profitStats.monthly_profit || 0;
 
@@ -118,6 +120,24 @@ export default function DailyReportPage() {
           </Button>
         </div>
 
+        <div className="rounded-xl border bg-card p-3 space-y-3" data-testid="daily-report-period-controls">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+            {[['today', 'اليوم'], ['yesterday', 'الأمس'], ['week', 'الأسبوع'], ['month', 'هذا الشهر'], ['custom', 'تخصيص التاريخ']].map(([key, label]) => (
+              <Button key={key} size="sm" variant={rangePreset === key ? 'default' : 'outline'} className="font-bold"
+                data-testid={`daily-range-${key}`}
+                onClick={() => setRangePreset(key)}>{label}</Button>
+            ))}
+          </div>
+          {rangePreset === 'custom' && (
+            <div className="flex items-end gap-3 flex-wrap" data-testid="daily-custom-dates">
+              <label className="text-xs font-bold">{ar ? 'من' : 'Du'}<Input type="date" value={fromDate} onChange={e => setFromDate(e.target.value)} className="mt-1 w-40" dir="ltr" data-testid="daily-from" /></label>
+              <label className="text-xs font-bold">{ar ? 'إلى' : 'Au'}<Input type="date" value={toDate} onChange={e => setToDate(e.target.value)} className="mt-1 w-40" dir="ltr" data-testid="daily-to" /></label>
+              <Button size="sm" disabled={!fromDate || !toDate} onClick={() => { setAppliedFrom(fromDate); setAppliedTo(toDate); }} data-testid="daily-custom-apply">{ar ? 'عرض' : 'Afficher'}</Button>
+            </div>
+          )}
+          <p className="text-xs text-muted-foreground font-semibold">{ar ? 'فترة قائمة الطلبات أدناه: ' : 'Période des commandes : '}{periodLabel} — {ar ? 'البطاقات الأربع التالية خاصة باليوم فقط' : 'les 4 cartes restent celles du jour'}</p>
+        </div>
+
         {/* ── Today's Sales KPIs ── */}
         <div>
           <h2 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide mb-3">
@@ -129,7 +149,7 @@ export default function DailyReportPage() {
                 label: ar ? 'إجمالي المبيعات' : 'Total des ventes',
                 value: `${formatCurrency(todayRevenue)} DA`,
                 icon: ShoppingCart, color: 'emerald',
-                sub: `${salesStats.today?.count || 0} ${ar ? 'عملية' : 'opérations'}`,
+                sub: `${todaySales.length} ${ar ? 'عملية' : 'opérations'}`,
               },
               {
                 label: ar ? 'المبلغ المحصّل' : 'Montant encaissé',
@@ -346,24 +366,25 @@ export default function DailyReportPage() {
             <CardHeader className="pb-2">
               <CardTitle className="text-sm font-semibold flex items-center gap-2">
                 <Receipt className="h-4 w-4 text-primary" />
-                {ar ? 'آخر مبيعات اليوم' : "Dernières ventes d'aujourd'hui"}
-                <Badge variant="secondary" className="ms-auto">{todaySales.length}</Badge>
+                {ar ? 'مبيعات وطلبات الفترة المحددة' : 'Ventes et commandes de la période'}
+                <Badge variant="secondary" className="ms-auto">{periodSales.length}</Badge>
               </CardTitle>
             </CardHeader>
             <CardContent>
-              {todaySales.length === 0 ? (
+              {periodSales.length === 0 ? (
                 <div className="text-center py-6 text-muted-foreground text-sm">
                   <Receipt className="h-8 w-8 mx-auto mb-2 opacity-30" />
-                  {ar ? 'لا توجد مبيعات اليوم بعد' : "Pas encore de ventes aujourd'hui"}
+                  {ar ? 'لا توجد طلبات أو مبيعات في هذه الفترة' : 'Aucune vente sur cette période'}
                 </div>
               ) : (
-                <div className="space-y-1.5 max-h-56 overflow-y-auto">
-                  {todaySales.map(sale => (
+                <div className="space-y-1.5 max-h-72 overflow-y-auto">
+                  {periodSales.map(sale => (
                     <div key={sale.id} className="flex items-center gap-2 p-2 rounded-lg hover:bg-muted/30 transition-colors text-sm">
                       <span className="font-mono text-xs text-muted-foreground">{sale.invoice_number}</span>
                       <span className="flex-1 truncate text-muted-foreground">
                         {sale.customer_name || (ar ? 'عابر' : 'Client')}
                       </span>
+                      <span className="text-xs text-muted-foreground" dir="ltr">{new Date(sale.created_at).toLocaleDateString(ar ? 'ar-DZ' : 'fr-FR')}</span>
                       <span className="font-semibold text-primary">{sale.total?.toFixed(2)} DA</span>
                       {sale.remaining > 0.01 && (
                         <Badge className="bg-amber-100 text-amber-700 text-[10px] px-1">

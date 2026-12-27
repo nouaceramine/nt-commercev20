@@ -1,5 +1,6 @@
 import { errText } from '../lib/errorText';
 import { useState, useEffect } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import apiClient from '../lib/apiClient';
 import { useLanguage } from '../contexts/LanguageContext';
 import { useAuth } from '../contexts/AuthContext';
@@ -66,7 +67,7 @@ import {
 export default function DailySessionsPage() {
   const { t, language } = useLanguage();
   const { user } = useAuth();
-  const isAdmin = user?.role === 'admin';
+  const isAdmin = user?.role === 'admin' || user?.role === 'super_admin';
   
   const [sessions, setSessions] = useState([]);
   const [allSessions, setAllSessions] = useState([]);
@@ -76,7 +77,14 @@ export default function DailySessionsPage() {
   const [loading, setLoading] = useState(true);
   const [summary, setSummary] = useState(null);
   const [summaryDays, setSummaryDays] = useState('7');
-  const [activeTab, setActiveTab] = useState('my-sessions');
+  const [searchParams] = useSearchParams();
+  const initialTab = searchParams.get('tab') === 'all-sessions' ? 'all-sessions' : 'my-sessions';
+  const [activeTab, setActiveTab] = useState(initialTab);
+  const initialStatus = ['all', 'open', 'closed'].includes(searchParams.get('status')) ? searchParams.get('status') : 'all';
+  const [statusFilter, setStatusFilter] = useState(initialStatus);
+  const [sessionSearch, setSessionSearch] = useState('');
+  const [sessionFull, setSessionFull] = useState(null);
+  const [sessionFullLoading, setSessionFullLoading] = useState(false);
   const [sessionCode, setSessionCode] = useState('');  // كود الحصة
   
   // Dialogs
@@ -300,9 +308,20 @@ export default function DailySessionsPage() {
       .slice(0, 5);
   };
 
-  const viewSessionDetails = (session) => {
+  const viewSessionDetails = async (session) => {
     setSelectedSession(session);
+    setSessionFull(null);
     setShowDetailsDialog(true);
+    setSessionFullLoading(true);
+    try {
+      const r = await apiClient.get(`/daily-sessions/${session.id}/full`);
+      setSessionFull(r.data);
+      if (r.data?.session) setSelectedSession(r.data.session);
+    } catch (error) {
+      toast.error(errText(error));
+    } finally {
+      setSessionFullLoading(false);
+    }
   };
 
   // Calculate session stats
@@ -324,6 +343,16 @@ export default function DailySessionsPage() {
     salesCount: todaySales.length,
     expectedCash: (currentSession.opening_cash || 0) + todaySales.filter(s => s.payment_type === 'cash').reduce((sum, s) => sum + s.total, 0)
   } : null;
+
+  const visibleAllSessions = allSessions.filter(session => {
+    if (statusFilter !== 'all' && session.status !== statusFilter) return false;
+    const q = sessionSearch.trim().toLowerCase();
+    if (!q) return true;
+    return [session.code, session.user_name, session.created_by, session.notes, session.opened_at, session.closed_at]
+      .some(v => String(v || '').toLowerCase().includes(q));
+  });
+  const openCount = allSessions.filter(x => x.status === 'open').length;
+  const closedCount = allSessions.filter(x => x.status === 'closed').length;
 
   const formatDate = (dateString) => {
     return new Intl.DateTimeFormat(language === 'ar' ? 'ar-SA' : 'fr-FR', {
@@ -388,7 +417,13 @@ export default function DailySessionsPage() {
             {/* My Sessions Tab */}
             <TabsContent value="my-sessions" className="space-y-6">
               {renderCurrentSession()}
-              {renderSessionsHistory(sessions.filter(s => s.status === 'closed'))}
+              <div className="flex flex-wrap gap-2 items-center">
+                <Button variant={statusFilter === 'all' ? 'default' : 'outline'} size="sm" onClick={() => setStatusFilter('all')}>{language === 'ar' ? 'كل حصصي (مفتوحة + مغلقة)' : 'Toutes'}</Button>
+                <Button variant={statusFilter === 'closed' ? 'default' : 'outline'} size="sm" onClick={() => setStatusFilter('closed')}>{language === 'ar' ? 'المغلقة فقط' : 'Fermées'}</Button>
+                <Button variant={statusFilter === 'open' ? 'default' : 'outline'} size="sm" onClick={() => setStatusFilter('open')}>{language === 'ar' ? 'المفتوحة فقط' : 'Ouvertes'}</Button>
+              </div>
+              {renderSessionsHistory(sessions.filter(s => (statusFilter === 'all' || s.status === statusFilter) && (!sessionSearch || JSON.stringify(s).toLowerCase().includes(sessionSearch.toLowerCase()))))}
+              <Input value={sessionSearch} onChange={e => setSessionSearch(e.target.value)} placeholder={language === 'ar' ? 'بحث بالكود أو المستخدم أو الملاحظة…' : 'Rechercher…'} className="max-w-md" data-testid="my-sessions-search" />
             </TabsContent>
 
             {/* All Sessions Tab */}
@@ -404,7 +439,12 @@ export default function DailySessionsPage() {
         ) : (
           <div className="space-y-6">
             {renderCurrentSession()}
-            {renderSessionsHistory(sessions.filter(s => s.status === 'closed'))}
+            <div className="flex flex-wrap gap-2">
+              {[['all', 'كل الحصص المفتوحة والمغلقة'], ['closed', 'المغلقة'], ['open', 'المفتوحة']].map(([k, label]) => (
+                <Button key={k} variant={statusFilter === k ? 'default' : 'outline'} size="sm" onClick={() => setStatusFilter(k)}>{label}</Button>
+              ))}
+            </div>
+            {renderSessionsHistory(sessions.filter(s => statusFilter === 'all' || s.status === statusFilter))}
           </div>
         )}
 
@@ -518,7 +558,7 @@ export default function DailySessionsPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {filteredSessions.slice(0, 10).map(session => {
+                {filteredSessions.map(session => {
                   const stats = calculateSessionStats(session);
                   return (
                     <TableRow key={session.id}>
@@ -552,71 +592,61 @@ export default function DailySessionsPage() {
   function renderAllSessionsTable() {
     return (
       <Card>
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2">
+        <CardHeader className="space-y-3">
+          <CardTitle className="flex items-center gap-2 flex-wrap">
             <Users className="h-5 w-5" />
-            {language === 'ar' ? 'جميع حصص الموظفين' : 'Sessions de tous les employés'}
+            {language === 'ar' ? 'كل حصص العمل — المفتوحة والمغلقة' : 'Toutes les sessions'}
+            <Badge variant="secondary">{allSessions.length}</Badge>
+            <Badge className="bg-emerald-600 text-white">{openCount} {language === 'ar' ? 'مفتوحة' : 'ouverte(s)'}</Badge>
+            <Badge variant="outline">{closedCount} {language === 'ar' ? 'مغلقة' : 'fermée(s)'}</Badge>
           </CardTitle>
+          <div className="flex flex-wrap gap-2 items-center">
+            {[['all', 'الكل'], ['closed', 'المغلقة'], ['open', 'المفتوحة']].map(([key, label]) => (
+              <Button key={key} size="sm" variant={statusFilter === key ? 'default' : 'outline'}
+                onClick={() => setStatusFilter(key)} data-testid={`sessions-status-${key}`}>{label}</Button>
+            ))}
+            <Input value={sessionSearch} onChange={e => setSessionSearch(e.target.value)}
+              placeholder={language === 'ar' ? 'بحث بالكود، الموظف، التاريخ أو الملاحظة…' : 'Rechercher…'}
+              className="max-w-md" data-testid="sessions-search" />
+            <Button variant="ghost" size="sm" onClick={fetchAllSessions}><RefreshCw className="h-4 w-4" /></Button>
+          </div>
         </CardHeader>
         <CardContent>
-          {allSessions.length === 0 ? (
-            <div className="text-center py-8 text-muted-foreground">
-              <Calendar className="h-12 w-12 mx-auto mb-4 opacity-50" />
-              <p>{language === 'ar' ? 'لا توجد حصص' : 'Aucune session'}</p>
-            </div>
+          {visibleAllSessions.length === 0 ? (
+            <div className="text-center py-8 text-muted-foreground">{language === 'ar' ? 'لا توجد حصص مطابقة' : 'Aucune session'}</div>
           ) : (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>{language === 'ar' ? 'الموظف' : 'Employé'}</TableHead>
-                  <TableHead>{language === 'ar' ? 'التاريخ' : 'Date'}</TableHead>
-                  <TableHead>{language === 'ar' ? 'المبيعات' : 'Ventes'}</TableHead>
-                  <TableHead>{language === 'ar' ? 'الفرق' : 'Différence'}</TableHead>
-                  <TableHead>{language === 'ar' ? 'الحالة' : 'Statut'}</TableHead>
-                  <TableHead></TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {allSessions.slice(0, 20).map(session => {
-                  const stats = calculateSessionStats(session);
-                  return (
-                    <TableRow key={session.id}>
-                      <TableCell>
-                        <div className="flex items-center gap-2">
-                          <div className="h-8 w-8 rounded-full bg-primary/10 flex items-center justify-center">
-                            <User className="h-4 w-4 text-primary" />
-                          </div>
-                          <span className="font-medium">{session.user_name || session.created_by || '-'}</span>
-                        </div>
-                      </TableCell>
-                      <TableCell>{formatDate(session.opened_at)}</TableCell>
-                      <TableCell className="text-emerald-600 font-semibold">
-                        {stats.salesTotal.toFixed(2)} {t.currency}
-                      </TableCell>
-                      <TableCell>
-                        {session.status === 'closed' && (
-                          <Badge className={stats.difference === 0 ? 'bg-emerald-100 text-emerald-700' : stats.difference > 0 ? 'bg-blue-100 text-blue-700' : 'bg-red-100 text-red-700'}>
-                            {stats.difference > 0 ? '+' : ''}{stats.difference.toFixed(2)}
-                          </Badge>
-                        )}
-                      </TableCell>
-                      <TableCell>
-                        <Badge className={session.status === 'open' ? 'bg-emerald-500 text-white' : 'bg-gray-100 text-gray-700'}>
-                          {session.status === 'open' 
-                            ? (language === 'ar' ? 'مفتوحة' : 'Ouverte')
-                            : (language === 'ar' ? 'مغلقة' : 'Fermée')}
-                        </Badge>
-                      </TableCell>
-                      <TableCell>
-                        <Button variant="ghost" size="sm" onClick={() => viewSessionDetails(session)}>
-                          <FileText className="h-4 w-4" />
-                        </Button>
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
+            <div className="overflow-x-auto">
+              <Table>
+                <TableHeader><TableRow>
+                  <TableHead>الكود</TableHead><TableHead>الموظف</TableHead><TableHead>الحالة</TableHead>
+                  <TableHead>الفتح</TableHead><TableHead>الإغلاق</TableHead>
+                  <TableHead>رصيد الافتتاح</TableHead><TableHead>المبيعات</TableHead><TableHead>النقدية</TableHead><TableHead>الدين</TableHead>
+                  <TableHead>رصيد الإغلاق</TableHead><TableHead>المحوّل للخزنة</TableHead><TableHead>الفرق</TableHead><TableHead>تفاصيل</TableHead>
+                </TableRow></TableHeader>
+                <TableBody>
+                  {visibleAllSessions.map(session => {
+                    const stats = calculateSessionStats(session);
+                    return (
+                      <TableRow key={session.id} data-testid={`session-row-${session.id}`}>
+                        <TableCell className="font-mono" dir="ltr">{session.code || '-'}</TableCell>
+                        <TableCell className="font-medium whitespace-nowrap">{session.user_name || session.created_by || '-'}</TableCell>
+                        <TableCell><Badge className={session.status === 'open' ? 'bg-emerald-600 text-white' : 'bg-gray-100 text-gray-700'}>{session.status === 'open' ? 'مفتوحة' : 'مغلقة'}</Badge></TableCell>
+                        <TableCell className="whitespace-nowrap" dir="ltr">{formatDate(session.opened_at)}</TableCell>
+                        <TableCell className="whitespace-nowrap" dir="ltr">{session.closed_at ? formatDate(session.closed_at) : '—'}</TableCell>
+                        <TableCell>{Number(session.opening_cash || 0).toFixed(2)}</TableCell>
+                        <TableCell className="text-emerald-700 font-bold">{stats.salesTotal.toFixed(2)}</TableCell>
+                        <TableCell>{Number(session.cash_sales || 0).toFixed(2)}</TableCell>
+                        <TableCell>{Number(session.credit_sales || 0).toFixed(2)}</TableCell>
+                        <TableCell>{session.closing_cash != null ? Number(session.closing_cash).toFixed(2) : '—'}</TableCell>
+                        <TableCell>{Number(session.cash_transferred_to_safe || 0).toFixed(2)}</TableCell>
+                        <TableCell>{session.status === 'closed' ? stats.difference.toFixed(2) : '—'}</TableCell>
+                        <TableCell><Button variant="outline" size="sm" onClick={() => viewSessionDetails(session)} data-testid={`session-details-${session.id}`}><FileText className="h-4 w-4 ml-1" />كل المعطيات</Button></TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            </div>
           )}
         </CardContent>
       </Card>
@@ -893,7 +923,7 @@ export default function DailySessionsPage() {
   function renderDetailsDialog() {
     return (
       <Dialog open={showDetailsDialog} onOpenChange={setShowDetailsDialog}>
-        <DialogContent className="max-w-lg">
+        <DialogContent className="max-w-4xl max-h-[90vh] overflow-y-auto" dir="rtl">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <FileText className="h-5 w-5" />
@@ -956,6 +986,40 @@ export default function DailySessionsPage() {
                   </div>
                 )}
               </div>
+
+              <div className="rounded-lg border p-3 space-y-2" data-testid="session-all-fields">
+                <p className="font-bold text-sm">{language === 'ar' ? 'جميع الحقول المخزّنة في الحصة' : 'Tous les champs'}</p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 text-xs max-h-72 overflow-y-auto">
+                  {Object.entries(selectedSession).map(([k, v]) => (
+                    <div key={k} className="flex justify-between gap-2 border-b py-1">
+                      <span className="text-muted-foreground font-semibold break-all" dir="ltr">{k}</span>
+                      <span className="font-semibold text-left break-all" dir="auto">{v == null ? '—' : (typeof v === 'object' ? JSON.stringify(v) : String(v))}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+              {sessionFullLoading && <p className="text-sm text-muted-foreground">جارٍ تحميل الفواتير والمعطيات الإضافية…</p>}
+              {sessionFull?.computed && (
+                <div className="rounded-lg bg-emerald-50 border border-emerald-200 p-3 text-sm space-y-1" data-testid="session-computed-full">
+                  <div className="flex justify-between"><span>المتوقع في الصندوق</span><b>{Number(sessionFull.computed.expected_cash || 0).toFixed(2)}</b></div>
+                  <div className="flex justify-between"><span>عدد فواتير الفترة المرتبطة</span><b>{sessionFull.computed.related_sales_count}</b></div>
+                  <div className="flex justify-between"><span>مجموع فواتير الفترة المرتبطة</span><b>{Number(sessionFull.computed.related_sales_total || 0).toFixed(2)}</b></div>
+                </div>
+              )}
+              {!!sessionFull?.sales?.length && (
+                <div className="rounded-lg border p-3 space-y-2">
+                  <p className="font-bold text-sm">فواتير الحصة ({sessionFull.sales.length})</p>
+                  <div className="max-h-60 overflow-y-auto space-y-1 text-xs">
+                    {sessionFull.sales.map(sale => (
+                      <div key={sale.id} className="flex justify-between gap-2 border-b py-1">
+                        <span dir="ltr">{sale.invoice_number || sale.code || sale.id}</span>
+                        <span>{sale.customer_name || 'عميل نقدي'}</span>
+                        <b>{Number(sale.total || 0).toFixed(2)}</b>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {selectedSession.notes && (
                 <div className="p-3 bg-amber-50 rounded-lg">

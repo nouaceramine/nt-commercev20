@@ -9,7 +9,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from openpyxl import Workbook
 from typing import Optional
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, time, timezone, timedelta
+from zoneinfo import ZoneInfo
 from utils.inventory_queries import low_stock_filter
 from utils.money import FINITE_BAND, finite_or_zero, sanitize_finite_tree  # p581
 from services.reporting import (
@@ -23,6 +24,47 @@ def _sound_number(v) -> bool:
     """p581: True only for real finite numbers (bool excluded). The falsy-`or`
     idiom cannot be fixed blindly — 0 is a LEGAL snapshot (gift rows, p148)."""
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+_REPORT_TZ = ZoneInfo("Africa/Algiers")
+
+
+def report_date_bounds(start_date=None, end_date=None, days: int = 30):
+    """Inclusive local calendar dates -> half-open UTC bounds."""
+    days = int(days)
+    if days < 1 or days > 3660:
+        raise ValueError("عدد أيام الفترة غير صالح")
+    try:
+        if start_date or end_date:
+            end_d = date.fromisoformat(str(end_date)) if end_date else date.today()
+            start_d = date.fromisoformat(str(start_date)) if start_date else end_d - timedelta(days=days - 1)
+        else:
+            end_d = datetime.now(_REPORT_TZ).date()
+            start_d = end_d - timedelta(days=days - 1)
+    except (TypeError, ValueError):
+        raise ValueError("صيغة التاريخ غير صالحة — المطلوب YYYY-MM-DD")
+    if start_d > end_d or (end_d - start_d).days > 3660:
+        raise ValueError("نطاق التاريخ غير صالح")
+    start_local = datetime.combine(start_d, time.min, tzinfo=_REPORT_TZ)
+    end_local = datetime.combine(end_d + timedelta(days=1), time.min, tzinfo=_REPORT_TZ)
+    return start_local.astimezone(timezone.utc), end_local.astimezone(timezone.utc), start_d.isoformat(), end_d.isoformat()
+
+
+def _field_window(field: str, start, end):
+    return {"$or": [
+        {field: {"$gte": start, "$lt": end}},
+        {field: {"$gte": start.isoformat(), "$lt": end.isoformat()}},
+    ]}
+
+
+def _local_day_key(value) -> str:
+    try:
+        dt = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(_REPORT_TZ).date().isoformat()
+    except (TypeError, ValueError):
+        return ""
 
 
 def _item_list(sale) -> list:
@@ -555,16 +597,120 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
                            "sales_count": row["sales_count"]})
         return sanitize_finite_tree(result)
 
+    # ── p668: unified exact-period report (local YYYY-MM-DD, inclusive) ──
+    @router.get("/reports/period")
+    async def get_report_period(
+        start_date: Optional[str] = None, end_date: Optional[str] = None,
+        days: int = Query(30, ge=1, le=3660),
+        limit: int = Query(10, ge=1, le=100),
+        admin: dict = Depends(get_tenant_admin),
+    ):
+        try:
+            start, end, start_key, end_key = report_date_bounds(start_date, end_date, days)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        sales = await db.sales.find(
+            {**active_sales_window(start, end), "total": dict(FINITE_BAND)},
+            {"_id": 0},
+        ).sort("created_at", -1).to_list(10000)
+        purchases = await db.purchases.find(
+            {**_field_window("created_at", start, end), "status": {"$nin": ["cancelled"]}},
+            {"_id": 0},
+        ).sort("created_at", -1).to_list(10000)
+        expenses = await db.expenses.find(
+            _field_window("date", start, end), {"_id": 0, "amount": 1}
+        ).to_list(10000)
+
+        sales_by_day, pur_by_day = {}, {}
+        for sale in sales:
+            key = _local_day_key(sale.get("created_at"))
+            if key:
+                row = sales_by_day.setdefault(key, {"date": key, "total": 0.0, "count": 0})
+                row["total"] += finite_or_zero(sale.get("total"))
+                row["count"] += 1
+        for purchase in purchases:
+            key = _local_day_key(purchase.get("created_at"))
+            if key:
+                row = pur_by_day.setdefault(key, {"date": key, "total": 0.0, "count": 0})
+                row["total"] += finite_or_zero(purchase.get("total"))
+                row["count"] += 1
+        sales_data = [{"date": k, "total": round(v["total"], 2), "count": v["count"]}
+                      for k, v in sorted(sales_by_day.items())]
+        purchases_data = [{"date": k, "total": round(v["total"], 2), "count": v["count"]}
+                          for k, v in sorted(pur_by_day.items())]
+
+        prod_stats, cust_stats = {}, {}
+        total_revenue = 0.0
+        total_cost = 0.0
+        docs = await product_docs_map(
+            db, (it.get("product_id") for sale in sales for it in _item_list(sale)))
+        for sale in sales:
+            sale_total = finite_or_zero(sale.get("total"))
+            total_revenue += sale_total
+            for item in _item_list(sale):
+                qty = item.get("quantity")
+                if not _sound_number(qty):
+                    continue
+                pid = item.get("product_id") or item.get("product_name") or "unknown"
+                ps = prod_stats.setdefault(pid, {
+                    "product_name": item.get("product_name") or item.get("name") or "",
+                    "total_quantity": 0.0, "total_revenue": 0.0,
+                })
+                ps["total_quantity"] += qty
+                revenue = item.get("total")
+                if not _sound_number(revenue):
+                    price = item.get("price") if item.get("price") is not None else item.get("unit_price", 0)
+                    revenue = (price if _sound_number(price) else 0) * qty
+                ps["total_revenue"] += finite_or_zero(revenue)
+                product = docs.get(item.get("product_id")) or {}
+                pp = item.get("purchase_price")
+                if not _sound_number(pp):
+                    pp = product.get("purchase_price", 0)
+                total_cost += (pp if _sound_number(pp) else 0) * qty
+            cid = sale.get("customer_id")
+            if cid:
+                cs = cust_stats.setdefault(cid, {
+                    "id": cid, "name": sale.get("customer_name") or "",
+                    "total_purchases": 0.0, "sales_count": 0,
+                })
+                cs["total_purchases"] += sale_total
+                cs["sales_count"] += 1
+        total_revenue = round(total_revenue, 2)
+        total_cost = round(total_cost, 2)
+        gross_profit = round(total_revenue - total_cost, 2)
+        top_products = sorted(prod_stats.values(), key=lambda x: x["total_quantity"], reverse=True)[:limit]
+        top_customers = sorted(cust_stats.values(), key=lambda x: x["total_purchases"], reverse=True)[:limit]
+        result = {
+            "start_date": start_key, "end_date": end_key,
+            "period_days": (date.fromisoformat(end_key) - date.fromisoformat(start_key)).days + 1,
+            "sales_data": sales_data, "purchases_data": purchases_data,
+            "top_products": sanitize_finite_tree(top_products),
+            "top_customers": sanitize_finite_tree(top_customers),
+            "profit": sanitize_finite_tree({
+                "total_revenue": total_revenue, "total_cost": total_cost,
+                "gross_profit": gross_profit,
+                "profit_margin": round(gross_profit / total_revenue * 100, 2) if total_revenue > 0 else 0,
+                "period_days": (date.fromisoformat(end_key) - date.fromisoformat(start_key)).days + 1,
+            }),
+            "sales": sanitize_finite_tree(sales),
+            "purchases": sanitize_finite_tree(purchases),
+            "expenses_total": round(sum(finite_or_zero(e.get("amount")) for e in expenses), 2),
+        }
+        return sanitize_finite_tree(result)
+
     # ── Reports: period-matched Excel workbook ──
     @router.get("/reports/export/excel")
     async def export_reports_excel(days: int = Query(30, ge=1, le=3660),
+                                   start_date: Optional[str] = None,
+                                   end_date: Optional[str] = None,
                                    admin: dict = Depends(get_tenant_admin)):
-        start_date = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
-        sales = await db.sales.find({"created_at": {"$gte": start_date}}, {"_id": 0}).sort("created_at", -1).to_list(10000)
-        purchases = await db.purchases.find({"created_at": {"$gte": start_date}}, {"_id": 0}).sort("created_at", -1).to_list(10000)
-        profit = await get_profit_report(days=days, admin=admin)
-        top_products = await get_report_top_products(limit=100, days=days, admin=admin)
-        top_customers = await get_report_top_customers(limit=100, days=days, admin=admin)
+        pdata = await get_report_period(
+            start_date=start_date, end_date=end_date, days=days, limit=100, admin=admin)
+        sales = pdata["sales"]
+        purchases = pdata["purchases"]
+        profit = pdata["profit"]
+        top_products = pdata["top_products"]
+        top_customers = pdata["top_customers"]
 
         from routes.notifications_routes import set_product_excel_cell
 
@@ -579,7 +725,7 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
 
         append_safe(summary, ["المؤشر", "القيمة"])
         for label, value in (
-            ("الفترة بالأيام", days),
+            ("الفترة بالأيام", profit["period_days"]),
             ("إجمالي المبيعات", finite_or_zero(profit["total_revenue"])),
             ("تكلفة الأصناف المباعة", finite_or_zero(profit["total_cost"])),
             ("ربح المبيعات", finite_or_zero(profit["gross_profit"])),

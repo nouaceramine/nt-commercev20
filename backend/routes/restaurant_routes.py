@@ -915,7 +915,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             q.setdefault("created_at", {})["$gte"] = _parse_when(since, "since")
         if until:
             q.setdefault("created_at", {})["$lte"] = _parse_when(until, "until")
-        cursor = _orders().find(q).sort("created_at", -1).limit(500 if (since or until) else 200)
+        cursor = _orders().find(q).sort("created_at", -1).limit(5000 if (since or until) else 200)
         return [_order_out(o) async for o in cursor]
 
     @router.post("/kitchen-orders")

@@ -1,10 +1,12 @@
 import { useState, useEffect, useCallback } from 'react';
 import apiClient from '../lib/apiClient';
+import { localDateKey, periodBounds } from '../lib/periodRanges';
 import { toast } from 'sonner';
 import { useLanguage } from '../contexts/LanguageContext';
 import { Layout } from '../components/Layout';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '../components/ui/card';
 import { Button } from '../components/ui/button';
+import { Input } from '../components/ui/input';
 import { Badge } from '../components/ui/badge';
 import { 
   Select, 
@@ -54,7 +56,11 @@ export default function ReportsPage() {
   const [topProducts, setTopProducts] = useState([]);
   const [topCustomers, setTopCustomers] = useState([]);
   const [profitData, setProfitData] = useState(null);
-  const [period, setPeriod] = useState('30');
+  const [period, setPeriod] = useState('today');
+  const [fromDate, setFromDate] = useState(() => localDateKey());
+  const [toDate, setToDate] = useState(() => localDateKey());
+  const [appliedFrom, setAppliedFrom] = useState(() => localDateKey());
+  const [appliedTo, setAppliedTo] = useState(() => localDateKey());
   const [loading, setLoading] = useState(true);
   const [exporting, setExporting] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
@@ -68,40 +74,25 @@ export default function ReportsPage() {
   const fetchReports = useCallback(async () => {
     setLoading(true);
     try {
-      const startDate = new Date();
-      startDate.setUTCDate(startDate.getUTCDate() - parseInt(period, 10));
-      const start = startDate.toISOString().split('T')[0];
-      const [salesRes, productsRes, customersRes, profitRes, allSalesRes, allPurchasesRes, cashRes] = await Promise.all([
-        apiClient.get(`/reports/sales-chart?days=${period}`),
-        apiClient.get(`/reports/top-products?limit=10&days=${period}`),
-        apiClient.get(`/reports/top-customers?limit=10&days=${period}`),
-        apiClient.get(`/reports/profit?days=${period}`),
-        apiClient.get(`/sales?start_date=${start}`),
-        apiClient.get(`/purchases?start_date=${start}`),
-        apiClient.get(`/cash-boxes`)
+      const b = periodBounds(period, appliedFrom, appliedTo);
+      const [reportRes, cashRes] = await Promise.all([
+        apiClient.get(`/reports/period?start_date=${b.fromKey}&end_date=${b.toKey}&limit=10`),
+        apiClient.get('/cash-boxes'),
       ]);
-      setSalesData(salesRes.data);
-      setTopProducts(productsRes.data);
-      setTopCustomers(customersRes.data);
-      setProfitData(profitRes.data);
-      setAllSales(allSalesRes.data);
-      setAllPurchases(allPurchasesRes.data);
-      setCashBoxes(cashRes.data);
-
-      // Calculate purchases data by date
-      const purchasesByDate = {};
-      allPurchasesRes.data.forEach(p => {
-        const date = new Date(p.created_at).toISOString().split('T')[0];
-        if (!purchasesByDate[date]) {
-          purchasesByDate[date] = { date, total: 0, count: 0 };
-        }
-        purchasesByDate[date].total += p.total;
-        purchasesByDate[date].count += 1;
-      });
-      setPurchasesData(Object.values(purchasesByDate).sort((a, b) => (a.date || '').localeCompare(b.date || '')).slice(-parseInt(period)));
-    } catch (e) { console.error(e); }
-    finally { setLoading(false); }
-  }, [period]);
+      const data = reportRes.data || {};
+      setSalesData(data.sales_data || []);
+      setPurchasesData(data.purchases_data || []);
+      setTopProducts(data.top_products || []);
+      setTopCustomers(data.top_customers || []);
+      setProfitData(data.profit || null);
+      setAllSales(data.sales || []);
+      setAllPurchases(data.purchases || []);
+      setCashBoxes(cashRes.data || []);
+    } catch (e) {
+      console.error(e);
+      toast.error(e?.response?.data?.detail || (language === 'ar' ? 'تعذر تحميل التقرير' : 'Erreur de chargement'));
+    } finally { setLoading(false); }
+  }, [period, appliedFrom, appliedTo, language]);
 
   useEffect(() => { fetchReports(); }, [fetchReports]);
 
@@ -136,12 +127,13 @@ export default function ReportsPage() {
   const handleExportReport = async () => {
     setExporting(true);
     try {
-      const response = await apiClient.get(`/reports/export/excel?days=${period}`, { responseType: 'blob' });
+      const b = periodBounds(period, appliedFrom, appliedTo);
+      const response = await apiClient.get(`/reports/export/excel?days=30&start_date=${b.fromKey}&end_date=${b.toKey}`, { responseType: 'blob' });
       const contentType = response.headers['content-type'] || '';
       if (!contentType.includes('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')) {
         throw new Error(`Unexpected Excel export content type: ${contentType || 'missing'}`);
       }
-      saveBlob(response.data, `reports_${new Date().toISOString().split('T')[0]}_${period}d.xlsx`);
+      saveBlob(response.data, `reports_${b.fromKey}_${b.toKey}.xlsx`);
     } catch (error) {
       console.error('Report Excel export failed', error);
       toast.error(language === 'ar' ? 'تعذر تصدير التقرير إلى Excel' : "Échec de l'export Excel du rapport");
@@ -191,16 +183,28 @@ export default function ReportsPage() {
               {language === 'ar' ? 'تحليل الأداء المالي والمبيعات' : 'Analyse des performances financières et des ventes'}
             </p>
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Select value={period} onValueChange={setPeriod}>
-              <SelectTrigger className="w-40"><SelectValue /></SelectTrigger>
+              <SelectTrigger className="w-44" data-testid="reports-period-select"><SelectValue /></SelectTrigger>
               <SelectContent>
-                <SelectItem value="7">{t.last7Days}</SelectItem>
-                <SelectItem value="30">{t.last30Days}</SelectItem>
-                <SelectItem value="90">{language === 'ar' ? 'آخر 3 أشهر' : '3 derniers mois'}</SelectItem>
-                <SelectItem value="365">{language === 'ar' ? 'السنة' : 'Cette année'}</SelectItem>
+                <SelectItem value="today">{language === 'ar' ? 'اليوم' : "Aujourd'hui"}</SelectItem>
+                <SelectItem value="yesterday">{language === 'ar' ? 'الأمس' : 'Hier'}</SelectItem>
+                <SelectItem value="week">{language === 'ar' ? 'الأسبوع' : 'La semaine'}</SelectItem>
+                <SelectItem value="month">{language === 'ar' ? 'هذا الشهر' : 'Ce mois'}</SelectItem>
+                <SelectItem value="custom">{language === 'ar' ? 'تخصيص التاريخ' : 'Dates personnalisées'}</SelectItem>
               </SelectContent>
             </Select>
+            {period === 'custom' && (
+              <div className="flex items-center gap-2 flex-wrap" data-testid="reports-custom-range">
+                <Input type="date" value={fromDate} onChange={e => setFromDate(e.target.value)} className="w-40" dir="ltr" data-testid="reports-from" />
+                <span className="text-sm">{language === 'ar' ? 'إلى' : 'au'}</span>
+                <Input type="date" value={toDate} onChange={e => setToDate(e.target.value)} className="w-40" dir="ltr" data-testid="reports-to" />
+                <Button variant="secondary" size="sm" disabled={!fromDate || !toDate}
+                  onClick={() => { setAppliedFrom(fromDate); setAppliedTo(toDate); }} data-testid="reports-custom-apply">
+                  {language === 'ar' ? 'عرض' : 'Afficher'}
+                </Button>
+              </div>
+            )}
             <Button variant="outline" onClick={handleExportReport} disabled={exporting} className="gap-2" data-testid="reports-export-btn">
               <Download className="h-4 w-4" />{t.exportExcel}
             </Button>
