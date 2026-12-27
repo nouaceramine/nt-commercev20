@@ -26,6 +26,52 @@ WAGE_PERIOD_DIVISORS = {"daily": 1, "weekly": 6, "monthly": 30}
 WAGE_PERIODS = tuple(WAGE_PERIOD_DIVISORS)  # ("daily", "weekly", "monthly")
 
 
+def _pos_order_remaining(o: dict) -> float:
+    """p671: outstanding balance of a kitchen order from items/discount/payments."""
+    items = o.get("items") if isinstance(o.get("items"), list) else []
+    total = 0.0
+    for i in items:
+        if isinstance(i, dict):
+            total += float(i.get("quantity") or 0) * float(i.get("unit_price") or 0)
+    disc_obj = o.get("discount") if isinstance(o.get("discount"), dict) else {}
+    try:
+        disc = float(disc_obj.get("amount") or 0)
+    except (TypeError, ValueError):
+        disc = 0.0
+    final_total = round(max(0.0, round(total, 2) - disc), 2)
+    pays = o.get("payments") if isinstance(o.get("payments"), list) else []
+    paid_sum = round(sum(float(p.get("amount") or 0) for p in pays if isinstance(p, dict)), 2)
+    if o.get("payment_status") == "paid" and not pays:
+        return 0.0
+    return round(max(0.0, final_total - min(paid_sum, final_total)), 2)
+
+
+def _edit_discount_amount(disc_obj, new_subtotal) -> float:
+    """p671: recompute discount on edited subtotal — percent discounts stay percent."""
+    if not isinstance(disc_obj, dict) or not disc_obj:
+        return 0.0
+    if disc_obj.get("type") == "percent":
+        try:
+            dv = float(disc_obj.get("value") or 0)
+        except (TypeError, ValueError):
+            dv = 0.0
+        if not math.isfinite(dv):
+            dv = 0.0
+        dv = min(100.0, max(0.0, dv))
+        return round(min(new_subtotal, round(new_subtotal * dv / 100.0, 2)), 2)
+    try:
+        da = float(disc_obj.get("amount") or 0)
+    except (TypeError, ValueError):
+        da = 0.0
+    if not math.isfinite(da):
+        da = 0.0
+    return round(min(new_subtotal, max(0.0, da)), 2)
+
+
+class BulkServeIn(BaseModel):
+    older_than_minutes: int = 120
+
+
 def effective_daily_wage(amount, period="daily"):
     """p666: المعدل اليومي الفعّال من أجر الفترة.
 
@@ -849,6 +895,9 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         search: Optional[str] = None,
         since: Optional[str] = None,  # p633: طلبات فترة محددة (ISO — يُطبَّع لـ UTC)
         until: Optional[str] = None,
+        for_pos: bool = False,  # p671: طلبات POS الحية فقط (لا طلبات سريعة مدفوعة قديمة)
+        unpaid_closed: bool = False,  # p671: طلبات served غير المحصلة للمراجعة والتحصيل اليدوي
+        limit: int = 200,
         user: dict = Depends(get_current_user),
     ):
         # p337: الطلبيات المجدولة التي حان موعدها تدخل المطبخ تلقائيًا
@@ -915,7 +964,24 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             q.setdefault("created_at", {})["$gte"] = _parse_when(since, "since")
         if until:
             q.setdefault("created_at", {})["$lte"] = _parse_when(until, "until")
-        cursor = _orders().find(q).sort("created_at", -1).limit(5000 if (since or until) else 200)
+        # p671: POS filters active orders in Mongo BEFORE limit — paid fast orders never crowd tables/QR
+        if unpaid_closed:
+            q = {"status": "served", "payment_status": {"$ne": "paid"}}
+        elif for_pos:
+            q["status"] = {"$in": ["pending", "preparing", "pending_payment"]}
+            pos_or = [
+                {"payment_status": {"$nin": ["paid"]}},
+                {"table_id": {"$nin": [None, ""]}},
+                {"needs_approval": True},
+            ]
+            if "$or" in q:
+                q = {"$and": [q, {"$or": pos_or}]}
+            else:
+                q["$or"] = pos_or
+        default_cap = 500 if unpaid_closed else (2000 if for_pos else 200)
+        limit_val = max(1, min(5000, int(limit or 200)))
+        cap = 5000 if (since or until) else max(limit_val, default_cap)
+        cursor = _orders().find(q).sort("created_at", -1).limit(cap)
         return [_order_out(o) async for o in cursor]
 
     @router.post("/kitchen-orders")
@@ -1222,6 +1288,11 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         if not data.items:
             raise HTTPException(status_code=400, detail="لا توجد عناصر في الطلب")
         items = [it.model_dump() for it in data.items]
+        new_subtotal = round(
+            sum(float(i.get("quantity") or 0) * float(i.get("unit_price") or 0) for i in items),
+            2,
+        )
+        new_discount = _edit_discount_amount(o.get("discount"), new_subtotal)
         paid_payments = [p for p in (o.get("payments") or []) if p.get("sale_id")]
         if o.get("sale_id") and len(paid_payments) != 1:
             raise HTTPException(
@@ -1248,15 +1319,6 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                         status_code=400,
                         detail="منتج في الطلب لم يعد موجودًا في المخزون",
                     )
-            disc_amt = float((o.get("discount") or {}).get("amount") or 0)
-            new_subtotal = round(
-                sum(
-                    float(i.get("quantity") or 0) * float(i.get("unit_price") or 0)
-                    for i in items
-                ),
-                2,
-            )
-            new_discount = round(min(disc_amt, new_subtotal), 2)
             new_total = round(new_subtotal - new_discount, 2)
             new_paid = round(min(old_paid, new_total), 2)
             sale_ctx = {
@@ -1270,7 +1332,12 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 "total": new_total,
                 "paid": new_paid,
             }
+        if sale_ctx and sale_ctx["paid"] >= sale_ctx["total"] - 1e-9:
+            for _it in items:
+                _it["paid"] = True
         _set = {"items": items, "updated_at": _now()}
+        if isinstance(o.get("discount"), dict) and o.get("discount"):
+            _set["discount.amount"] = new_discount
         if o.get("status") != "pending_payment":
             _set["status"] = "pending"  # يعود للمطبخ ليرى النسخة المعدّلة
         await _orders().update_one({"id": order_id}, {"$set": _set})
@@ -1416,6 +1483,40 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             except Exception:
                 pass
         return {"ok": True, "fired": fired}
+
+    @router.post("/kitchen-orders/mark-served-bulk")
+    async def mark_old_paid_orders_served(data: BulkServeIn, user: dict = Depends(get_current_user)):
+        """p671: manual cleanup by staff click — marks old PAID kitchen tickets `served`
+        (status field ONLY — never touches sales, cash, journal, items or payments).
+        Orders still referenced as active_order_id on a table are skipped."""
+        mins = int(data.older_than_minutes)
+        if mins < 10 or mins > 10080:
+            raise HTTPException(status_code=400, detail="المدة بالدقائق بين 10 و 10080")
+        cutoff = _now() - timedelta(minutes=mins)
+        q = {
+            "status": {"$in": ["pending", "preparing"]},
+            "payment_status": "paid",
+            "$or": [
+                {"created_at": {"$lte": cutoff}},
+                {"created_at": {"$lte": cutoff.isoformat()}},
+            ],
+        }
+        rows = await _orders().find(q, {"_id": 0, "id": 1, "table_id": 1}).to_list(5000)
+        occ_map = {}
+        t_ids = list({r["table_id"] for r in rows if r.get("table_id")})
+        if t_ids:
+            async for t in _tables().find({"id": {"$in": t_ids}}, {"_id": 0, "id": 1, "active_order_id": 1}):
+                if t.get("active_order_id"):
+                    occ_map[t["active_order_id"]] = True
+        ids = [r["id"] for r in rows if r.get("id") and r["id"] not in occ_map]
+        if not ids:
+            return {"matched": 0, "modified": 0}
+        res = await _orders().update_many(
+            {"id": {"$in": ids}, "payment_status": "paid", "status": {"$in": ["pending", "preparing"]}},
+            {"$set": {"status": "served", "updated_at": _now(), "bulk_served_by": user.get("username") or user.get("email"), "timestamps.served": _now()}},
+        )
+        await _publish("kitchen_orders.bulk_served", {"modified": res.modified_count}, user)
+        return {"matched": len(ids), "modified": res.modified_count}
 
     @router.post("/kitchen-orders/{order_id}/cancel")
     async def cancel_kitchen_order(
@@ -8196,6 +8297,12 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             raise HTTPException(status_code=404, detail="الطلب غير موجود")
         if o.get("status") in ("served", "cancelled"):
             raise HTTPException(status_code=400, detail="لا يمكن الخصم على طلب منتهٍ")
+        # p671: discount after payment never mutated the sale/cash box — block it explicitly
+        if (o.get("payments") or []) or o.get("payment_status") in ("paid", "partial"):
+            raise HTTPException(
+                status_code=400,
+                detail="لا يمكن تطبيق خصم مباشر بعد الدفع — استدعِ الطلب لتعديل أصنافه",
+            )
         total = round(
             sum(
                 float(i.get("quantity") or 0) * float(i.get("unit_price") or 0)
@@ -8275,6 +8382,11 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
 
     @router.delete("/kitchen-orders/{order_id}/discount")
     async def remove_discount(order_id: str, user: dict = Depends(get_current_user)):
+        _od = await _orders().find_one({"id": order_id})
+        if not _od:
+            raise HTTPException(status_code=404, detail="الطلب غير موجود")
+        if (_od.get("payments") or []) or _od.get("payment_status") in ("paid", "partial"):
+            raise HTTPException(status_code=400, detail="لا يمكن إزالة خصم طلب مدفوع — استدعِ الطلب للتعديل")
         res = await _orders().update_one(
             {"id": order_id},
             {"$unset": {"discount": ""}, "$set": {"updated_at": _now()}},
@@ -8764,6 +8876,12 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         active_id = t.get("active_order_id")
         if active_id:
             active_o = await _orders().find_one({"id": active_id}) or {}
+            # p671: never turn an unpaid table order into an unbillable `served` ghost
+            if active_o and not sale_ok and _pos_order_remaining(active_o) > 0.01:
+                raise HTTPException(
+                    status_code=400,
+                    detail="لا يمكن تحرير الطاولة قبل تحصيل الفاتورة كاملة — ادفع أولًا أو ألغِ الطلب",
+                )
             _set = {
                 "status": "served",
                 "updated_at": _now(),

@@ -154,7 +154,7 @@ export default function KitchenDisplayPage() {
 
   const printOrder = useCallback(async (orderId) => {
     try {
-      const res = await apiClient.get("/restaurant/kitchen-orders?all=1");
+      const res = await apiClient.get("/restaurant/kitchen-orders?all=1&limit=5000");
       const o = (res.data || []).find((x) => x.id === orderId && !x.needs_approval);  // p644: طلبات QR تنتظر موافقة الكاشير — لا تُطبع/تُعرض هنا
       if (!o) return;
       setTicket(o);
@@ -207,7 +207,7 @@ export default function KitchenDisplayPage() {
   };
   const fetchOrders = useCallback(async () => {
     try {
-      const res = await apiClient.get("/restaurant/kitchen-orders");
+      const res = await apiClient.get("/restaurant/kitchen-orders?limit=2000");  // p671: لا اقتطاع صامت عند 200 طلب
       setOrders((res.data || []).filter(x => !x.needs_approval));  // p644: طلبات QR تنتظر الموافقة في POS أولًا
       apiClient.get("/restaurant/kitchen-stats?days=1").then(r => setStats(r.data)).catch(() => {});  // p363
     } catch (_e) { /* عرض خفيف: لا إزعاج عند فشل جلب دوري */ }
@@ -267,6 +267,28 @@ export default function KitchenDisplayPage() {
       fetchOrders();
     } catch (e) { toast.error(e.response?.data?.detail || "تعذر تحديث الحالة"); }
   };
+  // p671: إلغاء موحّد — المدفوع يمرّ عبر مسار عكس الفاتورة بدل PUT /status المرفوض
+  const cancelOrderKds = async (o) => {
+    try {
+      if (o.payment_status === "paid" || o.payment_status === "partial") {
+        if (!window.confirm(`الطلب ${o.code} مدفوع — إلغاؤه يعكس فاتورته ويسترجع المخزون تلقائيًا. متابعة؟`)) return;
+        await apiClient.post(`/restaurant/kitchen-orders/${o.id}/cancel`);
+      } else {
+        await apiClient.put(`/restaurant/kitchen-orders/${o.id}/status`, { status: "cancelled" });
+      }
+      fetchOrders();
+    } catch (e) { toast.error(e.response?.data?.detail || "تعذر إلغاء الطلب"); }
+  };
+
+  const markOldServedKds = async () => {
+    if (!window.confirm("سيتم تمييز الطلبات المدفوعة الأقدم من ساعتين كمُسلَّمة لإخراجها من الشاشة — دون لمس أي فاتورة أو مبلغ. متابعة؟")) return;
+    try {
+      const r = await apiClient.post("/restaurant/kitchen-orders/mark-served-bulk", { older_than_minutes: 120 });
+      toast.success(`تم تمييز ${r.data?.modified || 0} طلب قديم كمُسلَّم`);
+      fetchOrders();
+    } catch (e) { toast.error(e.response?.data?.detail || "تعذر التحديث"); }
+  };
+
   // p390: تحميل تقرير أداء المطبخ PDF (نفس فترة شريط الإحصاءات: اليوم)
   const downloadStatsPdf = async () => {
     try {
@@ -372,6 +394,10 @@ export default function KitchenDisplayPage() {
           </Button>
           <Button variant="outline" size="sm" onClick={fetchOrders} data-testid="kds-refresh">
             <RefreshCw className="h-4 w-4 ml-1" /> تحديث
+          </Button>
+          <Button variant="outline" size="sm" onClick={markOldServedKds} data-testid="kds-mark-old-served-btn"
+            title="إخراج الطلبات المدفوعة القديمة (+ساعتين) من الشاشة دون لمس المبيعات">
+            تمييز القديم كمُسلَّم
           </Button>
         </div>
       </div>
@@ -678,7 +704,7 @@ export default function KitchenDisplayPage() {
                             </Button>
                           )}
                           {col.status !== "served" && (
-                            <Button variant="outline" className="min-h-[44px]" onClick={() => setStatus(o, "cancelled")} data-testid={`kds-cancel-${o.id}`}>إلغاء</Button>
+                            <Button variant="outline" className="min-h-[44px]" onClick={() => cancelOrderKds(o)} data-testid={`kds-cancel-${o.id}`}>إلغاء</Button>
                           )}
                         </div>
                       </CardContent>

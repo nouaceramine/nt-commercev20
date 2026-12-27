@@ -21,7 +21,8 @@ def _fc(value):
     return max(-_MAX_MONEY, min(_fz(value), _MAX_MONEY))
 
 
-# p649/F4: صيغة متوقع الصندوق في مكان واحد
+# p649/F4: صيغة متوقع الصندوق في مكان واحد — افتتاحي + نقدية المبيعات
+# + تحصيلات الديون − تسديداتها − مصروفات الحصة النقدية − مشترياتها النقدية.
 def _session_expected_cash(opening_cash, cash_sales, debt_collections,
                            debt_payouts, cash_expenses=0, cash_purchases=0):
     return (_fc(opening_cash) + _fc(cash_sales) + _fc(debt_collections)
@@ -38,6 +39,80 @@ def _est_cost(prod: dict, sell_price) -> float:
     m = _fc(prod.get("estimated_margin_pct")) or 25.0
     m = max(0.0, min(m, 95.0))
     return round(_fc(sell_price) * (1.0 - m / 100.0), 2)
+
+
+# p671: session profit helpers — non-double-counted accrual + separate cash flow
+_SESS_WAGE_DIV = {"daily": 1, "weekly": 6, "monthly": 30}
+
+
+def _sess_parse_dt(value):
+    try:
+        dt = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _sess_in_window(value, start_dt, end_dt) -> bool:
+    dt = _sess_parse_dt(value)
+    return bool(dt is not None and start_dt <= dt <= end_dt)
+
+
+def _sess_date_or_dt_in_window(value, start_dt, end_dt) -> bool:
+    # date-only "YYYY-MM-DD" rows are local Algeria dates: compare against local dates of window
+    if isinstance(value, str) and len(value.strip()) == 10 and value.strip()[4] == "-":
+        try:
+            from zoneinfo import ZoneInfo
+            d = datetime.fromisoformat(value.strip()).date()
+            dz = ZoneInfo("Africa/Algiers")
+            return start_dt.astimezone(dz).date() <= d <= end_dt.astimezone(dz).date()
+        except ValueError:
+            return False
+    return _sess_in_window(value, start_dt, end_dt)
+
+
+def _sess_is_worker_cash_cat(cat) -> bool:
+    c = str(cat or "").strip()
+    if c in ("أجور عمال", "سلف عمال", "أجور العمال", "رواتب"):
+        return True
+    return ("أجور" in c) or ("سلف عمال" in c) or ("رواتب" in c)
+
+
+def _sess_worker_daily_rate(w: dict) -> float:
+    base = w.get("wage_amount") if w.get("wage_amount") is not None else w.get("daily_wage")
+    val = _fc(base)
+    if val <= 0:
+        return 0.0
+    div = _SESS_WAGE_DIV.get(str(w.get("wage_period") or "daily"), 1)
+    return round(val / div, 2)
+
+
+def _sess_compute_totals(sales_rows, exp_rows, pur_rows, wages, wages_workers, cogs):
+    """Pure non-double-counted totals:
+    operating profit = sales - COGS - non-wage operating expenses - attendance labor cost.
+    Cash movements (wage payouts/advances and inventory purchases) are reported separately."""
+    active = [s for s in sales_rows if s.get("status") not in ("returned", "cancelled")]
+    total_sales = round(sum(_fc(s.get("total")) for s in active), 2)
+    cash_sales = round(sum(_fc(s.get("paid_amount")) for s in active if s.get("payment_method") == "cash"), 2)
+    credit_sales = round(sum(_fc(s.get("remaining")) for s in active), 2)
+    dzd_exp = [e for e in exp_rows if (e.get("currency") or "DZD") == "DZD"]
+    non_tpl_exp = [e for e in dzd_exp if not e.get("recurring")]
+    all_exp = round(sum(_fc(e.get("amount")) for e in non_tpl_exp), 2)
+    worker_cash_exp = round(sum(_fc(e.get("amount")) for e in dzd_exp if _sess_is_worker_cash_cat(e.get("category"))), 2)
+    op_exp = round(sum(_fc(e.get("amount")) for e in dzd_exp
+                       if not e.get("recurring") and not _sess_is_worker_cash_cat(e.get("category"))), 2)
+    pur_paid = round(sum(_fc(p.get("paid_amount")) for p in pur_rows if p.get("status") != "cancelled"), 2)
+    profit = round(total_sales - cogs - op_exp - wages, 2)
+    net_cash = round(cash_sales - all_exp - pur_paid, 2)
+    return {
+        "total_sales": total_sales, "cash_sales": cash_sales, "credit_sales": credit_sales,
+        "sales_count": len(active), "expenses_total": all_exp, "operating_expenses": op_exp,
+        "worker_cash_expenses": worker_cash_exp, "purchases_paid": pur_paid,
+        "wages": _fc(wages), "wages_workers": wages_workers, "cogs": round(cogs, 2),
+        "profit": profit, "net_cash_movement": net_cash,
+    }, active, dzd_exp
 
 
 
@@ -170,48 +245,54 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
 
     @router.get("/session-stats")
     async def get_session_stats(user: dict = Depends(require_permission("daily_sessions.view"))):
-        # p637: إحصائيات الحصة المفتوحة مباشرة — مبيعات + تفصيل العائلات + تكاليف + أجور + فائدة
+        # p671: non-double-counted operating profit + separate cash-flow summary
         session = await db.daily_sessions.find_one({"user_id": user["id"], "status": "open"}, {"_id": 0})
         if not session:
             return {"session": None}
         opened_at = session["opened_at"]
-        now_iso = datetime.now(timezone.utc).isoformat()
+        start_dt = _sess_parse_dt(opened_at) or (datetime.now(timezone.utc) - timedelta(hours=12))
+        now_dt = datetime.now(timezone.utc)
+        ws = (start_dt - timedelta(days=1)).isoformat()
+        we = (now_dt + timedelta(days=1)).isoformat()
+        wdt0, wdt1 = start_dt - timedelta(days=1), now_dt + timedelta(days=1)
         session_user_id = session.get("user_id", user["id"])
         session_user_name = session.get("user_name") or session.get("created_by", "")
-        # مبيعات صاحب الحصة في النافذة — نفس منطق الغلق (p494c)
-        sales = await db.sales.find(
-            {"created_at": {"$gte": opened_at, "$lte": now_iso},
-             "status": {"$ne": "returned"},
-             "$or": [{"employee_id": session_user_id},
-                     {"employee_id": {"$in": [None, ""]},
-                      "created_by": session_user_name}]},
-            {"_id": 0}).to_list(5000)
-        total_sales = round(sum(_fc(s.get("total")) for s in sales), 2)
-        cash_sales = round(sum(_fc(s.get("paid_amount")) for s in sales if s.get("payment_method") == "cash"), 2)
-        credit_sales = round(sum(_fc(s.get("remaining")) for s in sales), 2)
-        # تفصيل العائلات + تكلفة البضاعة المباعة
-        fam = {}
+
+        raw_sales = await db.sales.find(
+            {"$or": [{"created_at": {"$gte": wdt0, "$lt": wdt1}}, {"created_at": {"$gte": ws, "$lt": we}}]},
+            {"_id": 0, "total": 1, "paid_amount": 1, "remaining": 1, "status": 1, "payment_method": 1,
+             "created_at": 1, "employee_id": 1, "created_by": 1, "items": 1},
+        ).to_list(10000)
+        sales = [s for s in raw_sales
+                 if _sess_in_window(s.get("created_at"), start_dt, now_dt)
+                 and (s.get("employee_id") == session_user_id
+                      or (s.get("employee_id") in (None, "") and s.get("created_by") == session_user_name))]
+
+        # COGS: prefer stored item purchase_price snapshot; fall back to product estimate
+        pids = {it.get("product_id") for s in sales for it in (s.get("items") or []) if isinstance(it, dict) and it.get("product_id")}
+        pmap = {}
+        if pids:
+            pmap = {p["id"]: p async for p in db.products.find(
+                {"id": {"$in": list(pids)}},
+                {"_id": 0, "id": 1, "purchase_price": 1, "family_id": 1, "family_name": 1})}
         cogs = 0.0
-        pcache = {}
-        for sale in sales:
-            for item in sale.get("items", []):
+        fam = {}
+        active_for_fam = [s for s in sales if s.get("status") not in ("returned", "cancelled")]
+        for sale in active_for_fam:
+            for item in (sale.get("items") or []):
+                if not isinstance(item, dict):
+                    continue
                 qty = _fc(item.get("quantity"))
-                sell = item.get("price") if item.get("price") is not None else item.get("unit_price", 0)
-                pid = item.get("product_id")
-                if pid and pid not in pcache:
-                    pcache[pid] = await db.products.find_one(
-                        {"id": pid}, {"_id": 0, "purchase_price": 1, "retail_price": 1,
-                                      "estimated_margin_pct": 1,
-                                      "family_id": 1, "family_name": 1}) or {}
-                prod = pcache.get(pid) or {}
+                sell = item.get("unit_price") if item.get("unit_price") is not None else item.get("price", 0)
+                pp = item.get("purchase_price")
+                unit_cost = pp if isinstance(pp, (int, float)) and not isinstance(pp, bool) and math.isfinite(pp) and pp >= 0 else _est_cost(pmap.get(item.get("product_id")) or {}, sell)
+                cogs += unit_cost * qty
+                prod = pmap.get(item.get("product_id")) or {}
                 key = prod.get("family_id") or prod.get("family_name") or ""
                 f = fam.setdefault(key, {"family": prod.get("family_name") or "أخرى",
-                                         "family_id": prod.get("family_id") or "",
-                                         "qty": 0.0, "amount": 0.0})
+                                         "family_id": prod.get("family_id") or "", "qty": 0.0, "amount": 0.0})
                 f["qty"] += qty
-                f["amount"] += _fc(sell) * qty
-                cogs += _est_cost(prod, sell) * qty  # p642
-        cogs = round(cogs, 2)
+                f["amount"] += (_fc(item.get("total")) if item.get("total") is not None else _fc(sell) * qty)
         fam_ids = [f["family_id"] for f in fam.values() if f["family_id"]]
         fam_docs = (await db.product_families.find(
             {"id": {"$in": fam_ids}}, {"_id": 0, "id": 1, "name": 1, "name_ar": 1}).to_list(500)) if fam_ids else []
@@ -220,77 +301,68 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
             ({"family": f["family"], "family_ar": fam_ar.get(f["family_id"]) or f["family"],
               "qty": round(f["qty"], 2), "amount": round(f["amount"], 2)} for f in fam.values()),
             key=lambda x: -x["amount"])
-        # المصاريف في النافذة
-        exp_docs = await db.expenses.find(
-            {"date": {"$gte": opened_at, "$lte": now_iso}},
-            {"_id": 0, "category": 1, "amount": 1, "currency": 1}).to_list(2000)
-        by_cat = {}
-        exp_total = 0.0
-        for e in exp_docs:
-            if (e.get("currency") or "DZD") != "DZD":
-                continue
-            amt = _fc(e.get("amount"))
-            exp_total += amt
-            c = str(e.get("category") or "أخرى").strip() or "أخرى"
-            by_cat[c] = round(by_cat.get(c, 0.0) + amt, 2)
-        exp_total = round(exp_total, 2)
-        expenses_by_category = [{"category": k, "amount": v}
-                                for k, v in sorted(by_cat.items(), key=lambda kv: -kv[1])]
-        # مشتريات مدفوعة في النافذة
-        pur_docs = await db.purchases.find(
-            {"created_at": {"$gte": opened_at, "$lte": now_iso}},
-            {"_id": 0, "paid_amount": 1}).to_list(1000)
-        pur_paid = round(sum(_fc(p.get("paid_amount")) for p in pur_docs), 2)
-        # أجور العمال الحاضرين — لكل يوم محلي (+1) تغطيه الحصة
-        dz = timezone(timedelta(hours=1))
-        try:
-            od = datetime.fromisoformat(str(opened_at).replace("Z", "+00:00")).astimezone(dz).date()
-        except Exception:
-            od = datetime.now(dz).date()
-        td = datetime.now(dz).date()
+
+        raw_exp = await db.expenses.find(
+            {"$or": [{"date": {"$gte": wdt0, "$lt": wdt1}}, {"date": {"$gte": ws, "$lt": we}}]},
+            {"_id": 0, "category": 1, "amount": 1, "currency": 1, "date": 1, "recurring": 1},
+        ).to_list(10000)
+        exp_docs = [e for e in raw_exp if _sess_date_or_dt_in_window(e.get("date"), start_dt, now_dt)]
+
+        raw_pur = await db.purchases.find(
+            {"$or": [{"created_at": {"$gte": wdt0, "$lt": wdt1}}, {"created_at": {"$gte": ws, "$lt": we}}]},
+            {"_id": 0, "paid_amount": 1, "status": 1, "created_at": 1},
+        ).to_list(5000)
+        pur_docs = [p for p in raw_pur if _sess_in_window(p.get("created_at"), start_dt, now_dt)]
+
+        from zoneinfo import ZoneInfo
+        dz = ZoneInfo("Africa/Algiers")
+        od = start_dt.astimezone(dz).date()
+        td = now_dt.astimezone(dz).date()
         days = []
         dcur = od
         while dcur <= td and len(days) < 62:
             days.append(dcur.isoformat())
             dcur += timedelta(days=1)
-        # p652/F8: وضع الرواتب — daily (افتراضي): عمال/حضور؛ monthly: موظفون/رواتب
         from utils.payroll_mode import payroll_mode as _payroll_mode, monthly_daily_wages as _mdw
         _pm_doc = await db.restaurant_settings.find_one(
             {"_id": "order_settings"}, {"_id": 0, "payroll_mode": 1}) or {}
         if _payroll_mode(_pm_doc) == "monthly":
-            # المسار الشهري — غير مفعّل لهذا المستأجر حاليًا (payroll_mode=daily)
             import calendar as _cal
             _emps = await db.employees.find(
-                {"active": {"$ne": False}},
-                {"_id": 0, "id": 1, "name": 1, "salary": 1}).to_list(500)
-            wages_workers, wages = _mdw(
-                _emps, _cal.monthrange(td.year, td.month)[1], len(days))
+                {"active": {"$ne": False}}, {"_id": 0, "id": 1, "name": 1, "salary": 1}).to_list(500)
+            wages_workers, wages = _mdw(_emps, _cal.monthrange(td.year, td.month)[1], len(days))
         else:
             att = await db.worker_attendance.find(
                 {"date": {"$in": days}, "present": True}, {"_id": 0, "worker_id": 1, "date": 1}).to_list(2000)
             w_days = {}
             for a in att:
                 wid = a.get("worker_id")
-                if wid:
-                    w_days[wid] = w_days.get(wid, 0) + 1
+                if wid and isinstance(a.get("date"), str):
+                    w_days.setdefault(wid, set()).add(a["date"][:10])  # dedup same-day attendance
             w_docs = (await db.workers.find(
                 {"id": {"$in": list(w_days)}, "active": {"$ne": False}},
-                {"_id": 0, "id": 1, "name": 1, "daily_wage": 1}).to_list(1000)) if w_days else []
-            wages_workers = [{"worker_id": w["id"], "name": w.get("name") or "",
-                              "daily_wage": _fc(w.get("daily_wage")), "days": w_days.get(w["id"], 1),
-                              "amount": round(_fc(w.get("daily_wage")) * w_days.get(w["id"], 1), 2)}
-                             for w in w_docs]
+                {"_id": 0, "id": 1, "name": 1, "daily_wage": 1, "wage_amount": 1, "wage_period": 1}).to_list(1000)) if w_days else []
+            wages_workers = []
+            for w in w_docs:
+                rate = _sess_worker_daily_rate(w)
+                dn_ = len(w_days.get(w["id"], set()))
+                wages_workers.append({"worker_id": w["id"], "name": w.get("name") or "",
+                                      "daily_wage": rate, "days": dn_, "amount": round(rate * dn_, 2)})
             wages = round(sum(w["amount"] for w in wages_workers), 2)
-        profit = round(total_sales - cogs - exp_total - wages - pur_paid, 2)
-        return {
-            "session": {"id": session.get("id"), "code": session.get("code") or "",
-                        "opened_at": opened_at, "opening_cash": _fc(session.get("opening_cash"))},
-            "total_sales": total_sales, "cash_sales": cash_sales, "credit_sales": credit_sales,
-            "sales_count": len(sales), "families": families, "cogs": cogs,
-            "expenses_total": exp_total, "expenses_by_category": expenses_by_category,
-            "purchases_paid": pur_paid, "wages": wages, "wages_workers": wages_workers,
-            "profit": profit,
-        }
+
+        totals, _, dzd_exp = _sess_compute_totals(sales, exp_docs, pur_docs, wages, wages_workers, cogs)
+        by_cat = {}
+        for e in dzd_exp:
+            if e.get("recurring") or _sess_is_worker_cash_cat(e.get("category")):
+                continue
+            c = str(e.get("category") or "أخرى").strip() or "أخرى"
+            by_cat[c] = round(by_cat.get(c, 0.0) + _fc(e.get("amount")), 2)
+        totals["expenses_by_category"] = [{"category": k, "amount": v}
+                                          for k, v in sorted(by_cat.items(), key=lambda kv: -kv[1])]
+        totals["families"] = families
+        totals["session"] = {"id": session.get("id"), "code": session.get("code") or "",
+                             "opened_at": opened_at, "opening_cash": _fc(session.get("opening_cash"))}
+        return totals
 
     @router.get("/summary")
     # p494c: days bounded — a negative window used to return a silently empty
@@ -424,8 +496,8 @@ def create_daily_sessions_routes(db, get_current_user, get_tenant_admin, require
             debt_collections = sum(_fc(t.get("amount")) for t in debt_txs if t.get("type") == "income")
             debt_payouts = sum(_fc(t.get("amount")) for t in debt_txs if t.get("type") == "expense")
 
-            # p649/F4: المصاريف والمشتريات النقدية تُخصم من الصندوق أيضاً —
-            # بقاؤها خارج الحساب كان يُظهر فائضاً وهمياً.
+            # p649/F4: المصروفات والمشتريات النقدية المدفوعة من درج الحصة تُخصم
+            # من متوقع الصندوق — بقاؤها خارج الحساب كان يُظهر فائضاً وهمياً.
             # تحقق الازدواج: debt_payouts يحصي reference_type=debt_payment فقط،
             # والمصروفات النقدية تُسجَّل reference_type=expense — فلا خصم مزدوج.
             _cash_exp_docs = await db.expenses.find(
