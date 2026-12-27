@@ -23,6 +23,7 @@ export default function JobsPublicPage() {
   const [err, setErr] = useState('');
 
   useEffect(() => {
+    if (!tenantId) { setError(true); return; }
     apiClient.get(`/restaurant/public/jobs/${tenantId}`)
       .then(r => setInfo(r.data))
       .catch(() => setError(true));
@@ -49,7 +50,7 @@ export default function JobsPublicPage() {
   if (error) {
     return (
       <div dir="rtl" className="min-h-screen flex items-center justify-center bg-[#FBF7F1] p-6">
-        <p className="font-bold" data-testid="jobs-error">الرابط غير صالح</p>
+        <p className="font-bold" data-testid="jobs-error">{tenantId ? 'الرابط غير صالح' : 'رابط التوظيف غير مكتمل — اطلب الرابط الكامل من صاحب المطعم'}</p>
       </div>
     );
   }

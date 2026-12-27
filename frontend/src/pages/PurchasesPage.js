@@ -2,6 +2,7 @@ import { errText } from '../lib/errorText';
 import { useState, useEffect, useRef } from 'react';
 import apiClient from '../lib/apiClient';
 import { useLanguage } from '../contexts/LanguageContext';
+import { useAuth } from '../contexts/AuthContext';
 import { Layout } from '../components/Layout';
 import { Button } from '../components/ui/button';
 import { Badge } from '../components/ui/badge';
@@ -26,6 +27,7 @@ import LandedCostsDialog from './purchases/LandedCostsDialog';  // D3
 import { PurchaseStats } from './purchases/PurchaseStats';
 import { PurchaseHistoryTab } from './purchases/PurchaseHistoryTab';
 import { SupplierDebtsTab } from './purchases/SupplierDebtsTab';
+import FullEditPurchaseDialog from './purchases/FullEditPurchaseDialog';
 
 export default function PurchasesPage() {
   const { t, language, isRTL } = useLanguage();
@@ -62,6 +64,25 @@ export default function PurchasesPage() {
   const [editingPurchase, setEditingPurchase] = useState(null);
   const [editPaidAmount, setEditPaidAmount] = useState(0);
   const [editNotes, setEditNotes] = useState('');
+  // p672: تعديل كامل + طلبات إلغاء + منع تكرار المنتجات
+  const { user: currentUser } = useAuth();
+  const isManager = ['admin', 'tenant_admin', 'super_admin', 'manager', 'owner'].includes(currentUser?.role);
+  const [fullEditOpen, setFullEditOpen] = useState(false);
+  const [fullEditId, setFullEditId] = useState('');
+  const [pendingOnly, setPendingOnly] = useState(false);
+  const [productFamilies, setProductFamilies] = useState([]);
+  const [quickFamId, setQuickFamId] = useState('');
+
+  useEffect(() => {
+    apiClient.get('/product-families').then(r => {
+      const arr = Array.isArray(r.data) ? r.data : [];
+      setProductFamilies(arr);
+      const ep = arr.find(f => (f.name_en || f.name || '') === 'Épicerie');
+      if (ep) setQuickFamId(prev => prev || ep.id);
+    }).catch(() => {});
+  }, []);
+
+  const _normName = (s) => String(s || '').toLowerCase().replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي').replace(/\s+/g, ' ').trim();
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [purchaseToDelete, setPurchaseToDelete] = useState(null);
   const [deletingPurchase, setDeletingPurchase] = useState(false);
@@ -74,6 +95,17 @@ export default function PurchasesPage() {
   // p620a: إضافة منتج جديد سريعًا من داخل عملية الشراء
   const [showQuickProductDialog, setShowQuickProductDialog] = useState(false);
   const [quickProductData, setQuickProductData] = useState({ name: '', purchase_price: '' });
+  const quickMatches = (() => {
+    const q = _normName(quickProductData.name);
+    if (q.length < 2) return [];
+    return (products || []).filter(p => {
+      const a = _normName(p.name_ar), b = _normName(p.name);
+      return a.includes(q) || b.includes(q) || q.includes(a) && a.length >= 2 || q.includes(b) && b.length >= 2;
+    }).slice(0, 6);
+  })();
+  const quickExactMatch = (quickProductData.name || '').trim().length >= 2
+    ? (products || []).find(p => _normName(p.name_ar) === _normName(quickProductData.name) || _normName(p.name) === _normName(quickProductData.name))
+    : null;
   const [addingQuickProduct, setAddingQuickProduct] = useState(false);
   // p620b: تسجيل دفعة على فاتورة (المدير يسدد للمورد من المكتب)
   const [showPayPurchaseDialog, setShowPayPurchaseDialog] = useState(false);
@@ -123,15 +155,19 @@ export default function PurchasesPage() {
     try { return _dayKey(new Date(p.created_at)) === todayStr; } catch (_e) { return false; }
   };
   const todayCount = (Array.isArray(purchases) ? purchases : []).filter(isPurchaseToday).length;
-  const displayPurchases = todayOnly
+  const _baseDisplayPurchases = todayOnly
     ? (Array.isArray(purchases) ? purchases : []).filter(isPurchaseToday)
     : purchases;
+  const pendingCancelCount = (Array.isArray(purchases) ? purchases : []).filter(p => p.cancel_request?.status === 'pending').length;
+  const displayPurchases = pendingOnly
+    ? _baseDisplayPurchases.filter(p => p.cancel_request?.status === 'pending')
+    : _baseDisplayPurchases;
 
   const fetchData = async () => {
     try {
       const [productsRes, suppliersRes, purchasesRes, warehousesRes] = await Promise.all([
-        apiClient.get(`/products`),
-        apiClient.get(`/suppliers`),
+        apiClient.get(`/products`).catch(() => ({ data: [] })),
+        apiClient.get(`/suppliers`).catch(() => ({ data: [] })),
         apiClient.get(`/purchases`),
         apiClient.get(`/warehouses`).catch(() => ({ data: [] }))
       ]);
@@ -593,15 +629,24 @@ export default function PurchasesPage() {
       toast.error(language === 'ar' ? 'يرجى إدخال اسم المنتج' : 'Veuillez entrer le nom du produit');
       return;
     }
+    if (quickExactMatch) {
+      toast.error(language === 'ar' ? `المنتج موجود مسبقًا («${quickExactMatch.name_ar || quickExactMatch.name}») — اختر الموجود بدل إنشاء مكرر` : 'Produit déjà existant');
+      return;
+    }
     setAddingQuickProduct(true);
     try {
+      const up = parseFloat(quickProductData.purchase_price) || 0;
       const response = await apiClient.post(`/products`, {
         name_en: quickProductData.name.trim(),
         name_ar: quickProductData.name.trim(),
-        purchase_price: parseFloat(quickProductData.purchase_price) || 0,
+        purchase_price: up,
         retail_price: 0,
         quantity: 0,
+        family_id: quickFamId || undefined,
       });
+      if (up >= 200) {
+        toast.warning(language === 'ar' ? 'أُدرج المنتج — تأكد من ضبط «الكمية» وسعر الوحدة (وليس سعر الكرتون كله) في السلة!' : 'Vérifiez la quantité');
+      }
       toast.success(language === 'ar' ? 'تمت إضافة المنتج وإدراجه في الفاتورة' : 'Produit ajouté et inséré');
       setProducts(prev => [...prev, response.data]);
       addToCart(response.data);
@@ -645,10 +690,15 @@ export default function PurchasesPage() {
 
   // Edit purchase functions
   const openEditPurchaseDialog = (purchase) => {
-    setEditingPurchase(purchase);
-    setEditPaidAmount(purchase.paid_amount);
-    setEditNotes(purchase.notes || '');
-    setShowEditPurchaseDialog(true);
+    // p672: افتح نافذة التعديل الكاملة (تجلب الفاتورة كاملة من الخادم وتعدل البنود والكميات والأسعار)
+    setFullEditId(purchase.id);
+    setFullEditOpen(true);
+  };
+  const handlePickExistingQuick = (p) => {
+    addToCart(p);
+    setQuickProductData({ name: '', purchase_price: '' });
+    setShowQuickProductDialog(false);
+    toast.success(language === 'ar' ? `اخترنا المنتج الموجود «${p.name_ar || p.name}» — أُدرج في السلة` : 'Produit existant utilisé');
   };
 
   const handleUpdatePurchase = async () => {
@@ -868,6 +918,16 @@ export default function PurchasesPage() {
 
           {/* Purchases History Tab */}
           <TabsContent value="purchases">
+            {isManager && pendingCancelCount > 0 && (
+              <div className="mb-3 rounded-xl border border-amber-300 bg-amber-50 p-3 flex items-center justify-between flex-wrap gap-2" data-testid="pending-cancel-banner">
+                <p className="text-sm font-bold text-amber-900">
+                  {language === 'ar' ? `لديك ${pendingCancelCount} طلب إلغاء مشتريات بانتظار قرارك — العامل لا يستطيع الإلغاء بنفسه.` : `${pendingCancelCount} demande(s) d'annulation en attente`}
+                </p>
+                <Button size="sm" variant={pendingOnly ? 'default' : 'outline'} onClick={() => setPendingOnly(v => !v)} data-testid="toggle-pending-cancel-btn">
+                  {pendingOnly ? (language === 'ar' ? 'عرض كل المشتريات' : 'Tout afficher') : (language === 'ar' ? 'عرض طلبات الإلغاء فقط' : 'Filtrer')}
+                </Button>
+              </div>
+            )}
             <PurchaseHistoryTab
               purchases={displayPurchases}
               formatDate={formatDate}
@@ -881,6 +941,8 @@ export default function PurchasesPage() {
               openPayPurchaseDialog={openPayPurchaseDialog}
               t={t}
               language={language}
+              isManager={isManager}
+              refreshPurchases={fetchData}
             />
           </TabsContent>
 
@@ -920,6 +982,8 @@ export default function PurchasesPage() {
           showQuickProductDialog={showQuickProductDialog} setShowQuickProductDialog={setShowQuickProductDialog}
           quickProductData={quickProductData} setQuickProductData={setQuickProductData}
           addingQuickProduct={addingQuickProduct} handleQuickAddProduct={handleQuickAddProduct}
+          productFamilies={productFamilies} quickFamId={quickFamId} setQuickFamId={setQuickFamId}
+          quickMatches={quickMatches} quickExactMatch={quickExactMatch} onPickExistingQuick={handlePickExistingQuick}
           showPayPurchaseDialog={showPayPurchaseDialog} setShowPayPurchaseDialog={setShowPayPurchaseDialog}
           payTargetPurchase={payTargetPurchase} payPurchaseAmount={payPurchaseAmount}
           setPayPurchaseAmount={setPayPurchaseAmount} payPurchaseMethod={payPurchaseMethod}
@@ -930,7 +994,7 @@ export default function PurchasesPage() {
           setEditPricesData={setEditPricesData} handlePurchasePriceChange={handlePurchasePriceChange}
           handleMarginChange={handleMarginChange} handleImageUpload={handleImageUpload}
           imageInputRef={imageInputRef} uploadingImage={uploadingImage} saveEditedPrices={saveEditedPrices}
-          showEditPurchaseDialog={showEditPurchaseDialog} setShowEditPurchaseDialog={setShowEditPurchaseDialog}
+          showEditPurchaseDialog={false} setShowEditPurchaseDialog={setShowEditPurchaseDialog}
           editingPurchase={editingPurchase} editPaidAmount={editPaidAmount}
           setEditPaidAmount={setEditPaidAmount} editNotes={editNotes} setEditNotes={setEditNotes}
           handleUpdatePurchase={handleUpdatePurchase}
@@ -940,6 +1004,15 @@ export default function PurchasesPage() {
           purchaseToDelete={purchaseToDelete} deletingPurchase={deletingPurchase}
           handleDeletePurchase={handleDeletePurchase}
           language={language} isRTL={isRTL} t={t} formatDate={formatDate} getStatusBadge={getStatusBadge}
+        />
+        <FullEditPurchaseDialog
+          open={fullEditOpen}
+          purchaseId={fullEditId}
+          onOpenChange={setFullEditOpen}
+          products={products}
+          suppliers={suppliers}
+          onSaved={() => fetchData()}
+          language={language}
         />
         <LandedCostsDialog
           purchase={landedPurchase}

@@ -504,6 +504,19 @@ async def handle_purchase_reactivated(event: Event) -> None:
         raise
 
 
+async def handle_purchase_updated(event: Event) -> None:
+    """Tenant purchase edited → balanced delta journal entry (p672)."""
+    p = event.payload or {}
+    if not event.tenant_id or event.tenant_id == "platform":
+        return
+    try:
+        from services.accounting_auto import post_purchase_edit_adjustment
+        await post_purchase_edit_adjustment(get_tenant_db(event.tenant_id), p)
+    except Exception as exc:
+        log.exception("auto-accounting purchase update %s failed: %s", p.get("purchase_id"), exc)
+        raise
+
+
 async def handle_purchase_deleted(event: Event) -> None:
     """Tenant purchase deleted → reverse its net accounting effect exactly once."""
     p = event.payload or {}
@@ -903,6 +916,7 @@ def register_handlers(bus: RedisEventBus) -> None:
     bus.register("purchase.reopened", handle_purchase_reopened)  # p489
     bus.register("purchase.reactivated", handle_purchase_reactivated)  # p489
     bus.register("purchase.deleted", handle_purchase_deleted)  # p488
+    bus.register("purchase.updated", handle_purchase_updated)  # p672
     bus.register("expense.created", handle_expense_created)  # p193
     bus.register("expense.deleted", handle_expense_deleted)  # p193
     bus.register("expense.updated", handle_expense_updated)  # p201

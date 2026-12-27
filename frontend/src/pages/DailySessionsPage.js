@@ -61,7 +61,7 @@ import {
   User,
   Mail,
   Send,
-  RefreshCw
+  RefreshCw, Printer, Download, Layers
 } from 'lucide-react';
 
 export default function DailySessionsPage() {
@@ -77,6 +77,14 @@ export default function DailySessionsPage() {
   const [loading, setLoading] = useState(true);
   const [summary, setSummary] = useState(null);
   const [summaryDays, setSummaryDays] = useState('7');
+  const [sumFrom, setSumFrom] = useState('');
+  const [sumTo, setSumTo] = useState('');
+  const [sumFromInput, setSumFromInput] = useState('');
+  const [sumToInput, setSumToInput] = useState('');
+  const [liveCur, setLiveCur] = useState(null);
+  const [detQuery, setDetQuery] = useState('');
+  const [detPmFilter, setDetPmFilter] = useState('all');
+
   const [searchParams] = useSearchParams();
   const initialTab = searchParams.get('tab') === 'all-sessions' ? 'all-sessions' : 'my-sessions';
   const [activeTab, setActiveTab] = useState(initialTab);
@@ -123,7 +131,7 @@ export default function DailySessionsPage() {
     if (isAdmin && activeTab === 'all-sessions') {
       fetchAllSessions();
     }
-  }, [summaryDays, activeTab, isAdmin]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [summaryDays, sumFrom, sumTo, activeTab, isAdmin]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const fetchAllSessions = async () => {
     try {
@@ -147,6 +155,11 @@ export default function DailySessionsPage() {
       setSessions(sessionsRes.data);
       setCashBoxes(cashRes.data);
       setCurrentSession(currentRes.data || null);
+      if (currentRes.data?.id) {
+        apiClient.get(`/daily-sessions/${currentRes.data.id}/full`).then(r => setLiveCur(r.data?.summary || null)).catch(() => {});
+      } else {
+        setLiveCur(null);
+      }
       
       // P654: compare real local calendar days, not the UTC ISO prefix, and
       // never include returned/cancelled rows in the visible session totals.
@@ -175,11 +188,32 @@ export default function DailySessionsPage() {
 
   const fetchSummary = async () => {
     try {
-      const response = await apiClient.get(`/daily-sessions/summary?days=${summaryDays}`);
+      const qs = (sumFrom && sumTo) ? `start_date=${sumFrom}&end_date=${sumTo}` : `days=${summaryDays}`;
+      const response = await apiClient.get(`/daily-sessions/summary?${qs}`);
       setSummary(response.data);
     } catch (error) {
       console.error('Error fetching summary:', error);
+      toast.error(errText(error) || 'تعذّر تحميل تقارير الحصص');
     }
+  };
+
+  const dzKeyOf = (d) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Algiers' }).format(d);
+  const setSumQuick = (kind) => {
+    const now = new Date();
+    const today = dzKeyOf(now);
+    if (kind === 'days7') { setSummaryDays('7'); setSumFrom(''); setSumTo(''); }
+    else if (kind === 'days30') { setSummaryDays('30'); setSumFrom(''); setSumTo(''); }
+    else if (kind === 'today') { setSumFrom(today); setSumTo(today); }
+    else if (kind === 'yesterday') { const y = dzKeyOf(new Date(now.getTime() - 86400000)); setSumFrom(y); setSumTo(y); }
+    else if (kind === 'month') {
+      const [yy, mm] = today.split('-');
+      setSumFrom(`${yy}-${mm}-01`); setSumTo(today);
+    }
+  };
+  const applySumCustom = () => {
+    if (!sumFromInput || !sumToInput) { toast.error('حدّد تاريخ البداية والنهاية'); return; }
+    if (sumFromInput > sumToInput) { toast.error('تاريخ البداية بعد النهاية'); return; }
+    setSumFrom(sumFromInput); setSumTo(sumToInput);
   };
 
   const startSession = async () => {
@@ -223,66 +257,47 @@ export default function DailySessionsPage() {
         transfer_to_safe: transferToSafe  // p291
       };
       
-      // Calculate comprehensive report before closing
-      const cashSalesTotal = todaySales.filter(s => s.payment_type === 'cash').reduce((sum, s) => sum + s.total, 0);
-      const creditSalesTotal = todaySales.filter(s => s.payment_type === 'credit').reduce((sum, s) => sum + s.total, 0);
-      const partialSalesTotal = todaySales.filter(s => s.payment_type === 'partial').reduce((sum, s) => sum + s.total, 0);
-      const partialPaidAmount = todaySales.filter(s => s.payment_type === 'partial').reduce((sum, s) => sum + s.paid_amount, 0);
-      const totalSales = todaySales.reduce((sum, s) => sum + s.total, 0);
-      const totalCollected = cashSalesTotal + partialPaidAmount;
-      const totalDebts = creditSalesTotal + (partialSalesTotal - partialPaidAmount);
-      
-      // Expected cash = opening + cash sales + partial payments
-      const expectedCash = (currentSession.opening_cash || 0) + totalCollected;
-      const cashDifference = actualCash - expectedCash;
-      
-      // Calculate actual profit from sale items
-      let actualProfit = 0;
-      for (const sale of todaySales) {
-        for (const item of (sale.items || [])) {
-          const purchasePrice = item.purchase_price || 0;
-          const salePrice = item.price || 0;
-          const quantity = item.quantity || 1;
-          actualProfit += (salePrice - purchasePrice) * quantity;
-        }
-      }
-      // If no purchase prices available, use 15% estimate as fallback
-      const estimatedProfit = actualProfit > 0 ? actualProfit : totalSales * 0.15;
-      
+      // p672: استخدم أرقام الخادم الفعلية من الحصة المغلقة وليس حسابات المتصفح على مبيعات اليوم كلها
+      await apiClient.put(`/daily-sessions/${currentSession.id}/close`, closingData);
+      let fullData = null;
+      try { fullData = (await apiClient.get(`/daily-sessions/${currentSession.id}/full`)).data; } catch (_e) {}
+      const summ = fullData?.summary || null;
+      const sessDoc = fullData?.session || {};
+      const cashSalesTotal = summ ? summ.bridge.cash_sales_in : todaySales.filter(s => s.payment_method === 'cash').reduce((sum, s) => sum + s.total, 0);
+      const totalSales = summ ? summ.total_sales : todaySales.reduce((sum, s) => sum + s.total, 0);
+      const creditSalesTotal = summ ? summ.credit_total : 0;
+      const expectedCash = summ ? summ.expected_cash : ((currentSession.opening_cash || 0) + cashSalesTotal);
+
       const report = {
         sessionId: currentSession.id,
+        code: sessDoc.code || currentSession.code || '',
         openedAt: currentSession.opened_at,
-        closedAt: new Date().toISOString(),
-        openingCash: currentSession.opening_cash || 0,
+        closedAt: sessDoc.closed_at || new Date().toISOString(),
+        openingCash: summ ? summ.opening_cash : (currentSession.opening_cash || 0),
         closingCash: actualCash,
-        transferToSafe: transferToSafe,  // p291
-        expectedCash: expectedCash,
-        cashDifference: cashDifference,
-        salesCount: todaySales.length,
-        totalSales: totalSales,
+        transferToSafe,
+        expectedCash,
+        cashDifference: summ?.difference != null ? summ.difference : (actualCash - expectedCash),
+        salesCount: summ ? summ.sales_count : todaySales.length,
+        totalSales,
         cashSales: cashSalesTotal,
         creditSales: creditSalesTotal,
-        partialSales: partialSalesTotal,
-        partialPaid: partialPaidAmount,
-        totalCollected: totalCollected,
-        totalDebts: totalDebts,
-        estimatedProfit: estimatedProfit,
+        partialSales: 0,
+        partialPaid: 0,
+        totalCollected: summ ? summ.paid_total : cashSalesTotal,
+        totalDebts: creditSalesTotal,
+        estimatedProfit: summ ? summ.operating_profit : 0,
         notes: closingNotes,
-        salesByPaymentType: [
-          { type: 'cash', label: language === 'ar' ? 'نقدي' : 'Espèces', count: todaySales.filter(s => s.payment_type === 'cash').length, total: cashSalesTotal },
-          { type: 'credit', label: language === 'ar' ? 'دين' : 'Crédit', count: todaySales.filter(s => s.payment_type === 'credit').length, total: creditSalesTotal },
-          { type: 'partial', label: language === 'ar' ? 'جزئي' : 'Partiel', count: todaySales.filter(s => s.payment_type === 'partial').length, total: partialSalesTotal }
-        ],
-        topCustomers: getTopCustomers(todaySales)
+        bridge: summ ? summ.bridge : null,
+        operatingExpenses: summ ? summ.operating_expenses : 0,
+        workerCashExpenses: summ ? summ.worker_cash_expenses : 0,
+        purchasesPaid: summ ? summ.purchases_paid : 0,
+        salesByPaymentType: summ
+          ? summ.payment_methods.map(m => ({ type: m.key, label: pmLabel(m.key), count: m.count, total: m.total }))
+          : [{ type: 'cash', label: pmLabel('cash'), count: todaySales.length, total: cashSalesTotal }],
+        topCustomers: getTopCustomers(fullData?.sales || todaySales),
       };
-      
-      await apiClient.put(`/daily-sessions/${currentSession.id}/close`, closingData);
-      
-      // Set report and show it
-      setClosingReport(report);
-      setShowCloseDialog(false);
-      setShowClosingReport(true);
-      
+
       setCurrentSession(null);
       setClosingNotes('');
       fetchData();
@@ -311,6 +326,7 @@ export default function DailySessionsPage() {
   const viewSessionDetails = async (session) => {
     setSelectedSession(session);
     setSessionFull(null);
+    setDetQuery(''); setDetPmFilter('all');
     setShowDetailsDialog(true);
     setSessionFullLoading(true);
     try {
@@ -324,25 +340,112 @@ export default function DailySessionsPage() {
     }
   };
 
-  // Calculate session stats
   const calculateSessionStats = (session) => {
-    const salesTotal = session.total_sales || 0;
-    const cashSales = session.cash_sales || 0;
-    const creditSales = session.credit_sales || 0;
-    const expectedCash = (session.opening_cash || 0) + cashSales;
-    const difference = (session.closing_cash || 0) - expectedCash;
-    
-    return { salesTotal, cashSales, creditSales, expectedCash, difference };
+    const isOpen = session.status !== 'closed';
+    const salesTotal = isOpen && session.live_total_sales != null ? session.live_total_sales : Number(session.total_sales || 0);
+    const cashSales = isOpen && session.live_cash_sales != null ? session.live_cash_sales : Number(session.cash_sales || 0);
+    const creditSales = Number(session.credit_sales || 0);
+    const expectedCash = session.expected_cash != null
+      ? Number(session.expected_cash)
+      : (Number(session.opening_cash || 0) + cashSales + Number(session.debt_collections || 0) - Number(session.debt_payouts || 0) - Number(session.cash_expenses || 0) - Number(session.cash_purchases || 0));
+    const difference = !isOpen && session.closing_cash != null ? (Number(session.closing_cash) - expectedCash) : null;
+    const uncountedClose = !isOpen && (session.uncounted_close != null ? !!session.uncounted_close : (Number(session.closing_cash || 0) === 0 && expectedCash > 1));
+    return { salesTotal, cashSales, creditSales, expectedCash, difference, uncountedClose };
   };
 
-  // Current session stats
+  const renderDiffBadge = (session) => {
+    const st = calculateSessionStats(session);
+    if (session.status !== 'closed') return <Badge variant="outline" className="bg-emerald-50 text-emerald-700">مفتوحة</Badge>;
+    if (st.uncountedClose) {
+      return <Badge variant="outline" className="bg-amber-50 text-amber-800 border-amber-300 text-[10px]" title={`المتوقع ${st.expectedCash.toFixed(2)} دج — سُجّل عند الغلق 0`}>أُغلقت دون عدّ (0)</Badge>;
+    }
+    const d = st.difference || 0;
+    return (
+      <Badge className={Math.abs(d) < 0.5 ? 'bg-emerald-100 text-emerald-800' : d > 0 ? 'bg-blue-100 text-blue-800' : 'bg-red-100 text-red-800'}>
+        {d > 0 ? '+' : ''}{d.toFixed(2)}
+      </Badge>
+    );
+  };
+
+  const pmLabel = (k) => {
+    const key = String(k || '').toLowerCase();
+    if (key === 'cash') return language === 'ar' ? 'نقدًا (كاش)' : 'Espèces';
+    if (key === 'bank' || key === 'card') return language === 'ar' ? 'بطاقة / بنك' : 'Carte / Banque';
+    if (key === 'credit' || key === 'debt') return language === 'ar' ? 'دين (آجل)' : 'Crédit';
+    if (key === 'partial') return language === 'ar' ? 'دفع جزئي' : 'Partiel';
+    return k || '—';
+  };
+
+  const money = (n) => (Number(n) || 0).toLocaleString('fr-DZ', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const fmtClock = (dtStr) => dtStr ? new Intl.DateTimeFormat('ar-DZ-u-nu-latn', { hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: 'Africa/Algiers', hour12: false }).format(new Date(dtStr)) : '—';
+  const humanDuration = (mins) => {
+    const m = Number(mins || 0);
+    const h = Math.floor(m / 60); const r = m % 60;
+    if (!m) return '—';
+    return h ? `${h} س و ${r} د` : `${r} د`;
+  };
+
+  const openCloseDialog = () => {
+    const exp = liveCur?.expected_cash != null ? Number(liveCur.expected_cash) : Number(currentSession?.opening_cash || 0) + Number(currentStats?.cashSales || 0);
+    setActualCash(Math.round(exp * 100) / 100);
+    setShowCloseDialog(true);
+  };
+
   const currentStats = currentSession ? {
-    totalSales: todaySales.reduce((sum, s) => sum + s.total, 0),
-    cashSales: todaySales.filter(s => s.payment_type === 'cash').reduce((sum, s) => sum + s.total, 0),
-    creditSales: todaySales.filter(s => s.payment_type === 'credit').reduce((sum, s) => sum + s.remaining, 0),
-    salesCount: todaySales.length,
-    expectedCash: (currentSession.opening_cash || 0) + todaySales.filter(s => s.payment_type === 'cash').reduce((sum, s) => sum + s.total, 0)
+    totalSales: liveCur ? liveCur.total_sales : todaySales.reduce((sum, s) => sum + s.total, 0),
+    cashSales: liveCur ? liveCur.bridge.cash_sales_in : todaySales.filter(s => s.payment_method === 'cash').reduce((sum, s) => sum + s.total, 0),
+    creditSales: liveCur ? liveCur.credit_total : todaySales.filter(s => s.payment_type === 'credit').reduce((sum, s) => sum + (s.remaining || 0), 0),
+    salesCount: liveCur ? liveCur.sales_count : todaySales.length,
+    expectedCash: liveCur ? liveCur.expected_cash : (currentSession.opening_cash || 0) + todaySales.filter(s => s.payment_method === 'cash').reduce((sum, s) => sum + s.total, 0),
   } : null;
+
+  const printSessionStatement = () => {
+    const S = sessionFull?.summary;
+    const sess = selectedSession || {};
+    if (!S) { toast.error('انتظر اكتمال تحميل التقرير'); return; }
+    const invRows = (sessionFull?.sales || []).map(sl => `<tr><td>${sl.invoice_number || sl.code || sl.id}</td><td>${fmtClock(sl.created_at)}</td><td>${sl.customer_name || ''}</td><td>${pmLabel(sl.payment_method)}</td><td>${money(sl.total)}</td><td>${money(sl.paid_amount)}</td></tr>`).join('');
+    const b = S.bridge || {};
+    const html = `<html dir="rtl"><head><meta charset="utf-8"><title>كشف الحصة ${sess.code || ''}</title>
+      <style>body{font-family:Arial,sans-serif;padding:18px;color:#111}h2{margin:0 0 6px}h3{margin:14px 0 6px}table{width:100%;border-collapse:collapse;font-size:12px;margin-bottom:10px}th,td{border:1px solid #ccc;padding:5px;text-align:center}th{background:#f3f4f6}.sum{display:flex;gap:8px;flex-wrap:wrap}.box{flex:1;min-width:130px;border:1px solid #ccc;border-radius:6px;padding:8px;text-align:center}</style></head><body>
+      <h2>كشف تفصيلي للحصة ${sess.code || ''} — ${sess.user_name || sess.created_by || ''}</h2>
+      <p>الحالة: ${S.status === 'open' ? 'مفتوحة' : 'مغلقة'} | الفتح: ${formatDate(sess.opened_at)} | الإغلاق: ${sess.closed_at ? formatDate(sess.closed_at) : '—'} | المدة: ${humanDuration(S.duration_minutes)}</p>
+      <div class="sum">
+        <div class="box">رصيد الافتتاح<br><b>${money(S.opening_cash)}</b></div>
+        <div class="box">المتوقع في الصندوق<br><b>${money(S.expected_cash)}</b></div>
+        <div class="box">المبلغ المعدود<br><b>${S.closing_cash != null ? money(S.closing_cash) : '—'}</b></div>
+        <div class="box">إجمالي المبيعات (${S.sales_count})<br><b>${money(S.total_sales)}</b></div>
+      </div>
+      <h3>جسر حركة الصندوق النقدية</h3>
+      <table><tbody>
+        <tr><td>+ مقبوضات نقدية من المبيعات</td><td>${money(b.cash_sales_in)}</td></tr>
+        <tr><td>− مرتجعات وحذف فواتير مدفوعة من الصندوق</td><td>${money(b.sale_refunds_out)}</td></tr>
+        <tr><td>− مصاريف وسلف نقدية خرجت من الصندوق</td><td>${money(b.cash_expenses_out)}</td></tr>
+        <tr><td>− مشتريات صافية مدفوعة من الصندوق</td><td>${money(b.cash_purchases_net_out)}</td></tr>
+        <tr><td>+ تحصيلات ديون صافية</td><td>${money(b.debt_collections_net_in)}</td></tr>
+      </tbody></table>
+      <h3>الفواتير (${S.sales_count})</h3>
+      <table><thead><tr><th>الفاتورة</th><th>الوقت</th><th>الزبون</th><th>الدفع</th><th>الإجمالي</th><th>المدفوع</th></tr></thead><tbody>${invRows}</tbody></table>
+      <script>window.onload=()=>window.print();</script></body></html>`;
+    const w = window.open('', '_blank', 'width=900,height=950');
+    if (w) { w.document.open(); w.document.write(html); w.document.close(); }
+  };
+
+  const exportSessionCsv = () => {
+    const rows = filteredDetSales;
+    const head = ['الفاتورة', 'الوقت', 'الزبون', 'طريقة الدفع', 'الإجمالي', 'المدفوع', 'المتبقي'];
+    const lines = [head.join(',')].concat(rows.map(sl => [
+      `"${sl.invoice_number || sl.code || sl.id || ''}"`,
+      `"${sl.created_at || ''}"`,
+      `"${String(sl.customer_name || '').replace(/"/g, '""')}"`,
+      `"${pmLabel(sl.payment_method)}"`,
+      Number(sl.total || 0).toFixed(2), Number(sl.paid_amount || 0).toFixed(2), Number(sl.remaining || 0).toFixed(2),
+    ].join(',')));
+    const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `session_${selectedSession?.code || selectedSession?.id || 'report'}.csv`;
+    a.click();
+  };
 
   const visibleAllSessions = allSessions.filter(session => {
     if (statusFilter !== 'all' && session.status !== statusFilter) return false;
@@ -353,16 +456,30 @@ export default function DailySessionsPage() {
   });
   const openCount = allSessions.filter(x => x.status === 'open').length;
   const closedCount = allSessions.filter(x => x.status === 'closed').length;
+  const filteredDetSales = (sessionFull?.sales || []).filter(sl => {
+    if (detPmFilter !== 'all' && String(sl.payment_method || sl.payment_type || 'cash') !== detPmFilter) return false;
+    if (detQuery.trim()) {
+      const q = detQuery.trim().toLowerCase();
+      const hay = `${sl.invoice_number || ''} ${sl.code || ''} ${sl.customer_name || ''} ${(sl.items || []).map(i => i.product_name || '').join(' ')}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
 
   const formatDate = (dateString) => {
-    return new Intl.DateTimeFormat(language === 'ar' ? 'ar-SA' : 'fr-FR', {
-      year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'
-    }).format(new Date(dateString));
+    if (!dateString) return '—';
+    try {
+      return new Intl.DateTimeFormat(language === 'ar' ? 'ar-DZ-u-nu-latn' : 'fr-FR', {
+        year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+        timeZone: 'Africa/Algiers', hour12: false,
+      }).format(new Date(dateString));
+    } catch (_e) { return String(dateString); }
   };
 
   const formatTime = (dateString) => {
-    return new Intl.DateTimeFormat(language === 'ar' ? 'ar-SA' : 'fr-FR', {
-      hour: '2-digit', minute: '2-digit'
+    if (!dateString) return '—';
+    return new Intl.DateTimeFormat(language === 'ar' ? 'ar-DZ-u-nu-latn' : 'fr-FR', {
+      hour: '2-digit', minute: '2-digit', timeZone: 'Africa/Algiers', hour12: false,
     }).format(new Date(dateString));
   };
 
@@ -389,7 +506,7 @@ export default function DailySessionsPage() {
               {language === 'ar' ? 'فتح حصة جديدة' : 'Ouvrir une session'}
             </Button>
           ) : (
-            <Button onClick={() => setShowCloseDialog(true)} variant="destructive" className="gap-2" data-testid="close-session-btn">
+            <Button onClick={openCloseDialog} variant="destructive" className="gap-2" data-testid="close-session-btn">
               <StopCircle className="h-4 w-4" />
               {language === 'ar' ? 'غلق الحصة' : 'Fermer la session'}
             </Button>
@@ -476,9 +593,14 @@ export default function DailySessionsPage() {
                 </CardDescription>
               </div>
             </div>
-            <Badge className="bg-emerald-500 text-white text-lg px-4 py-1">
-              {language === 'ar' ? 'مفتوحة' : 'Ouverte'}
-            </Badge>
+            <div className="flex items-center gap-2 flex-wrap">
+              <Button size="sm" variant="outline" onClick={() => viewSessionDetails(currentSession)} data-testid="current-session-details-btn">
+                <FileText className="h-4 w-4 ml-1" />{language === 'ar' ? 'تفاصيل الحصة الحية' : 'Détails'}
+              </Button>
+              <Badge className="bg-emerald-500 text-white text-lg px-4 py-1">
+                {language === 'ar' ? 'مفتوحة' : 'Ouverte'}
+              </Badge>
+            </div>
           </div>
         </CardHeader>
         <CardContent>
@@ -564,15 +686,11 @@ export default function DailySessionsPage() {
                     <TableRow key={session.id}>
                       <TableCell className="font-medium">{formatDate(session.opened_at)}</TableCell>
                       <TableCell>{session.opening_cash?.toFixed(2)} {t.currency}</TableCell>
-                      <TableCell>{session.closing_cash?.toFixed(2)} {t.currency}</TableCell>
+                      <TableCell>{session.closing_cash != null ? Number(session.closing_cash).toFixed(2) : '—'} {session.closing_cash != null ? t.currency : ''}</TableCell>
                       <TableCell className="text-emerald-600 font-semibold">
                         {stats.salesTotal.toFixed(2)} {t.currency}
                       </TableCell>
-                      <TableCell>
-                        <Badge className={stats.difference === 0 ? 'bg-emerald-100 text-emerald-700' : stats.difference > 0 ? 'bg-blue-100 text-blue-700' : 'bg-red-100 text-red-700'}>
-                          {stats.difference > 0 ? '+' : ''}{stats.difference.toFixed(2)}
-                        </Badge>
-                      </TableCell>
+                      <TableCell>{renderDiffBadge(session)}</TableCell>
                       <TableCell>
                         <Button variant="ghost" size="sm" onClick={() => viewSessionDetails(session)}>
                           <FileText className="h-4 w-4" />
@@ -635,11 +753,11 @@ export default function DailySessionsPage() {
                         <TableCell className="whitespace-nowrap" dir="ltr">{session.closed_at ? formatDate(session.closed_at) : '—'}</TableCell>
                         <TableCell>{Number(session.opening_cash || 0).toFixed(2)}</TableCell>
                         <TableCell className="text-emerald-700 font-bold">{stats.salesTotal.toFixed(2)}</TableCell>
-                        <TableCell>{Number(session.cash_sales || 0).toFixed(2)}</TableCell>
+                        <TableCell>{stats.cashSales.toFixed(2)}</TableCell>
                         <TableCell>{Number(session.credit_sales || 0).toFixed(2)}</TableCell>
                         <TableCell>{session.closing_cash != null ? Number(session.closing_cash).toFixed(2) : '—'}</TableCell>
                         <TableCell>{Number(session.cash_transferred_to_safe || 0).toFixed(2)}</TableCell>
-                        <TableCell>{session.status === 'closed' ? stats.difference.toFixed(2) : '—'}</TableCell>
+                        <TableCell>{renderDiffBadge(session)}</TableCell>
                         <TableCell><Button variant="outline" size="sm" onClick={() => viewSessionDetails(session)} data-testid={`session-details-${session.id}`}><FileText className="h-4 w-4 ml-1" />كل المعطيات</Button></TableCell>
                       </TableRow>
                     );
@@ -654,125 +772,142 @@ export default function DailySessionsPage() {
   }
 
   function renderReports() {
+    const o = summary?.overall || {};
+    const sumPresetActive = (k) => {
+      if (k === 'days7') return !sumFrom && !sumTo && summaryDays === '7';
+      if (k === 'days30') return !sumFrom && !sumTo && summaryDays === '30';
+      if (k === 'today') return sumFrom && sumFrom === sumTo && sumFrom === dzKeyOf(new Date());
+      if (k === 'month') return sumFrom && sumFrom.endsWith('-01') && sumFrom.slice(0, 7) === dzKeyOf(new Date()).slice(0, 7);
+      return false;
+    };
     return (
-      <div className="space-y-6">
-        {/* Period Selector */}
+      <div className="space-y-5" data-testid="sessions-reports-tab">
         <Card>
-          <CardContent className="pt-6">
-            <div className="flex items-center gap-4">
-              <Label>{language === 'ar' ? 'الفترة' : 'Période'}</Label>
-              <Select value={summaryDays} onValueChange={setSummaryDays}>
-                <SelectTrigger className="w-40">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="7">{language === 'ar' ? '7 أيام' : '7 jours'}</SelectItem>
-                  <SelectItem value="14">{language === 'ar' ? '14 يوم' : '14 jours'}</SelectItem>
-                  <SelectItem value="30">{language === 'ar' ? '30 يوم' : '30 jours'}</SelectItem>
-                  <SelectItem value="90">{language === 'ar' ? '90 يوم' : '90 jours'}</SelectItem>
-                </SelectContent>
-              </Select>
+          <CardHeader className="pb-3">
+            <CardTitle className="text-base font-bold flex items-center gap-2"><Calendar className="h-4 w-4" />الفترة الزمنية للتقرير</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <div className="flex items-center gap-2 flex-wrap">
+              {[['today', 'اليوم'], ['yesterday', 'الأمس'], ['days7', 'آخر 7 أيام'], ['days30', 'آخر 30 يومًا'], ['month', 'هذا الشهر']].map(([k, lbl]) => (
+                <Button key={k} size="sm" variant={sumPresetActive(k) ? 'default' : 'outline'} onClick={() => setSumQuick(k)} data-testid={`sum-preset-${k}`}>{lbl}</Button>
+              ))}
+            </div>
+            <div className="flex items-end gap-2 flex-wrap bg-muted/30 rounded-lg p-2.5">
+              <div className="space-y-1"><Label className="text-xs">من تاريخ</Label><Input type="date" value={sumFromInput} onChange={e => setSumFromInput(e.target.value)} className="h-9 w-40" data-testid="sum-from-input" /></div>
+              <div className="space-y-1"><Label className="text-xs">إلى تاريخ</Label><Input type="date" value={sumToInput} onChange={e => setSumToInput(e.target.value)} className="h-9 w-40" data-testid="sum-to-input" /></div>
+              <Button size="sm" className="h-9" onClick={applySumCustom} data-testid="sum-apply-btn">تطبيق المدة</Button>
+              <span className="text-xs font-bold text-muted-foreground ms-auto" data-testid="sum-period-label">{summary?.period_label || `آخر ${summaryDays} يوم`}</span>
             </div>
           </CardContent>
         </Card>
 
-        {/* Overall Summary */}
-        {summary && (
+        {!summary ? (
+          <div className="text-center py-10 text-muted-foreground">… جارٍ تحميل التقرير</div>
+        ) : (
           <>
-            <Card>
-              <CardHeader>
-                <CardTitle className="flex items-center gap-2">
-                  <BarChart3 className="h-5 w-5" />
-                  {language === 'ar' ? 'ملخص إجمالي' : 'Résumé global'}
-                </CardTitle>
-                <CardDescription>
-                  {language === 'ar' ? `آخر ${summaryDays} يوم` : `Derniers ${summaryDays} jours`}
-                </CardDescription>
-              </CardHeader>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+              <Card><CardContent className="p-4 text-center" data-testid="sessions-sum-total">
+                <p className="text-xs text-muted-foreground">عدد الحصص في الفترة</p>
+                <p className="text-2xl font-black mt-1">{o.total_sessions || 0}</p>
+                <p className="text-[11px] text-muted-foreground mt-1">المغلقة {o.closed_count || 0} · المفتوحة {o.open_count || 0}</p>
+              </CardContent></Card>
+              <Card><CardContent className="p-4 text-center" data-testid="sessions-sum-sales">
+                <p className="text-xs text-muted-foreground">إجمالي المبيعات (مفتوحة + مغلقة)</p>
+                <p className="text-xl font-black text-emerald-700 mt-1">{money(o.total_sales)}</p>
+                <p className="text-[11px] text-muted-foreground mt-1">المغلقة وحدها: {money(o.closed_sales)}</p>
+              </CardContent></Card>
+              <Card><CardContent className="p-4 text-center">
+                <p className="text-xs text-muted-foreground">المقبوض نقدًا بالصندوق (للمغلقة)</p>
+                <p className="text-xl font-black text-blue-700 mt-1">{money(o.total_cash_sales)}</p>
+                <p className="text-[11px] text-muted-foreground mt-1">دين جديد: {money(o.total_credit_sales)}</p>
+              </CardContent></Card>
+              <Card className="border-primary/30"><CardContent className="p-4 text-center" data-testid="sessions-sum-counted-diff">
+                <p className="text-xs font-bold text-muted-foreground">فروق الصندوق للحصص المعدودة فقط</p>
+                <p className={`text-xl font-black mt-1 ${(o.counted_difference || 0) >= 0 ? 'text-emerald-700' : 'text-red-700'}`}>{(o.counted_difference || 0) > 0 ? '+' : ''}{money(o.counted_difference)}</p>
+                <p className="text-[10px] text-muted-foreground mt-1">تستثني الحصص المغلقة دون عدّ</p>
+              </CardContent></Card>
+            </div>
+
+            {(o.uncounted_count || 0) > 0 && (
+              <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 leading-relaxed" data-testid="sum-uncounted-note">
+                تنبيه مفهومية: <b>{o.uncounted_count} حصة</b> أُغلقت بينما خانة «المبلغ الفعلي المعدود» سُجّلت فيها بـ <b>0 دج</b> رغم وجود مبيعات/نقد متوقع.
+                لذلك أظهرناها كـ«أُغلقت دون عدّ (0)» ولم نحسب فرقها كعجز حقيقي. عند الغلق من شاشة POS أو من هنا يُقترح الآن المبلغ المتوقع تلقائيًا — عدّ الصندوق وأدخل الرقم الحقيقي.
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+              <Card><CardContent className="p-3 text-center"><p className="text-xs text-muted-foreground">مصاريف التشغيل (غير أجور العمال)</p><p className="font-black text-base mt-1">{money(o.total_operating_expenses)} دج</p></CardContent></Card>
+              <Card><CardContent className="p-3 text-center"><p className="text-xs text-muted-foreground">سحوبات ورواتب العمال النقدية</p><p className="font-black text-base mt-1 text-orange-700">{money(o.total_worker_cash_expenses)} دج</p></CardContent></Card>
+              <Card><CardContent className="p-3 text-center"><p className="text-xs text-muted-foreground">المشتريات المدفوعة (للمخزون)</p><p className="font-black text-base mt-1">{money(o.total_purchases_paid)} دج</p></CardContent></Card>
+              <Card><CardContent className="p-3 text-center"><p className="text-xs text-muted-foreground">الربح التشغيلي التقريبي (للمغلقة)</p><p className={`font-black text-base mt-1 ${(o.total_operating_profit || 0) >= 0 ? 'text-emerald-700' : 'text-red-600'}`}>{money(o.total_operating_profit)} دج</p></CardContent></Card>
+            </div>
+
+            {/* Per-session table */}
+            <Card data-testid="sessions-period-card">
+              <CardHeader><CardTitle className="flex items-center gap-2 text-base"><History className="h-5 w-5" />تفاصيل كل حصة في الفترة ({summary.sessions?.length || 0})</CardTitle></CardHeader>
               <CardContent>
-                <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
-                  <div className="p-4 bg-muted/50 rounded-xl text-center">
-                    <p className="text-sm text-muted-foreground">{language === 'ar' ? 'عدد الحصص' : 'Nb sessions'}</p>
-                    <p className="text-3xl font-bold">{summary.overall.total_sessions}</p>
+                {!summary.sessions?.length ? (
+                  <p className="text-center text-muted-foreground py-6 text-sm">لا توجد حصص في هذه الفترة</p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <Table>
+                      <TableHeader><TableRow className="text-xs">
+                        <TableHead>الكود</TableHead><TableHead>الموظف</TableHead><TableHead>الفتح → الإغلاق</TableHead><TableHead>المبيعات</TableHead>
+                        <TableHead>المتوقع بالصندوق</TableHead><TableHead>العدّ الفعلي</TableHead><TableHead>الفرق / الحالة</TableHead><TableHead></TableHead>
+                      </TableRow></TableHeader>
+                      <TableBody>
+                        {summary.sessions.map(r => (
+                          <TableRow key={r.id} data-testid={`sum-row-${r.id}`} className="text-xs">
+                            <TableCell className="font-mono font-bold" dir="ltr">{r.code || '—'}</TableCell>
+                            <TableCell className="whitespace-nowrap font-medium">{r.user_name}</TableCell>
+                            <TableCell className="whitespace-nowrap text-[11px]" dir="ltr">{formatDate(r.opened_at)} → {r.closed_at ? formatTime(r.closed_at) : 'الآن'}</TableCell>
+                            <TableCell className="font-bold text-emerald-700">{money(r.total_sales)}</TableCell>
+                            <TableCell>{money(r.expected_cash)}</TableCell>
+                            <TableCell>{r.closing_cash != null ? money(r.closing_cash) : '—'}</TableCell>
+                            <TableCell>
+                              {r.status !== 'closed'
+                                ? <Badge variant="outline" className="bg-emerald-50 text-emerald-700">مفتوحة</Badge>
+                                : r.uncounted_close
+                                  ? <Badge variant="outline" className="bg-amber-50 text-amber-800 border-amber-300">أُغلقت دون عدّ</Badge>
+                                  : <Badge className={Math.abs(r.difference || 0) < 0.5 ? 'bg-emerald-100 text-emerald-800' : (r.difference || 0) > 0 ? 'bg-blue-100 text-blue-800' : 'bg-red-100 text-red-800'}>{(r.difference || 0) > 0 ? '+' : ''}{money(r.difference)}</Badge>}
+                            </TableCell>
+                            <TableCell><Button size="sm" variant="outline" className="h-8 text-xs" onClick={() => viewSessionDetails({ id: r.id })} data-testid={`summary-details-${r.id}`}>تفاصيل</Button></TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
                   </div>
-                  <div className="p-4 bg-emerald-50 rounded-xl text-center">
-                    <p className="text-sm text-muted-foreground">{language === 'ar' ? 'إجمالي المبيعات' : 'Total ventes'}</p>
-                    <p className="text-2xl font-bold text-emerald-600">{summary.overall.total_sales.toFixed(2)}</p>
-                    <p className="text-xs text-muted-foreground">{t.currency}</p>
-                  </div>
-                  <div className="p-4 bg-blue-50 rounded-xl text-center">
-                    <p className="text-sm text-muted-foreground">{language === 'ar' ? 'المبيعات النقدية' : 'Ventes espèces'}</p>
-                    <p className="text-2xl font-bold text-blue-600">{summary.overall.total_cash_sales.toFixed(2)}</p>
-                    <p className="text-xs text-muted-foreground">{t.currency}</p>
-                  </div>
-                  <div className="p-4 bg-amber-50 rounded-xl text-center">
-                    <p className="text-sm text-muted-foreground">{language === 'ar' ? 'البيع بالدين' : 'Ventes crédit'}</p>
-                    <p className="text-2xl font-bold text-amber-600">{summary.overall.total_credit_sales.toFixed(2)}</p>
-                    <p className="text-xs text-muted-foreground">{t.currency}</p>
-                  </div>
-                  <div className={`p-4 rounded-xl text-center ${summary.overall.total_difference >= 0 ? 'bg-emerald-50' : 'bg-red-50'}`}>
-                    <p className="text-sm text-muted-foreground">{language === 'ar' ? 'إجمالي الفرق' : 'Différence totale'}</p>
-                    <p className={`text-2xl font-bold ${summary.overall.total_difference >= 0 ? 'text-emerald-600' : 'text-red-600'}`}>
-                      {summary.overall.total_difference > 0 ? '+' : ''}{summary.overall.total_difference.toFixed(2)}
-                    </p>
-                    <p className="text-xs text-muted-foreground">{t.currency}</p>
-                  </div>
-                </div>
+                )}
               </CardContent>
             </Card>
 
             {/* Per Employee Summary */}
             <Card>
-              <CardHeader>
-                <CardTitle className="flex items-center gap-2">
-                  <Users className="h-5 w-5" />
-                  {language === 'ar' ? 'تقرير كل موظف' : 'Rapport par employé'}
-                </CardTitle>
-              </CardHeader>
+              <CardHeader><CardTitle className="flex items-center gap-2 text-base"><Users className="h-5 w-5" />مجموع كل موظف في الفترة</CardTitle></CardHeader>
               <CardContent>
                 {summary.by_user.length === 0 ? (
-                  <div className="text-center py-8 text-muted-foreground">
-                    <Users className="h-12 w-12 mx-auto mb-4 opacity-50" />
-                    <p>{language === 'ar' ? 'لا توجد بيانات' : 'Aucune donnée'}</p>
-                  </div>
+                  <div className="text-center py-6 text-muted-foreground text-sm">لا توجد بيانات</div>
                 ) : (
-                  <Table>
-                    <TableHeader>
-                      <TableRow>
-                        <TableHead>{language === 'ar' ? 'الموظف' : 'Employé'}</TableHead>
-                        <TableHead>{language === 'ar' ? 'عدد الحصص' : 'Nb sessions'}</TableHead>
-                        <TableHead>{language === 'ar' ? 'المبيعات' : 'Ventes'}</TableHead>
-                        <TableHead>{language === 'ar' ? 'النقدية' : 'Espèces'}</TableHead>
-                        <TableHead>{language === 'ar' ? 'الدين' : 'Crédit'}</TableHead>
-                        <TableHead>{language === 'ar' ? 'الفرق' : 'Différence'}</TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {summary.by_user.map(userStat => (
-                        <TableRow key={userStat.user_id}>
-                          <TableCell>
-                            <div className="flex items-center gap-2">
-                              <div className="h-8 w-8 rounded-full bg-primary/10 flex items-center justify-center">
-                                <User className="h-4 w-4 text-primary" />
-                              </div>
-                              <span className="font-medium">{userStat.user_name}</span>
-                            </div>
-                          </TableCell>
-                          <TableCell>{userStat.sessions_count}</TableCell>
-                          <TableCell className="text-emerald-600 font-semibold">
-                            {userStat.total_sales.toFixed(2)} {t.currency}
-                          </TableCell>
-                          <TableCell>{userStat.cash_sales.toFixed(2)} {t.currency}</TableCell>
-                          <TableCell>{userStat.credit_sales.toFixed(2)} {t.currency}</TableCell>
-                          <TableCell>
-                            <Badge className={userStat.total_difference >= 0 ? 'bg-emerald-100 text-emerald-700' : 'bg-red-100 text-red-700'}>
-                              {userStat.total_difference > 0 ? '+' : ''}{userStat.total_difference.toFixed(2)}
-                            </Badge>
-                          </TableCell>
-                        </TableRow>
-                      ))}
-                    </TableBody>
-                  </Table>
+                  <div className="overflow-x-auto">
+                    <Table>
+                      <TableHeader><TableRow className="text-xs">
+                        <TableHead>الموظف</TableHead><TableHead>الحصص</TableHead><TableHead>المبيعات</TableHead><TableHead>النقدية</TableHead><TableHead>الدين</TableHead><TableHead>المصاريف الكلية</TableHead><TableHead>الفرق المعدود</TableHead>
+                      </TableRow></TableHeader>
+                      <TableBody>
+                        {summary.by_user.map(uStat => (
+                          <TableRow key={uStat.user_id} className="text-xs">
+                            <TableCell className="font-medium">{uStat.user_name}</TableCell>
+                            <TableCell>{uStat.sessions_count}{uStat.open_count ? ` (${uStat.open_count} مفتوحة)` : ''}</TableCell>
+                            <TableCell className="text-emerald-600 font-semibold">{money(uStat.total_sales)}</TableCell>
+                            <TableCell>{money(uStat.cash_sales)}</TableCell>
+                            <TableCell>{money(uStat.credit_sales)}</TableCell>
+                            <TableCell>{money(uStat.expenses_total)}</TableCell>
+                            <TableCell className="font-bold">{uStat.counted_difference > 0 ? '+' : ''}{money(uStat.counted_difference)}</TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
                 )}
               </CardContent>
             </Card>
@@ -921,112 +1056,236 @@ export default function DailySessionsPage() {
   }
 
   function renderDetailsDialog() {
+    const sess = sessionFull?.session || selectedSession || {};
+    const S = sessionFull?.summary || null;
+    const b = S?.bridge || {};
+    const cur = t.currency;
+    const methodKeys = Array.from(new Set((sessionFull?.sales || []).map(sl => String(sl.payment_method || sl.payment_type || 'cash'))));
+    const shownInvoices = filteredDetSales;
     return (
       <Dialog open={showDetailsDialog} onOpenChange={setShowDetailsDialog}>
-        <DialogContent className="max-w-4xl max-h-[90vh] overflow-y-auto" dir="rtl">
+        <DialogContent className="max-w-5xl max-h-[92vh] overflow-y-auto" dir="rtl" data-testid="session-details-dialog">
           <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <FileText className="h-5 w-5" />
-              {language === 'ar' ? 'تفاصيل الحصة' : 'Détails de la session'}
+            <DialogTitle className="flex items-center justify-between flex-wrap gap-2">
+              <span className="flex items-center gap-2">
+                <FileText className="h-5 w-5 text-primary" />
+                {language === 'ar' ? 'تفاصيل الحصة' : 'Détails de la session'}
+                {sess.code && <span className="font-mono text-sm bg-primary/10 text-primary px-2 py-0.5 rounded" data-testid="det-code">{sess.code}</span>}
+              </span>
+              <div className="flex items-center gap-2">
+                <Button size="sm" variant="outline" onClick={printSessionStatement} disabled={!S} data-testid="session-print-btn"><Printer className="h-4 w-4 ml-1" />طباعة الكشف</Button>
+                <Button size="sm" variant="outline" onClick={exportSessionCsv} disabled={!sessionFull} data-testid="session-csv-btn"><Download className="h-4 w-4 ml-1" />CSV</Button>
+              </div>
             </DialogTitle>
           </DialogHeader>
-          {selectedSession && (
-            <div className="space-y-4 mt-4">
-              {/* Employee Name */}
-              {(selectedSession.user_name || selectedSession.created_by) && (
-                <div className="flex items-center gap-3 p-3 bg-primary/5 rounded-lg">
-                  <div className="h-10 w-10 rounded-full bg-primary/10 flex items-center justify-center">
-                    <User className="h-5 w-5 text-primary" />
-                  </div>
-                  <div>
-                    <p className="text-sm text-muted-foreground">{language === 'ar' ? 'الموظف' : 'Employé'}</p>
-                    <p className="font-semibold">{selectedSession.user_name || selectedSession.created_by}</p>
-                  </div>
-                </div>
-              )}
 
-              <div className="grid grid-cols-2 gap-4">
-                <div className="p-3 bg-muted/50 rounded-lg">
-                  <p className="text-sm text-muted-foreground">{language === 'ar' ? 'وقت الافتتاح' : 'Ouverture'}</p>
-                  <p className="font-semibold">{formatDate(selectedSession.opened_at)}</p>
+          {sessionFullLoading && !S ? (
+            <div className="py-14 text-center text-muted-foreground">جارٍ تحميل بيانات الحصة وفواتيرها وحركات الصندوق…</div>
+          ) : sess && (
+            <div className="space-y-4 mt-2" data-testid="session-details-content">
+              {/* Identity & timing */}
+              <div className="rounded-xl border p-3 bg-muted/30 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="flex items-center gap-2">
+                  <User className="h-4 w-4 text-primary" />
+                  <span className="font-bold text-sm">{sess.user_name || sess.created_by || '—'}</span>
+                  <Badge className={sess.status === 'open' ? 'bg-emerald-600 text-white' : 'bg-gray-200 text-gray-800'}>{sess.status === 'open' ? 'مفتوحة الآن' : 'مغلقة'}</Badge>
                 </div>
-                <div className="p-3 bg-muted/50 rounded-lg">
-                  <p className="text-sm text-muted-foreground">{language === 'ar' ? 'وقت الإغلاق' : 'Fermeture'}</p>
-                  <p className="font-semibold">{selectedSession.closed_at ? formatDate(selectedSession.closed_at) : '-'}</p>
+                <div className="flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground">
+                  <span>الفتح: <b className="text-foreground" dir="ltr">{formatDate(sess.opened_at)}</b></span>
+                  <span>الإغلاق: <b className="text-foreground" dir="ltr">{sess.closed_at ? formatDate(sess.closed_at) : '—'}</b></span>
+                  <span>المدة: <b className="text-foreground">{S ? humanDuration(S.duration_minutes) : '—'}</b></span>
                 </div>
               </div>
-              
-              <div className="space-y-2 p-4 bg-muted/30 rounded-lg">
-                <div className="flex justify-between">
-                  <span>{language === 'ar' ? 'رصيد الافتتاح' : 'Ouverture'}</span>
-                  <span className="font-semibold">{selectedSession.opening_cash?.toFixed(2)} {t.currency}</span>
+
+              {S && (
+                <>
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                    {/* Cash reconciliation */}
+                    <div className="rounded-xl border-2 border-primary/25 p-4 space-y-2 bg-primary/[0.03]" data-testid="session-cash-bridge">
+                      <p className="font-black text-sm text-primary mb-2 flex items-center gap-1.5"><Banknote className="h-4 w-4" />حركة الصندوق النقدية (كيف نحسب المتوقع؟)</p>
+                      <div className="flex justify-between text-xs"><span>رصيد الافتتاح</span><b>{money(b.opening_cash)} {cur}</b></div>
+                      <div className="flex justify-between text-xs text-emerald-700"><span>+ مقبوضات المبيعات النقدية بالصندوق</span><b>{money(b.cash_sales_in)}</b></div>
+                      <div className="flex justify-between text-xs text-red-600"><span>− مرتجعات وحذف فواتير رُدّت للزبائن</span><b>{money(b.sale_refunds_out)}</b></div>
+                      <div className="flex justify-between text-xs text-red-600">
+                        <span>− مصاريف وسلف خرجت من الصندوق</span><b>{money(b.cash_expenses_out)}</b>
+                      </div>
+                      {S.worker_cash_expenses > 0 && <div className="text-[10px] text-muted-foreground pr-4">من المصاريف الكلية — سحوبات/أجور العمال (نقدًا وغير نقدي): {money(S.worker_cash_expenses)} دج</div>}
+                      <div className="flex justify-between text-xs text-red-600"><span>− مشتريات صافية مدفوعة من الصندوق</span><b>{money(b.cash_purchases_net_out)}</b></div>
+                      <div className="flex justify-between text-xs text-emerald-700"><span>+ تحصيلات ديون نقدية (صافي)</span><b>{money(b.debt_collections_net_in)}</b></div>
+                      {Math.abs(b.other_net || 0) > 0.01 && <div className="flex justify-between text-xs"><span>± تحويلات أو حركات صندوق أخرى</span><b>{money(b.other_net)}</b></div>}
+                      <div className="flex justify-between items-center border-t pt-2 mt-1 bg-white/70 rounded-lg px-2 py-1.5 font-black text-base">
+                        <span>المتوقع الفعلي في الصندوق</span>
+                        <span className="text-primary" data-testid="session-expected-cash">{money(S.expected_cash)} {cur}</span>
+                      </div>
+                      {S.status === 'closed' ? (
+                        <>
+                          <div className="flex justify-between text-sm"><span>المبلغ المعدود عند الإغلاق</span><b>{S.closing_cash != null ? money(S.closing_cash) : '—'} {cur}</b></div>
+                          {S.uncounted_close ? (
+                            <div className="rounded-lg bg-amber-50 border border-amber-200 p-2 text-xs text-amber-900" data-testid="session-uncounted-badge">
+                              أُغلقت هذه الحصة بإدخال <b>0 دج</b> كمبلغ معدود — لذلك لا نعتبر الفرق عجزًا حقيقيًا. الفرق الحسابي الخام: {money(S.difference)} دج.
+                            </div>
+                          ) : (
+                            <div className="flex justify-between items-center text-sm">
+                              <span>الفرق (المعدود − المتوقع)</span>
+                              <Badge className={Math.abs(S.difference || 0) < 0.5 ? 'bg-emerald-100 text-emerald-800' : (S.difference || 0) > 0 ? 'bg-blue-100 text-blue-800' : 'bg-red-100 text-red-800'} data-testid="session-difference-badge">
+                                {(S.difference || 0) > 0 ? '+' : ''}{money(S.difference)} دج
+                              </Badge>
+                            </div>
+                          )}
+                          {S.cash_transferred_to_safe > 0 && <div className="flex justify-between text-xs text-muted-foreground"><span>المحوّل إلى الخزنة عند الغلق</span><b>{money(S.cash_transferred_to_safe)} {cur}</b></div>}
+                        </>
+                      ) : (
+                        <p className="text-[11px] text-emerald-700 font-semibold">حصة مفتوحة — هذه الأرقام تُحسب حيًّا حسب الفواتير والمصاريف وحركات الصندوق منذ وقت الفتح حتى الآن.</p>
+                      )}
+                    </div>
+
+                    {/* Sales & profit summary */}
+                    <div className="space-y-3">
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div className="rounded-xl bg-emerald-50 p-3 text-center">
+                          <p className="text-xs text-muted-foreground">إجمالي المبيعات ({S.sales_count} فاتورة)</p>
+                          <p className="font-black text-lg text-emerald-700 mt-1" data-testid="session-total-sales">{money(S.total_sales)}</p>
+                        </div>
+                        <div className="rounded-xl bg-blue-50 p-3 text-center">
+                          <p className="text-xs text-muted-foreground">إجمالي المدفوع من الزبائن</p>
+                          <p className="font-black text-lg text-blue-700 mt-1">{money(S.paid_total)}</p>
+                        </div>
+                        <div className="rounded-xl bg-amber-50 p-3 text-center">
+                          <p className="text-xs text-muted-foreground">الدين المتبقي على الزبائن</p>
+                          <p className="font-black text-lg text-amber-700 mt-1">{money(S.credit_total)}</p>
+                        </div>
+                        <div className="rounded-xl bg-primary/10 p-3 text-center">
+                          <p className="text-xs text-muted-foreground">الربح التشغيلي التقريبي</p>
+                          <p className={`font-black text-lg mt-1 ${S.operating_profit >= 0 ? 'text-primary' : 'text-red-600'}`} data-testid="session-profit-approx">{money(S.operating_profit)}</p>
+                        </div>
+                      </div>
+                      <p className="text-[11px] text-muted-foreground leading-relaxed">
+                        الربح التشغيلي التقريبي = المبيعات − تكلفة البضاعة المقدّرة ({money(S.cogs)}) − مصاريف التشغيل غير العمالية ({money(S.operating_expenses)}).
+                        لا تُطرح سحوبات/سلف العمال ولا مشتريات المخزون مرتين.
+                      </p>
+                      {S.cancelled_count > 0 && (
+                        <div className="text-xs text-red-700 bg-red-50 rounded-lg p-2">فواتير ملغاة/مرتجعة خلال النافذة: <b>{S.cancelled_count}</b> بقيمة <b>{money(S.cancelled_total)} دج</b> (مستثناة من المبيعات الفعلية).</div>
+                      )}
+                      {S.top_products?.length > 0 && (
+                        <div className="rounded-xl border p-2.5">
+                          <p className="text-xs font-bold mb-1.5 flex items-center gap-1"><Layers className="h-3.5 w-3.5" />أعلى الأصناف مبيعًا في الحصة</p>
+                          <div className="space-y-1 text-xs">
+                            {S.top_products.slice(0, 5).map(tp => (
+                              <div key={tp.product_id || tp.name} className="flex justify-between"><span className="truncate">{tp.name} <span className="text-muted-foreground">×{tp.qty}</span></span><b>{money(tp.total)}</b></div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Payment methods & families */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="rounded-xl border p-3 space-y-1.5">
+                      <p className="font-bold text-xs mb-1">المبيعات حسب طريقة الدفع</p>
+                      {S.payment_methods.length === 0 ? <p className="text-xs text-muted-foreground">—</p> : S.payment_methods.map(pm => (
+                        <div key={pm.key} className="flex justify-between text-xs border-b last:border-0 py-1">
+                          <span>{pmLabel(pm.key)} <span className="text-muted-foreground">({pm.count})</span></span>
+                          <span>إجمالي {money(pm.total)} · محصّل {money(pm.paid)}</span>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="rounded-xl border p-3 space-y-1.5">
+                      <p className="font-bold text-xs mb-1">المبيعات حسب العائلة</p>
+                      {S.by_family.length === 0 ? <p className="text-xs text-muted-foreground">—</p> : S.by_family.slice(0, 8).map(fm => (
+                        <div key={fm.family} className="flex justify-between text-xs border-b last:border-0 py-1">
+                          <span>{fm.family} <span className="text-muted-foreground">({fm.qty})</span></span><b>{money(fm.total)}</b>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Expenses & Purchases lists */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="rounded-xl border p-3">
+                      <p className="font-bold text-xs mb-2">مصاريف مسجّلة خلال الحصة ({sessionFull?.expenses?.length || 0})</p>
+                      <div className="max-h-40 overflow-y-auto space-y-1 text-xs">
+                        {(sessionFull?.expenses || []).length === 0 && <p className="text-muted-foreground">لا مصاريف في هذه الحصة</p>}
+                        {(sessionFull?.expenses || []).map(ex => (
+                          <div key={ex.id} className="flex justify-between gap-2 border-b last:border-0 py-1">
+                            <span className="truncate">{ex.title || ex.category} <span className="text-muted-foreground text-[10px]">({ex.category})</span></span>
+                            <b className="text-red-600 shrink-0">{money(ex.amount)}</b>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="rounded-xl border p-3">
+                      <p className="font-bold text-xs mb-2">مشتريات مسجّلة خلال الحصة ({sessionFull?.purchases?.length || 0})</p>
+                      <div className="max-h-40 overflow-y-auto space-y-1 text-xs">
+                        {(sessionFull?.purchases || []).length === 0 && <p className="text-muted-foreground">لا مشتريات في هذه الحصة</p>}
+                        {(sessionFull?.purchases || []).map(pr => (
+                          <div key={pr.id} className="flex justify-between gap-2 border-b last:border-0 py-1">
+                            <span className="truncate">{pr.supplier_name || pr.code || 'مورد'}</span>
+                            <span className="shrink-0">إجمالي <b>{money(pr.total)}</b> · مدفوع <b className="text-emerald-700">{money(pr.paid_amount)}</b></span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* Invoices table */}
+              <div className="rounded-lg border p-3 space-y-2" data-testid="session-invoices-box">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <p className="font-bold text-sm">فواتير الحصة المرتبطة ({sessionFull?.sales?.length || 0})</p>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <Input value={detQuery} onChange={e => setDetQuery(e.target.value)} placeholder="بحث برقم الفاتورة أو الزبون أو المنتج…" className="h-8 text-xs w-56" data-testid="det-search" />
+                    <select value={detPmFilter} onChange={e => setDetPmFilter(e.target.value)} className="h-8 rounded-md border bg-background px-2 text-xs" data-testid="det-pm-filter">
+                      <option value="all">كل طرق الدفع</option>
+                      {methodKeys.map(k => <option key={k} value={k}>{pmLabel(k)}</option>)}
+                    </select>
+                  </div>
                 </div>
-                <div className="flex justify-between text-emerald-600">
-                  <span>{language === 'ar' ? 'إجمالي المبيعات' : 'Total ventes'}</span>
-                  <span className="font-semibold">{selectedSession.total_sales?.toFixed(2)} {t.currency}</span>
-                </div>
-                <div className="flex justify-between text-blue-600">
-                  <span>{language === 'ar' ? 'المبيعات النقدية' : 'Ventes espèces'}</span>
-                  <span className="font-semibold">{selectedSession.cash_sales?.toFixed(2)} {t.currency}</span>
-                </div>
-                <div className="flex justify-between text-amber-600">
-                  <span>{language === 'ar' ? 'البيع بالدين' : 'Ventes crédit'}</span>
-                  <span className="font-semibold">{selectedSession.credit_sales?.toFixed(2)} {t.currency}</span>
-                </div>
-                <div className="flex justify-between pt-2 border-t">
-                  <span>{language === 'ar' ? 'رصيد الإغلاق' : 'Fermeture'}</span>
-                  <span className="font-semibold">{selectedSession.closing_cash?.toFixed(2)} {t.currency}</span>
-                </div>
-                {selectedSession.status === 'closed' && (
-                  <div className="flex justify-between pt-2 border-t">
-                    <span>{language === 'ar' ? 'الفرق' : 'Différence'}</span>
-                    <Badge className={calculateSessionStats(selectedSession).difference >= 0 ? 'bg-emerald-100 text-emerald-700' : 'bg-red-100 text-red-700'}>
-                      {calculateSessionStats(selectedSession).difference > 0 ? '+' : ''}{calculateSessionStats(selectedSession).difference.toFixed(2)}
-                    </Badge>
+                {!sessionFull ? (
+                  <p className="text-xs text-muted-foreground py-4 text-center">جارٍ تحميل الفواتير…</p>
+                ) : (
+                  <div className="max-h-64 overflow-y-auto">
+                    <table className="w-full text-xs">
+                      <thead className="bg-muted/60 sticky top-0">
+                        <tr>
+                          <th className="p-2 text-right">الفاتورة</th><th className="p-2">الوقت</th><th className="p-2 text-right">الزبون</th>
+                          <th className="p-2">الدفع</th><th className="p-2">الإجمالي</th><th className="p-2">المدفوع</th><th className="p-2">المتبقي</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {shownInvoices.length === 0 && <tr><td colSpan={7} className="text-center text-muted-foreground py-4">لا فواتير مطابقة</td></tr>}
+                        {shownInvoices.map(sl => (
+                          <tr key={sl.id} className="border-t hover:bg-muted/20">
+                            <td className="p-2 font-mono" dir="ltr">{sl.invoice_number || sl.code || String(sl.id || '').slice(0, 8)}</td>
+                            <td className="p-2 text-center whitespace-nowrap" dir="ltr">{fmtClock(sl.created_at)}</td>
+                            <td className="p-2 text-right">{sl.customer_name || 'عميل نقدي'}</td>
+                            <td className="p-2 text-center">{pmLabel(sl.payment_method || sl.payment_type)}</td>
+                            <td className="p-2 text-center font-bold">{money(sl.total)}</td>
+                            <td className="p-2 text-center text-emerald-700">{money(sl.paid_amount)}</td>
+                            <td className="p-2 text-center text-red-600">{money(sl.remaining || 0)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   </div>
                 )}
               </div>
 
-              <div className="rounded-lg border p-3 space-y-2" data-testid="session-all-fields">
-                <p className="font-bold text-sm">{language === 'ar' ? 'جميع الحقول المخزّنة في الحصة' : 'Tous les champs'}</p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 text-xs max-h-72 overflow-y-auto">
-                  {Object.entries(selectedSession).map(([k, v]) => (
+              {sess.notes && <div className="p-3 bg-amber-50 rounded-lg text-xs"><b>ملاحظات الحصة:</b> {sess.notes}</div>}
+
+              {/* Raw stored fields — at bottom for reference */}
+              <details className="rounded-lg border p-3 text-xs" data-testid="session-all-fields">
+                <summary className="font-bold cursor-pointer text-muted-foreground">البيانات الخام المخزّنة في وثيقة الحصة (للتقنيين)</summary>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 max-h-48 overflow-y-auto mt-2">
+                  {Object.entries(sess).map(([k, v]) => (
                     <div key={k} className="flex justify-between gap-2 border-b py-1">
                       <span className="text-muted-foreground font-semibold break-all" dir="ltr">{k}</span>
                       <span className="font-semibold text-left break-all" dir="auto">{v == null ? '—' : (typeof v === 'object' ? JSON.stringify(v) : String(v))}</span>
                     </div>
                   ))}
                 </div>
-              </div>
-              {sessionFullLoading && <p className="text-sm text-muted-foreground">جارٍ تحميل الفواتير والمعطيات الإضافية…</p>}
-              {sessionFull?.computed && (
-                <div className="rounded-lg bg-emerald-50 border border-emerald-200 p-3 text-sm space-y-1" data-testid="session-computed-full">
-                  <div className="flex justify-between"><span>المتوقع في الصندوق</span><b>{Number(sessionFull.computed.expected_cash || 0).toFixed(2)}</b></div>
-                  <div className="flex justify-between"><span>عدد فواتير الفترة المرتبطة</span><b>{sessionFull.computed.related_sales_count}</b></div>
-                  <div className="flex justify-between"><span>مجموع فواتير الفترة المرتبطة</span><b>{Number(sessionFull.computed.related_sales_total || 0).toFixed(2)}</b></div>
-                </div>
-              )}
-              {!!sessionFull?.sales?.length && (
-                <div className="rounded-lg border p-3 space-y-2">
-                  <p className="font-bold text-sm">فواتير الحصة ({sessionFull.sales.length})</p>
-                  <div className="max-h-60 overflow-y-auto space-y-1 text-xs">
-                    {sessionFull.sales.map(sale => (
-                      <div key={sale.id} className="flex justify-between gap-2 border-b py-1">
-                        <span dir="ltr">{sale.invoice_number || sale.code || sale.id}</span>
-                        <span>{sale.customer_name || 'عميل نقدي'}</span>
-                        <b>{Number(sale.total || 0).toFixed(2)}</b>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {selectedSession.notes && (
-                <div className="p-3 bg-amber-50 rounded-lg">
-                  <p className="text-sm font-medium text-amber-700">{language === 'ar' ? 'ملاحظات' : 'Notes'}:</p>
-                  <p className="text-amber-600">{selectedSession.notes}</p>
-                </div>
-              )}
+              </details>
             </div>
           )}
         </DialogContent>
@@ -1101,6 +1360,16 @@ export default function DailySessionsPage() {
                 </div>
               </div>
               
+              {closingReport.bridge && (
+                <div className="p-3 bg-muted/30 rounded-lg text-xs space-y-1" data-testid="closing-bridge-box">
+                  <p className="font-bold">تفاصيل مصادر حركة الصندوق:</p>
+                  <div className="flex justify-between"><span>مقبوضات المبيعات النقدية</span><b>{money(closingReport.bridge.cash_sales_in)}</b></div>
+                  {closingReport.bridge.sale_refunds_out > 0 && <div className="flex justify-between text-red-600"><span>مرتجعات/حذف فواتير من الصندوق</span><b>−{money(closingReport.bridge.sale_refunds_out)}</b></div>}
+                  <div className="flex justify-between text-red-600"><span>مصاريف وسلف خرجت من الصندوق</span><b>−{money(closingReport.bridge.cash_expenses_out)}</b></div>
+                  <div className="flex justify-between text-red-600"><span>مشتريات مدفوعة من الصندوق</span><b>−{money(closingReport.bridge.cash_purchases_net_out)}</b></div>
+                </div>
+              )}
+
               {/* Difference */}
               <div className={`p-3 rounded-lg flex items-center justify-between ${
                 closingReport.cashDifference >= 0 

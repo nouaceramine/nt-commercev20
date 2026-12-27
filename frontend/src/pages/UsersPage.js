@@ -1,3 +1,6 @@
+import { Link } from 'react-router-dom';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/ui/tabs';
+import PermissionsTab from './settings/PermissionsTab';
 import { useState, useEffect } from 'react';
 import apiClient from '../lib/apiClient';
 import { useLanguage } from '../contexts/LanguageContext';
@@ -226,6 +229,26 @@ export default function UsersPage() {
           </Button>
         </div>
 
+        {/* p672: توضيح الفرق بين حساب الدخول وسجل العامل */}
+        <div className="rounded-xl border bg-muted/30 p-4 text-xs space-y-2" data-testid="users-clarify-banner">
+          <p className="font-black text-sm">هل هذه الشاشة مكررة مع «صلاحيات المستخدم» في الإعدادات و«إضافة عامل» في العمال؟</p>
+          <p className="leading-relaxed text-muted-foreground">
+            لا — هناك شيئان مختلفان: <b className="text-foreground">① حساب المستخدم</b> (بريد وكلمة مرور أو PIN لدخول النظام مع دور وصلاحيات — يُدار بالكامل هنا في التبويبين أدناه؛ تبويب «الصلاحيات التفصيلية» هو نفسه الموجود في الإعدادات)،
+            و<b className="text-foreground">② عامل المطعم</b> (سجل أجر وحضور وسلف فقط بلا كلمة مرور — يُدار في صفحة العمال).
+          </p>
+          <div className="flex items-center gap-3 flex-wrap pt-1">
+            <Link to="/costs?section=workers" className="font-bold text-emerald-700 underline" data-testid="users-to-workers-link">{language === 'ar' ? 'إدارة عمال المطعم والأجور' : 'Ouvriers & salaires'}</Link>
+            <span className="text-muted-foreground">|</span>
+            <Link to="/costs?section=workers&add=1" className="font-bold text-primary underline" data-testid="users-quick-add-worker">{language === 'ar' ? '+ إضافة عامل لكشف الرواتب (وليس حساب دخول)' : '+ Ouvrier paie'}</Link>
+          </div>
+        </div>
+
+        <Tabs defaultValue="accounts" className="space-y-4" data-testid="users-main-tabs">
+          <TabsList className="grid w-full max-w-md grid-cols-2">
+            <TabsTrigger value="accounts" data-testid="users-tab-accounts">{language === 'ar' ? 'حسابات الدخول والأدوار' : 'Comptes'}</TabsTrigger>
+            <TabsTrigger value="perms" data-testid="users-tab-perms">{language === 'ar' ? 'الصلاحيات التفصيلية' : 'Permissions détaillées'}</TabsTrigger>
+          </TabsList>
+          <TabsContent value="accounts" className="space-y-4 mt-4">
         {/* Users Table */}
         <Card>
           <CardHeader>
@@ -329,6 +352,11 @@ export default function UsersPage() {
             )}
           </CardContent>
         </Card>
+          </TabsContent>
+          <TabsContent value="perms" className="mt-4">
+            <PermissionsTab />
+          </TabsContent>
+        </Tabs>
 
         {/* Delete Confirmation Dialog */}
         <AlertDialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>

@@ -2,6 +2,7 @@
 // سلف، تسديد مستحقات، وأرصدة متحدثة تلقائيًا. أجور الحاضرين تُخصم من صافي
 // اليوم في لوحة العمليات اليومية (backend daily-ops).
 import { useState, useEffect, useCallback, useMemo } from 'react';
+import { Link } from 'react-router-dom';
 import apiClient from '../lib/apiClient';
 import { errText } from '../lib/errorText';
 import { useLanguage } from '../contexts/LanguageContext';
@@ -12,7 +13,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '../components/
 import {
   Users, Plus, RefreshCw, Wallet, CalendarDays, Banknote,
   Archive, NotebookText, TrendingUp, UserCheck, UserX, HandCoins,
-  QrCode, Pencil, Copy, RotateCcw
+  QrCode, Pencil, Copy, RotateCcw, Printer
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { toast } from 'sonner';
@@ -58,6 +59,15 @@ export default function WorkersPage({ embedded = false }) {
 
   // كشف حساب
   const [ledger, setLedger] = useState(null); // {worker, rows, fin}
+  const [ledgerFrom, setLedgerFrom] = useState('');
+  const [ledgerTo, setLedgerTo] = useState('');
+
+  // p672: فتح حوار الإضافة تلقائيًا عند القدوم برابط «إضافة عامل للرواتب»
+  useEffect(() => {
+    try {
+      if (new URLSearchParams(window.location.search).get('add') === '1') setAddOpen(true);
+    } catch (_e) {}
+  }, []);
 
   const fetchAll = useCallback(async () => {
     try {
@@ -181,20 +191,13 @@ export default function WorkersPage({ embedded = false }) {
     const { kind, worker } = moneyOpen;
     setBusy(true);
     try {
-      // 1) مصروف حقيقي من الصندوق — يدخل في اليومية وكشف الصندوق
-      const expRes = await apiClient.post('/expenses', {
-        title: `${kind === 'advance' ? (isAr ? 'سلفة' : 'Avance') : (isAr ? 'تسديد مستحقات' : 'Paiement dues')} — ${worker.name}`,
-        category: kind === 'advance' ? 'سلف عمال' : 'أجور عمال',
-        amount: amt,
-        payment_method: boxId || '',
-        notes: moneyNotes.trim(),
+      // p672: عملية ذرّية واحدة في الخادم — المصروف والصندوق ورصيد العامل معًا
+      await apiClient.post(`/restaurant/workers/${worker.id}/settle`, {
+        kind, amount: amt, payment_method: boxId || 'cash', notes: moneyNotes.trim(), date: attDate,
       });
-      const expenseId = expRes.data?.id || null;
-      // 2) تسجيل الحركة في ملف العامل
-      await apiClient.post(`/restaurant/workers/${worker.id}/${kind}`, {
-        amount: amt, expense_id: expenseId, notes: moneyNotes.trim(), date: attDate,
-      });
-      toast.success(kind === 'advance' ? (isAr ? 'سُجّلت السلفة' : 'Avance enregistree') : (isAr ? 'سُجّل التسديد' : 'Paiement enregistre'));
+      toast.success(kind === 'advance'
+        ? (isAr ? `سُجّلت السلفة وخُصمت من رصيد ${worker.name}` : 'Avance enregistrée')
+        : (isAr ? `سُجّل التسديد وخُصم من مستحقات ${worker.name}` : 'Paiement enregistré'));
       setMoneyOpen(null);
       fetchAll();
     } catch (e) { toast.error(errText(e)); }
@@ -212,10 +215,45 @@ export default function WorkersPage({ embedded = false }) {
 
   const openLedger = async (w) => {
     try {
+      setLedgerFrom(''); setLedgerTo('');
       const r = await apiClient.get(`/restaurant/workers/${w.id}/ledger`);
       setLedger(r.data);
     } catch (e) { toast.error(errText(e)); }
   };
+
+  const printLedger = () => {
+    if (!ledger) return;
+    const w = ledger.worker || {};
+    const rowsHtml = filteredLedgerRows.slice().reverse().map(r => {
+      const kindTxt = r.kind === 'attendance' ? (r.present ? 'حضور' : 'غياب') : r.sub_kind === 'staff_meal' ? 'وجبة / خصم' : r.kind === 'advance' ? 'سلفة' : 'تسديد مستحقات';
+      const dlt = r.delta != null ? r.delta : (r.kind === 'attendance' ? (r.present ? r.amount : 0) : -r.amount);
+      return `<tr><td>${r.date || ''}</td><td>${kindTxt}</td><td style="color:${dlt >= 0 ? '#047857' : '#dc2626'}">${dlt >= 0 ? '+' : ''}${fmt(dlt)}</td><td>${fmt(r.balance_after != null ? r.balance_after : 0)}</td><td>${(r.notes || '')}</td></tr>`;
+    }).join('');
+    const html = `<html dir="rtl"><head><meta charset="utf-8"><title>كشف استحقاق ${w.name || ''}</title>
+      <style>body{font-family:Arial,sans-serif;padding:20px;color:#111}h2{margin:0 0 8px}table{width:100%;border-collapse:collapse;margin-top:14px;font-size:13px}th,td{border:1px solid #ddd;padding:6px;text-align:center}th{background:#f3f4f6}.grid{display:flex;gap:10px;margin:12px 0}.box{flex:1;border:1px solid #ccc;padding:8px;border-radius:8px;text-align:center}</style></head><body>
+      <h2>كشف استحقاق عامل — ${w.name || ''} (${w.role || ''})</h2>
+      <p>الأجر اليومي المحتسب: ${fmt(w.effective_daily_wage || w.daily_wage || ledger.effective_daily_wage)} دج | أيام الحضور: ${ledger.present_days} | تاريخ الطباعة: ${new Date().toLocaleString('ar-DZ')}</p>
+      <div class="grid">
+        <div class="box">إجمالي الاستحقاق المكتسب<br><b>${fmt(ledger.wages_accrued)} دج</b></div>
+        <div class="box">إجمالي السلف<br><b>${fmt(ledger.advances_total)} دج</b></div>
+        <div class="box">إجمالي التسديدات<br><b>${fmt(ledger.payouts_total)} دج</b></div>
+        <div class="box" style="background:#ecfdf5">المتبقي المستحق له الآن<br><b>${fmt(ledger.balance)} دج</b></div>
+      </div>
+      <table><thead><tr><th>التاريخ</th><th>العملية</th><th>الحركة</th><th>الرصيد بعد الحركة</th><th>ملاحظة</th></tr></thead><tbody>${rowsHtml}</tbody></table>
+      <script>window.onload=()=>{window.print();}</script></body></html>`;
+    const win = window.open('', '_blank', 'width=850,height=900');
+    if (win) { win.document.open(); win.document.write(html); win.document.close(); }
+  };
+
+  const filteredLedgerRows = useMemo(() => {
+    if (!ledger?.rows) return [];
+    return ledger.rows.filter(r => {
+      const d = String(r.date || '').slice(0, 10);
+      if (ledgerFrom && d < ledgerFrom) return false;
+      if (ledgerTo && d > ledgerTo) return false;
+      return true;
+    });
+  }, [ledger, ledgerFrom, ledgerTo]);
 
   const kindLabel = (k) => k === 'attendance' ? (isAr ? 'حضور' : 'Presence') : k === 'advance' ? (isAr ? 'سلفة' : 'Avance') : (isAr ? 'تسديد' : 'Paiement');
 
@@ -241,10 +279,16 @@ export default function WorkersPage({ embedded = false }) {
       <div className="space-y-3" dir="rtl">
         {/* الترويسة */}
         <div className="flex items-center justify-between flex-wrap gap-2">
-          <h1 className="text-xl font-black flex items-center gap-2">
-            <Users className="h-5 w-5" />{isAr ? 'العمال والأجور اليومية' : 'Employes & salaires'}
-          </h1>
-          <div className="flex items-center gap-2">
+          <div>
+            <h1 className="text-xl font-black flex items-center gap-2">
+              <Users className="h-5 w-5" />{isAr ? 'العمال والأجور اليومية' : 'Employes & salaires'}
+            </h1>
+            <p className="text-xs text-muted-foreground mt-0.5">
+              {isAr ? 'هذه القائمة لحساب الحضور والأجور والمستحقات فقط — لإنشاء حساب دخول للتطبيق استخدم «إدارة المستخدمين».' : 'Suivi des salaires et présences uniquement.'}
+            </p>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <Link to="/users" className="text-xs font-bold text-primary underline px-2" data-testid="workers-to-users-link">{isAr ? 'حسابات دخول المستخدمين' : 'Utilisateurs'}</Link>
             <Input type="date" value={attDate} onChange={e => setAttDate(e.target.value)} className="h-10 w-40" data-testid="workers-date" />
             <Button variant="outline" size="sm" onClick={fetchAll} data-testid="workers-refresh"><RefreshCw className="h-4 w-4" /></Button>
             <Button onClick={() => setAddOpen(true)} className="gap-1" data-testid="workers-add-open">
@@ -272,93 +316,119 @@ export default function WorkersPage({ embedded = false }) {
           </div>
           <div className="rounded-xl border p-3 text-center" data-testid="workers-card-balance">
             <TrendingUp className="h-4 w-4 mx-auto text-red-500" />
-            <div className="text-[11px] text-muted-foreground mt-1">{isAr ? 'إجمالي المستحقات للعمال' : 'Total dues'}</div>
+            <div className="text-[11px] text-muted-foreground mt-1">{isAr ? 'إجمالي المتبقي المستحق للعمال الآن' : 'Total dues'}</div>
             <div className="text-lg font-black text-red-600">{fmt(totalBalance)} دج</div>
           </div>
         </div>
 
-        {/* جدول العمال */}
-        <div className="rounded-xl border overflow-hidden" data-testid="workers-table">
-          <div className="grid grid-cols-12 bg-muted/60 px-3 py-2 text-[11px] font-bold text-muted-foreground">
-            <div className="col-span-3">{isAr ? 'العامل' : 'Employe'}</div>
-            <div className="col-span-1 text-center">{isAr ? 'الأجرة' : 'Salaire'}</div>
-            <div className="col-span-2 text-center">{isAr ? 'حضور هذا التاريخ' : 'Presence'}</div>
-            <div className="col-span-1 text-center">{isAr ? 'أيام' : 'Jours'}</div>
-            <div className="col-span-1 text-center">{isAr ? 'متراكم' : 'Cumule'}</div>
-            <div className="col-span-1 text-center">{isAr ? 'سلف' : 'Avances'}</div>
-            <div className="col-span-1 text-center">{isAr ? 'الرصيد' : 'Solde'}</div>
-            <div className="col-span-2 text-center">{isAr ? 'إجراءات' : 'Actions'}</div>
-          </div>
-          {activeWorkers.length === 0 ? (
-            <p className="text-center text-muted-foreground py-8 text-sm" data-testid="workers-empty">
-              {isAr ? 'لا عمال بعد — اضغط «إضافة عامل» للبدء' : 'Aucun employe'}
-            </p>
-          ) : activeWorkers.map(w => (
-            <div key={w.id} className="grid grid-cols-12 items-center px-3 py-2 border-t text-sm" data-testid={`worker-row-${w.id}`}>
-              <div className="col-span-3 min-w-0">
-                <div className="font-bold truncate">{w.name}</div>
-                {w.role && <div className="text-[10px] text-muted-foreground truncate">{w.role}</div>}
-                {/* p666: الدوام + أيام العمل */}
-                <div className="text-[10px] text-muted-foreground truncate">
-                  {scheduleLabel(w) && <span dir="ltr">{scheduleLabel(w)}</span>}
-                  {Array.isArray(w.work_days) && w.work_days.length > 0 && (
-                    <span> · {w.work_days.map(d => DAY_AR[d]).join('، ')}</span>
-                  )}
-                </div>
-              </div>
-              <div className="col-span-1 text-center font-bold">
-                {fmt(w.daily_wage)}
-                {/* p666: أجر الفترة الأصلي تحت المعدل اليومي */}
-                {w.wage_period && w.wage_period !== 'daily' && (
-                  <div className="text-[9px] font-normal text-muted-foreground">{fmt(w.wage_amount ?? 0)} / {periodLabel(w.wage_period)}</div>
-                )}
-              </div>
-              <div className="col-span-2 text-center">
-                <button onClick={() => toggleAtt(w)} data-testid={`worker-att-${w.id}`}
-                  className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-xs font-bold border ${att[w.id] ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-background'}`}>
-                  {att[w.id] ? <UserCheck className="h-3.5 w-3.5" /> : <UserX className="h-3.5 w-3.5 text-muted-foreground" />}
-                  {att[w.id] ? (isAr ? 'حاضر' : 'Present') : (isAr ? 'غائب' : 'Absent')}
-                </button>
-              </div>
-              <div className="col-span-1 text-center">{w.present_days || 0}</div>
-              <div className="col-span-1 text-center">{fmt(w.wages_accrued || 0)}</div>
-              <div className="col-span-1 text-center text-orange-600 font-semibold">{fmt(w.advances_total || 0)}</div>
-              <div className={`col-span-1 text-center font-black ${(w.balance || 0) > 0 ? 'text-red-600' : 'text-emerald-600'}`}>{fmt(w.balance || 0)}</div>
-              <div className="col-span-2 flex items-center justify-center gap-1 flex-wrap">
-                <Button variant="outline" size="sm" className="h-8 px-2 text-xs" onClick={() => openMoney('advance', w)} data-testid={`worker-advance-${w.id}`}>
-                  <HandCoins className="h-3.5 w-3.5 ml-1" />{isAr ? 'سلفة' : 'Avance'}
-                </Button>
-                <Button variant="outline" size="sm" className="h-8 px-2 text-xs" disabled={(w.balance || 0) <= 0} onClick={() => openMoney('payout', w)} data-testid={`worker-payout-${w.id}`}>
-                  <Banknote className="h-3.5 w-3.5 ml-1" />{isAr ? 'تسديد' : 'Payer'}
-                </Button>
-                <Button variant="ghost" size="sm" className="h-8 px-2" onClick={() => openLedger(w)} data-testid={`worker-ledger-${w.id}`}>
-                  <NotebookText className="h-4 w-4" />
-                </Button>
-                {/* p666: تعديل + QR الرصيد */}
-                <Button variant="ghost" size="sm" className="h-8 px-2" onClick={() => openEdit(w)} data-testid={`worker-edit-${w.id}`}>
-                  <Pencil className="h-4 w-4" />
-                </Button>
-                <Button variant="ghost" size="sm" className="h-8 px-2" onClick={() => openQr(w)} data-testid={`worker-qr-${w.id}`}>
-                  <QrCode className="h-4 w-4" />
-                </Button>
-                <Button variant="ghost" size="sm" className="h-8 px-2 text-muted-foreground" onClick={() => archive(w)} data-testid={`worker-archive-${w.id}`}>
-                  <Archive className="h-4 w-4" />
-                </Button>
-              </div>
-            </div>
-          ))}
+        {/* شرح مبسّط لمعادلة الاستحقاق */}
+        <div className="rounded-xl border bg-primary/5 p-3 text-xs leading-relaxed space-y-1" data-testid="workers-formula-box">
+          <p className="font-black text-sm text-primary">{isAr ? 'كيف تعرف كم تدفع لكل عامل؟' : 'Comment calculer le dû ?'}</p>
+          <p>{isAr ? '① الاستحقاق المكتسب = عدد أيام الحضور المسجّلة × الأجر اليومي (للشهري: الراتب ÷ 30، وللأسبوعي: ÷ 6).' : ''}</p>
+          <p>{isAr ? '② إجمالي ما أخذه سابقًا = كل السلف + كل دفعات التسديد التي سُجّلت له.' : ''}</p>
+          <p className="font-bold">{isAr ? '③ المتبقي له الآن = الاستحقاق المكتسب − ما أخذه سابقًا. هذا هو المبلغ الذي تسلّمه اليوم. زر الحاضر/الغائب يخص التاريخ المختار أعلاه فقط.' : ''}</p>
+        </div>
+
+        {/* جدول العمال — أعمدة واضحة كاملة المعنى */}
+        <div className="rounded-xl border overflow-x-auto" data-testid="workers-table">
+          <table className="w-full text-sm min-w-[1020px] border-collapse">
+            <thead>
+              <tr className="bg-muted/60 text-xs font-bold text-muted-foreground">
+                <th className="p-3 text-right">{isAr ? 'العامل والدوام' : 'Employé'}</th>
+                <th className="p-3 text-center">{isAr ? 'الأجر اليومي' : 'Taux jour'}</th>
+                <th className="p-3 text-center">{isAr ? `حضور ${attDate}` : 'Présence'}</th>
+                <th className="p-3 text-center">{isAr ? 'أيام الحضور المسجّلة' : 'Jours présents'}</th>
+                <th className="p-3 text-center">{isAr ? 'إجمالي الاستحقاق المكتسب' : 'Gagné'}</th>
+                <th className="p-3 text-center">{isAr ? 'ما أخذه سابقًا (سلف + تسديد)' : 'Déjà reçu'}</th>
+                <th className="p-3 text-center bg-emerald-50 text-emerald-800">{isAr ? 'المتبقي له الآن (تسلّم له)' : 'Solde à payer'}</th>
+                <th className="p-3 text-center">{isAr ? 'إجراءات' : 'Actions'}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {activeWorkers.length === 0 ? (
+                <tr><td colSpan={8} className="text-center text-muted-foreground py-8 text-sm" data-testid="workers-empty">{isAr ? 'لا عمال بعد — اضغط «إضافة عامل» للبدء' : 'Aucun employe'}</td></tr>
+              ) : activeWorkers.map(w => {
+                const rate = w.effective_daily_wage != null ? w.effective_daily_wage : w.daily_wage;
+                const taken = w.paid_to_worker_total != null ? w.paid_to_worker_total : ((w.advances_total || 0) + (w.payouts_total || 0));
+                const bal = Number(w.balance || 0);
+                return (
+                  <tr key={w.id} className="border-t align-middle hover:bg-muted/20" data-testid={`worker-row-${w.id}`}>
+                    <td className="p-3">
+                      <div className="font-bold">{w.name}</div>
+                      {w.role && <div className="text-[11px] text-muted-foreground">{w.role}</div>}
+                      <div className="text-[10px] text-muted-foreground">
+                        {scheduleLabel(w) && <span dir="ltr">{scheduleLabel(w)}</span>}
+                        {Array.isArray(w.work_days) && w.work_days.length > 0 && <span> · {w.work_days.map(d => DAY_AR[d]).join('، ')}</span>}
+                      </div>
+                    </td>
+                    <td className="p-3 text-center font-bold">
+                      <div>{fmt(rate)} <span className="text-[10px] font-normal text-muted-foreground">دج</span></div>
+                      {w.wage_period && w.wage_period !== 'daily' && (
+                        <div className="text-[10px] font-normal text-muted-foreground">{fmt(w.wage_amount ?? 0)} {periodLabel(w.wage_period)}</div>
+                      )}
+                    </td>
+                    <td className="p-3 text-center">
+                      <button onClick={() => toggleAtt(w)} data-testid={`worker-att-${w.id}`}
+                        className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-full text-xs font-bold border ${att[w.id] ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-background'}`}>
+                        {att[w.id] ? <UserCheck className="h-3.5 w-3.5" /> : <UserX className="h-3.5 w-3.5 text-muted-foreground" />}
+                        {att[w.id] ? (isAr ? 'حاضر' : 'Présent') : (isAr ? 'غائب' : 'Absent')}
+                      </button>
+                    </td>
+                    <td className="p-3 text-center font-bold">{w.present_days || 0} <span className="text-[10px] font-normal text-muted-foreground">يوم</span></td>
+                    <td className="p-3 text-center font-semibold">{fmt(w.wages_accrued || 0)} <span className="text-[10px] font-normal text-muted-foreground">دج</span></td>
+                    <td className="p-3 text-center text-orange-700">
+                      <div className="font-semibold">{fmt(taken)}</div>
+                      <div className="text-[10px] text-muted-foreground">سلف {fmt(w.advances_total || 0)} · تسديد {fmt(w.payouts_total || 0)}</div>
+                      {Number(w.staff_meals_total || 0) > 0 && <div className="text-[10px] text-amber-700">منها وجبات/خصومات {fmt(w.staff_meals_total)}</div>}
+                    </td>
+                    <td className="p-3 text-center bg-emerald-50/40">
+                      <div className={`text-lg font-black ${bal > 0 ? 'text-emerald-700' : bal < 0 ? 'text-red-600' : 'text-muted-foreground'}`} data-testid={`worker-balance-${w.id}`}>
+                        {fmt(bal)} <span className="text-xs font-bold">دج</span>
+                      </div>
+                      {bal < 0 && <div className="text-[10px] text-red-500">{isAr ? 'أخذ سلفًا أكثر من استحقاقه' : 'Avance en excès'}</div>}
+                    </td>
+                    <td className="p-3">
+                      <div className="flex items-center justify-center gap-1 flex-wrap">
+                        <Button variant="default" size="sm" className="h-8 px-2.5 text-xs font-bold bg-emerald-600 hover:bg-emerald-700" onClick={() => openMoney('payout', w)} data-testid={`worker-payout-${w.id}`}>
+                          <Banknote className="h-3.5 w-3.5 ml-1" />{isAr ? 'تسديد' : 'Payer'}
+                        </Button>
+                        <Button variant="outline" size="sm" className="h-8 px-2 text-xs" onClick={() => openMoney('advance', w)} data-testid={`worker-advance-${w.id}`}>
+                          <HandCoins className="h-3.5 w-3.5 ml-1" />{isAr ? 'سلفة' : 'Avance'}
+                        </Button>
+                        <Button variant="ghost" size="sm" className="h-8 px-2" onClick={() => openLedger(w)} title={isAr ? 'كشف الاستحقاق المفصّل' : 'Détail'} data-testid={`worker-ledger-${w.id}`}>
+                          <NotebookText className="h-4 w-4" />
+                        </Button>
+                        <Button variant="ghost" size="sm" className="h-8 px-2" onClick={() => openEdit(w)} title={isAr ? 'تعديل العامل' : 'Modifier'} data-testid={`worker-edit-${w.id}`}>
+                          <Pencil className="h-4 w-4" />
+                        </Button>
+                        <Button variant="ghost" size="sm" className="h-8 px-2" onClick={() => openQr(w)} title={isAr ? 'رابط/QR رصيد العامل' : 'QR solde'} data-testid={`worker-qr-${w.id}`}>
+                          <QrCode className="h-4 w-4" />
+                        </Button>
+                        <Button variant="ghost" size="sm" className="h-8 px-2 text-muted-foreground" onClick={() => archive(w)} title={isAr ? 'أرشفة' : 'Archiver'} data-testid={`worker-archive-${w.id}`}>
+                          <Archive className="h-4 w-4" />
+                        </Button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
         </div>
         <p className="text-[11px] text-muted-foreground">
-          {isAr ? 'الرصيد = الأجور المتراكمة (أيام الحضور × الأجرة اليومية) − السلف − التسديدات. أجور حاضري التاريخ تُخصم تلقائيًا من صافي اليوم في لوحة «العمليات اليومية».' : 'Solde = salaires cumules - avances - paiements.'}
+          {isAr ? 'ملاحظة: الأجر المستحق يُحسب فقط للأيام التي سجّلت فيها حضور العامل (الحاضر). سجّل حضور العمال يوميًا حتى يكون «المتبقي له الآن» دقيقًا عند تقديم مستحقاتهم.' : ''}
         </p>
 
         {/* إضافة عامل */}
         <Dialog open={addOpen} onOpenChange={setAddOpen}>
           <DialogContent dir="rtl" data-testid="workers-add-dialog">
             <DialogHeader>
-              <DialogTitle className="flex items-center gap-2"><Plus className="h-4 w-4" />{isAr ? 'إضافة عامل' : 'Ajouter un employe'}</DialogTitle>
+              <DialogTitle className="flex items-center gap-2"><Plus className="h-4 w-4" />{isAr ? 'إضافة عامل (للأجور والحضور)' : 'Ajouter un employé'}</DialogTitle>
             </DialogHeader>
             <div className="space-y-3">
+              <p className="text-xs rounded-lg bg-muted/50 p-2.5 text-muted-foreground">
+                {isAr ? 'سيُضاف هذا العامل لكشف الحضور والأجور فقط ولا يحصل على كلمة مرور. لإنشاء حساب دخول له في التطبيق اضغط «حسابات دخول المستخدمين» بجانب الصفحة.' : ''}
+              </p>
               <Input placeholder={isAr ? 'اسم العامل' : 'Nom'} value={nwName} onChange={e => setNwName(e.target.value)} data-testid="workers-add-name" />
               {/* p666: الأجر + فترته */}
               <div className="grid grid-cols-2 gap-2">
@@ -500,14 +570,36 @@ export default function WorkersPage({ embedded = false }) {
               </DialogTitle>
             </DialogHeader>
             <div className="space-y-3">
-              {moneyOpen?.kind === 'payout' && (
-                <p className="text-xs text-muted-foreground">{isAr ? `الرصيد الحالي: ${fmt(moneyOpen?.worker?.balance || 0)} دج` : `Solde: ${fmt(moneyOpen?.worker?.balance || 0)}`}</p>
-              )}
-              <Input type="number" inputMode="decimal" min="0" placeholder={isAr ? 'المبلغ (دج)' : 'Montant'} value={moneyAmt}
-                onChange={e => setMoneyAmt(e.target.value)} className="text-lg font-bold" data-testid="workers-money-amount" />
+              {moneyOpen?.worker && (() => {
+                const curBal = Number(moneyOpen.worker.balance || 0);
+                const amtN = Number(moneyAmt) || 0;
+                const afterBal = curBal - amtN;
+                return (
+                  <div className="rounded-xl border p-3 bg-muted/30 space-y-1.5 text-xs" data-testid="workers-money-preview">
+                    <div className="flex justify-between"><span>المتبقي المستحق له حاليًا:</span><b>{fmt(curBal)} دج</b></div>
+                    <div className="flex justify-between text-orange-700"><span>{moneyOpen.kind === 'advance' ? 'المبلغ الذي سيأخذه الآن كسلفة:' : 'المبلغ الذي ستدفعه له الآن:'}</span><b>− {fmt(amtN)} دج</b></div>
+                    <div className="flex justify-between border-t pt-1.5 text-sm">
+                      <span>المتبقي له بعد العملية:</span>
+                      <b className={afterBal >= 0 ? 'text-emerald-700' : 'text-red-600'} data-testid="workers-money-after">{fmt(afterBal)} دج {afterBal < 0 ? (isAr ? '(دفعة مقدّمة زائدة)' : '') : ''}</b>
+                    </div>
+                    {moneyOpen.kind === 'payout' && moneyOpen.worker.wage_period === 'monthly' && (
+                      <p className="text-[11px] text-muted-foreground">{isAr ? `تذكير: هذا عامل أجره الشهري ${fmt(moneyOpen.worker.wage_amount || 0)} دج — تأكد من تسجيل حضور أيامه قبل اعتماد المبلغ.` : ''}</p>
+                    )}
+                  </div>
+                );
+              })()}
+              <div>
+                <label className="block text-xs font-bold mb-1">{moneyOpen?.kind === 'advance' ? (isAr ? 'مبلغ السلفة المسحوب الآن (دج)' : 'Montant avance') : (isAr ? 'المبلغ المدفوع للعامل الآن (دج)' : 'Montant payé')}</label>
+                <Input type="number" min="1" step="any" inputMode="decimal" autoFocus value={moneyAmt} onChange={e => setMoneyAmt(e.target.value)} placeholder="0" className="text-lg font-bold h-11" data-testid="workers-money-amount" />
+                {moneyOpen?.kind === 'payout' && moneyOpen?.worker && Number(moneyAmt) > 0 && Number(moneyAmt) !== Number(moneyOpen.worker.balance) && (
+                  <button type="button" className="text-[11px] text-emerald-700 underline mt-1" onClick={() => setMoneyAmt(String(moneyOpen.worker.balance))}>
+                    {isAr ? `تسديد كامل المستحق (${fmt(moneyOpen.worker.balance)} دج)` : 'Solde complet'}
+                  </button>
+                )}
+              </div>
               <Input placeholder={isAr ? 'ملاحظة (اختياري)' : 'Note'} value={moneyNotes} onChange={e => setMoneyNotes(e.target.value)} data-testid="workers-money-notes" />
               <p className="text-[11px] text-muted-foreground">
-                {isAr ? 'يُخصم المبلغ من الصندوق فورًا ويظهر في مصاريف اليوم.' : 'Le montant est deduit de la caisse.'}
+                {isAr ? 'يُسجّل كمصروف «سلف عمال / أجور عمال» من الصندوق، ويُخصم فورًا من «المتبقي له الآن» (لا يُحسب مرتين في الربح).' : ''}
               </p>
               <Button onClick={submitMoney} disabled={busy} className="w-full font-bold" data-testid="workers-money-submit">
                 {moneyOpen?.kind === 'advance' ? (isAr ? 'تسجيل السلفة' : 'Enregistrer') : (isAr ? 'تسجيل التسديد' : 'Enregistrer')}
@@ -518,39 +610,83 @@ export default function WorkersPage({ embedded = false }) {
 
         {/* كشف حساب العامل */}
         <Dialog open={!!ledger} onOpenChange={(o) => !o && setLedger(null)}>
-          <DialogContent dir="rtl" className="max-h-[85vh] overflow-y-auto" data-testid="workers-ledger-dialog">
+          <DialogContent dir="rtl" className="max-w-3xl max-h-[88vh] overflow-y-auto" data-testid="workers-ledger-dialog">
             <DialogHeader>
               <DialogTitle className="flex items-center gap-2">
                 <CalendarDays className="h-4 w-4" />{isAr ? `كشف حساب — ${ledger?.worker?.name || ''}` : `Releve — ${ledger?.worker?.name || ''}`}
               </DialogTitle>
             </DialogHeader>
             {ledger && (
-              <div className="space-y-3">
-                <div className="grid grid-cols-4 gap-2 text-center text-xs">
-                  <div className="rounded-lg border p-2"><div className="text-muted-foreground">{isAr ? 'أيام' : 'Jours'}</div><div className="font-black">{ledger.present_days}</div></div>
-                  <div className="rounded-lg border p-2"><div className="text-muted-foreground">{isAr ? 'متراكم' : 'Cumule'}</div><div className="font-black">{fmt(ledger.wages_accrued)}</div></div>
-                  <div className="rounded-lg border p-2"><div className="text-muted-foreground">{isAr ? 'سلف' : 'Avances'}</div><div className="font-black text-orange-600">{fmt(ledger.advances_total)}</div></div>
-                  <div className="rounded-lg border p-2"><div className="text-muted-foreground">{isAr ? 'الرصيد' : 'Solde'}</div><div className={`font-black ${ledger.balance > 0 ? 'text-red-600' : 'text-emerald-600'}`}>{fmt(ledger.balance)}</div></div>
+              <div className="space-y-3" data-testid="workers-ledger-content">
+                <div className="rounded-xl bg-muted/40 p-3 text-xs flex flex-wrap gap-x-4 gap-y-1 items-center justify-between">
+                  <span>الأجر اليومي المحتسب: <b>{fmt(ledger.worker?.effective_daily_wage ?? ledger.worker?.daily_wage ?? ledger.effective_daily_wage)} دج</b></span>
+                  <span>أيام الحضور المسجّلة: <b>{ledger.present_days} يوم</b></span>
+                  {ledger.worker?.wage_period && ledger.worker.wage_period !== 'daily' && (
+                    <span>الأجر {ledger.worker.wage_period === 'monthly' ? 'الشهري' : 'الأسبوعي'}: <b>{fmt(ledger.worker.wage_amount || 0)} دج</b></span>
+                  )}
                 </div>
-                <div className="space-y-1">
-                  {ledger.rows.length === 0 && <p className="text-center text-xs text-muted-foreground py-4">{isAr ? 'لا حركات بعد' : 'Aucune operation'}</p>}
-                  {ledger.rows.map((r, i) => (
-                    <div key={i} className="flex items-center justify-between border-b last:border-0 py-1.5 text-sm">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${r.kind === 'attendance' ? (r.present ? 'bg-emerald-100 text-emerald-700' : 'bg-muted text-muted-foreground') : r.kind === 'advance' ? 'bg-orange-100 text-orange-700' : 'bg-blue-100 text-blue-700'}`}>
-                          {r.kind === 'attendance' ? (r.present ? kindLabel('attendance') : (isAr ? 'غياب' : 'Absence')) : kindLabel(r.kind)}
-                        </span>
-                        <span className="text-xs text-muted-foreground" dir="ltr">
-                          {r.date}{r.time && <span className="opacity-70"> {fmtTime(r.time).slice(11)}</span>}
-                        </span>
-                        {r.by && <span className="text-[10px] text-muted-foreground">· {r.by}</span>}
-                        {r.notes && <span className="text-[10px] text-muted-foreground truncate">{r.notes}</span>}
-                      </div>
-                      <span className={`font-bold ${r.kind === 'attendance' ? 'text-emerald-600' : 'text-red-600'}`} dir="ltr">
-                        {r.kind === 'attendance' ? '+' : '-'}{fmt(r.amount)}
-                      </span>
-                    </div>
-                  ))}
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-center">
+                  <div className="rounded-xl border p-2.5">
+                    <div className="text-[11px] text-muted-foreground">① إجمالي الاستحقاق المكتسب</div>
+                    <div className="font-black text-base mt-1 text-emerald-700">{fmt(ledger.wages_accrued)} دج</div>
+                  </div>
+                  <div className="rounded-xl border p-2.5">
+                    <div className="text-[11px] text-muted-foreground">السلف المأخوذة</div>
+                    <div className="font-black text-base mt-1 text-orange-600">{fmt(ledger.advances_total)} دج</div>
+                  </div>
+                  <div className="rounded-xl border p-2.5">
+                    <div className="text-[11px] text-muted-foreground">تسديدات سابقة مدفوعة</div>
+                    <div className="font-black text-base mt-1 text-blue-700">{fmt(ledger.payouts_total)} دج</div>
+                  </div>
+                  <div className="rounded-xl border-2 border-emerald-500 bg-emerald-50 p-2.5">
+                    <div className="text-[11px] font-bold text-emerald-800">المتبقي المستحق له الآن</div>
+                    <div className="font-black text-lg mt-0.5 text-emerald-700" data-testid="workers-ledger-balance">{fmt(ledger.balance)} دج</div>
+                  </div>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  المعادلة: {fmt(ledger.wages_accrued)} (مكتسب) − {fmt(ledger.advances_total || 0)} (سلف) − {fmt(ledger.payouts_total || 0)} (تسديدات سابقة) = <b>{fmt(ledger.balance)} دج</b>
+                  {ledger.paid_to_worker_total != null && <span> · إجمالي ما استلمه نقدًا وسلفًا = {fmt(ledger.paid_to_worker_total)} دج</span>}
+                </p>
+                <div className="flex flex-wrap items-center gap-2 border-t pt-3">
+                  <span className="text-xs font-bold text-muted-foreground">فلترة الكشف:</span>
+                  <Input type="date" value={ledgerFrom} onChange={e => setLedgerFrom(e.target.value)} className="h-8 w-36 text-xs" data-testid="ledger-from" />
+                  <span className="text-xs">إلى</span>
+                  <Input type="date" value={ledgerTo} onChange={e => setLedgerTo(e.target.value)} className="h-8 w-36 text-xs" data-testid="ledger-to" />
+                  {(ledgerFrom || ledgerTo) && <Button variant="ghost" size="sm" className="h-8 text-xs" onClick={() => { setLedgerFrom(''); setLedgerTo(''); }}>الكل</Button>}
+                  <div className="ms-auto flex gap-2">
+                    <Button variant="outline" size="sm" onClick={printLedger} data-testid="workers-ledger-print"><Printer className="h-3.5 w-3.5 ml-1" />طباعة الكشف</Button>
+                    <Button size="sm" onClick={() => { const w = workers.find(x => x.id === ledger.worker?.id) || ledger.worker; setLedger(null); openMoney('payout', w); }} data-testid="workers-ledger-pay-now">تسديد المستحق الآن</Button>
+                  </div>
+                </div>
+                <div className="border rounded-xl overflow-x-auto max-h-72 overflow-y-auto">
+                  <table className="w-full text-xs">
+                    <thead className="bg-muted/60 sticky top-0">
+                      <tr>
+                        <th className="p-2 text-right">التاريخ / الوقت</th>
+                        <th className="p-2 text-right">العملية</th>
+                        <th className="p-2 text-center">الحركة</th>
+                        <th className="p-2 text-center">الرصيد بعد الحركة</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredLedgerRows.length === 0 && <tr><td colSpan={4} className="text-center text-muted-foreground py-4">{isAr ? 'لا حركات في هذه الفترة' : 'Aucune'}</td></tr>}
+                      {filteredLedgerRows.map((r, i) => {
+                        const lbl = r.kind === 'attendance' ? (r.present ? 'حضور (استحقاق)' : 'غياب') : r.sub_kind === 'staff_meal' ? 'وجبة / خصم' : r.kind === 'advance' ? 'سلفة' : 'تسديد مستحقات';
+                        const dlt = r.delta != null ? r.delta : (r.kind === 'attendance' ? (r.present ? r.amount : 0) : -r.amount);
+                        return (
+                          <tr key={i} className="border-t hover:bg-muted/20">
+                            <td className="p-2 whitespace-nowrap" dir="ltr">{r.date}{r.time ? ` ${fmtTime(r.time).slice(11)}` : ''}</td>
+                            <td className="p-2">
+                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${r.kind === 'attendance' ? (r.present ? 'bg-emerald-100 text-emerald-700' : 'bg-muted text-muted-foreground') : r.kind === 'advance' ? 'bg-orange-100 text-orange-700' : 'bg-blue-100 text-blue-700'}`}>{lbl}</span>
+                              {r.notes && <span className="text-muted-foreground mr-2">{r.notes}</span>}
+                            </td>
+                            <td className={`p-2 text-center font-bold ${dlt > 0 ? 'text-emerald-600' : dlt < 0 ? 'text-red-600' : 'text-muted-foreground'}`} dir="ltr">{dlt > 0 ? '+' : ''}{fmt(dlt)}</td>
+                            <td className="p-2 text-center font-semibold" dir="ltr">{r.balance_after != null ? fmt(r.balance_after) : '—'}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
               </div>
             )}

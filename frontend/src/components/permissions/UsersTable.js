@@ -25,7 +25,7 @@ export default function UsersTable({
             <CardDescription>{ar ? 'إدارة المستخدمين وصلاحياتهم' : 'Gérer les utilisateurs et leurs permissions'}</CardDescription>
           </div>
           <Button onClick={onAdd} className="gap-2" data-testid="add-user-btn">
-            <Plus className="h-4 w-4" />{ar ? 'إضافة عامل' : 'Ajouter'}
+            <Plus className="h-4 w-4" />{ar ? 'إضافة مستخدم (حساب دخول)' : 'Ajouter utilisateur'}
           </Button>
         </div>
       </CardHeader>

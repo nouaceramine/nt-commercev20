@@ -1,3 +1,4 @@
+import { Link } from 'react-router-dom';
 /**
  * PermissionsTab - User Permissions Management (Refactored)
  * Before: ~27K lines monolithic | After: ~70 lines composition
@@ -23,6 +24,7 @@ import EditUserDialog from '../../components/permissions/EditUserDialog';
 
 export default function PermissionsTab() {
   const { t, language } = useLanguage();
+  const ar = language === 'ar';
   const { user: currentUser } = useAuth();
   const {
     loading, users, setUsers: _setUsers,
@@ -77,6 +79,17 @@ export default function PermissionsTab() {
 
   return (
     <div className="space-y-6" data-testid="permissions-tab">
+      <div className="rounded-xl border bg-primary/5 p-3.5 text-xs space-y-2" data-testid="perms-clarify-box">
+        <p className="font-black text-sm text-primary">{ar ? 'الفرق بين المستخدم والعامل — من أين تضيف كل واحد؟' : 'Utilisateur vs ouvrier'}</p>
+        <p className="leading-relaxed">{ar
+          ? 'هذه القائمة تدير «مستخدمي النظام» (حسابات الدخول بالبريد وكلمة المرور وصلاحيات كل مستخدم). زر الإضافة هنا ينشئ حساب دخول وليس أجر عامل. أما عمال المطعم لحساب الأجور والحضور والسلف فيُضافون من صفحة العمال.'
+          : 'Gestion des comptes utilisateurs et leurs permissions.'}</p>
+        <div className="flex items-center gap-3 flex-wrap pt-1">
+          <Link to="/users" className="font-bold text-primary underline" data-testid="perms-to-users-link">{ar ? 'صفحة إدارة المستخدمين (الأدوار وPIN)' : 'Gestion des utilisateurs'}</Link>
+          <span className="text-muted-foreground">|</span>
+          <Link to="/costs?section=workers" className="font-bold text-emerald-700 underline" data-testid="perms-to-workers-link">{ar ? 'إضافة عامل للرواتب والحضور' : 'Ajouter un ouvrier (paie)'}</Link>
+        </div>
+      </div>
       <UsersTable
         users={users}
         currentUserId={currentUser?.id}

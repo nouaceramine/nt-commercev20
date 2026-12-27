@@ -941,6 +941,13 @@ export default function RestaurantPOSPage() {
     }
   }, [sessOpen, sess?.id]);  // eslint-disable-line react-hooks/exhaustive-deps
 
+  // p672: اقتراح مبلغ الصندوق المتوقع عند فتح حوار الغلق حتى لا تُغلق الحصة بـ0 دون قصد
+  useEffect(() => {
+    if (sessOpen && sess?.id && sessStats && sessStats.expected_cash != null) {
+      setSessCash(prev => (prev === '' ? String(Number(Number(sessStats.expected_cash).toFixed(2))) : prev));
+    }
+  }, [sessOpen, sess?.id, sessStats]);
+
   const openSession = async () => {
     const oc = Number(String(sessCash).replace(',', '.'));
     if (isNaN(oc) || oc < 0) { toast.error(isAr ? 'مبلغ غير صالح' : 'Montant invalide'); return; }
@@ -2222,6 +2229,11 @@ export default function RestaurantPOSPage() {
                       <div className="flex justify-between"><span>{isAr ? 'المشتريات المدفوعة (تُباع لاحقًا)' : 'Achats payés (stock)'}</span><b dir="ltr">−{fmt(sessStats.purchases_paid)}</b></div>
                       <div className="flex justify-between border-t pt-1 font-black text-blue-800 dark:text-blue-200"><span>{isAr ? 'صافي حركة الصندوق' : 'Solde flux'}</span><span dir="ltr" data-testid="session-net-cash" data-value={Number(sessStats.net_cash_movement || 0).toFixed(2)}>{fmt(sessStats.net_cash_movement ?? (sessStats.cash_sales - sessStats.expenses_total - (sessStats.purchases_paid || 0)))} دج</span></div>
                     </div>
+                  </div>
+                )}
+                {sessStats?.expected_cash != null && (
+                  <div className="text-xs text-center bg-blue-50 dark:bg-blue-950/40 rounded-lg py-1.5 font-bold text-blue-800 dark:text-blue-200" data-testid="pos-expected-cash-hint">
+                    {isAr ? `المتوقع في الصندوق: ${fmt(sessStats.expected_cash)} دج — عدّ الصندوق الفعلي وعدّل الرقم إن لزم` : `Attendu en caisse: ${fmt(sessStats.expected_cash)} DA`}
                   </div>
                 )}
                 <Input value={sessCash} onChange={e => setSessCash(e.target.value.replace(/[^0-9.]/g, ''))}

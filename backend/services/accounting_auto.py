@@ -293,6 +293,55 @@ async def post_purchase_payment_adjustment(tdb, payload: dict):
     )
 
 
+async def post_purchase_edit_adjustment(tdb, payload: dict):
+    """purchase.updated → balanced delta entry (inventory 380, box accounts, residual AP 401).
+    Idempotent per edit_id via unique source_tag."""
+    purchase_id = payload.get("purchase_id")
+    edit_id = payload.get("edit_id")
+    if not purchase_id or not edit_id:
+        return None
+    tag = f"purchase_edit:{edit_id}"
+    if await already_posted(tdb, purchase_id, tag):
+        return None
+    accounts = await ensure_accounts(tdb)
+    delta_total = round(float(payload.get("delta_total", 0) or 0), 2)
+    lines = []
+    debit_sum = 0.0
+    credit_sum = 0.0
+    if abs(delta_total) >= 0.01:
+        if delta_total > 0:
+            lines.append(_line(accounts["380"], debit=delta_total))
+        else:
+            lines.append(_line(accounts["380"], credit=abs(delta_total)))
+    for method, d_paid in (payload.get("box_deltas") or {}).items():
+        d = round(float(d_paid or 0), 2)
+        if abs(d) < 0.01:
+            continue
+        bcode = box_account_code(method)
+        if bcode not in accounts:
+            continue
+        if d > 0:
+            lines.append(_line(accounts[bcode], credit=d))  # more cash out -> credit cash box
+        else:
+            lines.append(_line(accounts[bcode], debit=abs(d)))
+    for l in lines:
+        debit_sum += l["debit"]
+        credit_sum += l["credit"]
+    residual = round(debit_sum - credit_sum, 2)  # >0: need more credit on AP; <0: need more debit on AP
+    if abs(residual) >= 0.01:
+        if residual > 0:
+            lines.append(_line(accounts["401"], credit=residual))
+        else:
+            lines.append(_line(accounts["401"], debit=abs(residual)))
+    if not lines:
+        return None
+    return await _insert_entry(
+        tdb, reference=payload.get("invoice_number", ""), reference_id=purchase_id,
+        source_tag=tag, description=f"قيد تسوية تعديل فاتورة شراء {payload.get('invoice_number', '')}",
+        lines=lines,
+    )
+
+
 async def post_purchase_reactivation(tdb, payload: dict):
     """purchase.reactivated → activate the current financial values after a reopen."""
     purchase_id = payload.get("purchase_id")

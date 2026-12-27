@@ -10,6 +10,7 @@ import { Layout } from '../components/Layout';
 import { LoadingState } from '../components/LoadingState';
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card';
 import { Button } from '../components/ui/button';
+import { Input } from '../components/ui/input';
 import { Badge } from '../components/ui/badge';
 import { BarChart as ReBarChart, Bar as ReBar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { SmartNotifications } from '../components/SmartNotifications';
@@ -75,16 +76,39 @@ export default function DashboardPage() {
   const [revenueMode, setRevenueMode] = useState('daily');
   const [revenueBars, setRevenueBars] = useState({ items: [], total: 0 });
   const [revenueLoading, setRevenueLoading] = useState(false);
+  // p672: تخصيص المدة الزمنية للرسم اليومي/الأسبوعي/الشهري
+  const [revFrom, setRevFrom] = useState('');
+  const [revTo, setRevTo] = useState('');
+  const [revApplied, setRevApplied] = useState({ from: '', to: '' });
+  const revDzDay = (d) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Algiers' }).format(d);
+  const applyRevRange = (from, to) => {
+    if (!from || !to) { toast.error(language === 'ar' ? 'حدّد تاريخ البداية والنهاية' : 'Choisissez les deux dates'); return; }
+    if (from > to) { toast.error(language === 'ar' ? 'تاريخ البداية بعد تاريخ النهاية' : 'Dates inversées'); return; }
+    setRevFrom(from); setRevTo(to); setRevApplied({ from, to });
+  };
+  const revPreset = (days) => {
+    const now = new Date();
+    const to = revDzDay(now);
+    const from = revDzDay(new Date(now.getTime() - (days - 1) * 86400000));
+    applyRevRange(from, to);
+  };
 
   useEffect(() => {
     let cancelled = false;
     setRevenueLoading(true);
-    apiClient.get(`/reports/revenue-bars?mode=${revenueMode}`)
+    const qs = revApplied.from && revApplied.to
+      ? `&start_date=${encodeURIComponent(revApplied.from)}&end_date=${encodeURIComponent(revApplied.to)}` : '';
+    apiClient.get(`/reports/revenue-bars?mode=${revenueMode}${qs}`)
       .then(r => { if (!cancelled) setRevenueBars(r.data || { items: [], total: 0 }); })
-      .catch(() => { if (!cancelled) setRevenueBars({ items: [], total: 0 }); })
+      .catch((err) => {
+        if (!cancelled) {
+          setRevenueBars({ items: [], total: 0 });
+          toast.error(err?.response?.data?.detail || (language === 'ar' ? 'تعذّر تحميل الرسم' : 'Erreur graphique'));
+        }
+      })
       .finally(() => { if (!cancelled) setRevenueLoading(false); });
     return () => { cancelled = true; };
-  }, [revenueMode]);
+  }, [revenueMode, revApplied, language]);
 
   const showCostControl = ['restaurant', 'production'].includes(user?.business_type);
   useEffect(() => {
@@ -245,22 +269,51 @@ export default function DashboardPage() {
         </div>
 
         <Card data-testid="dashboard-revenue-bars" className="border-primary/20 shadow-sm">
-          <CardHeader className="py-3 px-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <CardTitle className="flex items-center gap-2 text-base">
-                <BarChart3 className="h-5 w-5 text-primary" />
+          <CardHeader className="pb-2 space-y-3">
+            <div className="flex items-start justify-between gap-2 flex-wrap">
+              <CardTitle className="text-base font-bold flex items-center gap-2">
+                <BarChart3 className="h-4 w-4 text-primary" />
                 {language === 'ar' ? 'رسم المداخيل — يومي / أسبوعي / شهري' : 'Chiffre d’affaires'}
               </CardTitle>
               <div className="flex items-center gap-1.5 flex-wrap">
-                {[['daily', language === 'ar' ? 'يومية' : 'Journalier'], ['weekly', language === 'ar' ? 'أسبوعية' : 'Hebdomadaire'], ['monthly', language === 'ar' ? 'شهرية' : 'Mensuel']].map(([key, label]) => (
+                {[['daily', language === 'ar' ? 'يومي' : 'Journalier'], ['weekly', language === 'ar' ? 'أسبوعي' : 'Hebdomadaire'], ['monthly', language === 'ar' ? 'شهري' : 'Mensuel']].map(([key, label]) => (
                   <Button key={key} size="sm" className="h-8 text-xs font-bold" variant={revenueMode === key ? 'default' : 'outline'}
                     onClick={() => setRevenueMode(key)} data-testid={`revenue-mode-${key}`}>{label}</Button>
                 ))}
-                <span className="text-xs font-bold text-muted-foreground ms-2" data-testid="revenue-bars-total">
-                  {language === 'ar' ? 'المجموع: ' : 'Total : '}{Number(revenueBars.total || 0).toLocaleString()} {t.currency}
-                </span>
               </div>
             </div>
+            {/* p672: تخصيص المدة الزمنية */}
+            <div className="flex items-end gap-2 flex-wrap bg-muted/30 rounded-lg p-2" data-testid="revenue-custom-range">
+              <div className="flex flex-col gap-1">
+                <span className="text-[10px] font-bold text-muted-foreground">{language === 'ar' ? 'من تاريخ' : 'Du'}</span>
+                <Input type="date" value={revFrom} onChange={e => setRevFrom(e.target.value)} className="h-8 w-36 text-xs" data-testid="revenue-from" />
+              </div>
+              <div className="flex flex-col gap-1">
+                <span className="text-[10px] font-bold text-muted-foreground">{language === 'ar' ? 'إلى تاريخ' : 'Au'}</span>
+                <Input type="date" value={revTo} onChange={e => setRevTo(e.target.value)} className="h-8 w-36 text-xs" data-testid="revenue-to" />
+              </div>
+              <Button size="sm" className="h-8 text-xs font-bold" onClick={() => applyRevRange(revFrom, revTo)} data-testid="revenue-apply-custom">
+                {language === 'ar' ? 'تطبيق المدة' : 'Appliquer'}
+              </Button>
+              {[7, 14, 30].map(d => (
+                <Button key={d} size="sm" variant="outline" className="h-8 text-xs" onClick={() => revPreset(d)} data-testid={`revenue-preset-${d}`}>
+                  {language === 'ar' ? `آخر ${d} يومًا` : `${d} jours`}
+                </Button>
+              ))}
+              {revApplied.from && (
+                <Button size="sm" variant="ghost" className="h-8 text-xs text-red-600" onClick={() => { setRevFrom(''); setRevTo(''); setRevApplied({ from: '', to: '' }); }} data-testid="revenue-reset-custom">
+                  {language === 'ar' ? 'الافتراضي' : 'Réinitialiser'}
+                </Button>
+              )}
+              <span className="text-xs font-bold text-muted-foreground ms-auto" data-testid="revenue-bars-total">
+                {language === 'ar' ? 'المجموع: ' : 'Total : '}{Number(revenueBars.total || 0).toLocaleString()} {t.currency}
+              </span>
+            </div>
+            {revApplied.from && (
+              <p className="text-[11px] text-primary font-semibold">
+                {language === 'ar' ? `المدة المعروضة: من ${revApplied.from} إلى ${revApplied.to}` : `Période : du ${revApplied.from} au ${revApplied.to}`}
+              </p>
+            )}
           </CardHeader>
           <CardContent className="px-3 pb-3 pt-0">
             <div className="h-56 w-full" dir="ltr" data-testid="revenue-bars-chart">
@@ -270,19 +323,32 @@ export default function DashboardPage() {
                 <ResponsiveContainer width="100%" height="100%">
                   <ReBarChart data={(revenueBars.items || []).map(d => ({
                     ...d,
-                    label: revenueMode === 'monthly' ? d.key : d.key.slice(5).split('-').reverse().join('/'),
+                    label: (language === 'ar' ? d.label_ar : d.label_fr) || d.label || d.key,
+                    rangeLabel: (language === 'ar' ? d.range_label_ar : d.range_label_fr) || d.range_label || d.key,
                   }))} margin={{ top: 10, right: 12, left: 0, bottom: 0 }}>
                     <CartesianGrid strokeDasharray="3 3" vertical={false} />
-                    <XAxis dataKey="label" tick={{ fontSize: 10 }} interval={revenueMode === 'daily' ? 1 : 0} tickMargin={6} />
+                    <XAxis dataKey="label" tick={{ fontSize: 10 }}
+                      interval={(revenueBars.items || []).length > 18 ? 'preserveStartEnd' : 0}
+                      tickMargin={6} angle={(revenueBars.items || []).length > 10 ? -25 : 0} textAnchor={(revenueBars.items || []).length > 10 ? 'end' : 'middle'}
+                      height={(revenueBars.items || []).length > 10 ? 48 : 26} />
                     <YAxis tick={{ fontSize: 10 }} tickFormatter={v => Number(v) >= 1000 ? `${Math.round(Number(v) / 1000)}k` : v} />
-                    <Tooltip formatter={v => [`${Number(v).toLocaleString()} ${t.currency}`, language === 'ar' ? 'المداخيل' : 'Revenu']}
-                      labelFormatter={l => `${language === 'ar' ? 'الفترة' : 'Période'}: ${l}`} />
+                    <Tooltip
+                      formatter={v => [`${Number(v).toLocaleString()} ${t.currency}`, language === 'ar' ? 'المداخيل' : 'Revenu']}
+                      labelFormatter={(l, payload) => {
+                        const p = payload?.[0]?.payload;
+                        if (!p) return l;
+                        return `${p.rangeLabel || l} — ${language === 'ar' ? 'فواتير' : 'factures'}: ${p.count ?? 0}`;
+                      }} />
                     <ReBar dataKey="total" fill="#0f766e" radius={[4, 4, 0, 0]} maxBarSize={38} />
                   </ReBarChart>
                 </ResponsiveContainer>
               )}
             </div>
-            <p className="text-[11px] text-muted-foreground text-center mt-1">{language === 'ar' ? 'مبيعات الفواتير الفعلية غير المرتجعة — متاحة لجميع أنشطة النظام' : 'Ventes nettes — tous les secteurs'}</p>
+            <p className="text-[11px] text-muted-foreground text-center mt-1">
+              {language === 'ar'
+                ? (revenueMode === 'daily' ? 'المحور الأفقي يعرض أيام الأسبوع — مرّر الفأرة فوق أي عمود لرؤية التاريخ الكامل وعدد الفواتير' : 'المحور الأفقي بدون تواريخ رقمية — مرّر الفأرة لرؤية الفترة الدقيقة')
+                : 'Survolez une barre pour voir la période exacte'}
+            </p>
           </CardContent>
         </Card>
 

@@ -50,8 +50,45 @@ def report_date_bounds(start_date=None, end_date=None, days: int = 30):
     return start_local.astimezone(timezone.utc), end_local.astimezone(timezone.utc), start_d.isoformat(), end_d.isoformat()
 
 
-def revenue_bucket_specs(mode: str, now=None):
-    """Last N local buckets for the dashboard bar chart (daily/weekly/monthly)."""
+# p672: محاور أسماء الأيام/الأسابيع/الشهور — بلا تواريخ أرقام على المحور الأفقي
+_WEEKDAY_AR = ("الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد")
+_WEEKDAY_FR = ("Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi", "Dimanche")
+_MONTH_AR = ("جانفي", "فيفري", "مارس", "أفريل", "ماي", "جوان", "جويلية", "أوت", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر")
+_MONTH_FR = ("Janvier", "Février", "Mars", "Avril", "Mai", "Juin", "Juillet", "Août", "Septembre", "Octobre", "Novembre", "Décembre")
+
+
+def _annotate_bucket_labels(spec, mode: str, idx: int):
+    sd, ed = spec["start_d"], spec["end_d"]
+    last_d = ed - timedelta(days=1)
+    rng_ar = f"{sd.strftime('%d/%m/%Y')}" if sd == last_d else f"{sd.strftime('%d/%m')} – {last_d.strftime('%d/%m/%Y')}"
+    rng_fr = rng_ar
+    if mode == "daily":
+        wd = sd.weekday()
+        spec["label_ar"] = _WEEKDAY_AR[wd]
+        spec["label_fr"] = _WEEKDAY_FR[wd]
+        spec["range_label_ar"] = f"{_WEEKDAY_AR[wd]} {sd.strftime('%d/%m/%Y')}"
+        spec["range_label_fr"] = f"{_WEEKDAY_FR[wd]} {sd.strftime('%d/%m/%Y')}"
+        spec["sub_label"] = sd.strftime("%d/%m")
+    elif mode == "weekly":
+        spec["label_ar"] = f"الأسبوع {idx + 1}"
+        spec["label_fr"] = f"Semaine {idx + 1}"
+        spec["range_label_ar"] = f"الأسبوع {idx + 1} ({rng_ar})"
+        spec["range_label_fr"] = f"Semaine {idx + 1} ({rng_fr})"
+        spec["sub_label"] = rng_ar
+    else:
+        m = sd.month
+        spec["label_ar"] = _MONTH_AR[m - 1]
+        spec["label_fr"] = _MONTH_FR[m - 1]
+        spec["range_label_ar"] = f"{_MONTH_AR[m - 1]} {sd.year}" if sd.month == last_d.month else rng_ar
+        spec["range_label_fr"] = f"{_MONTH_FR[m - 1]} {sd.year}" if sd.month == last_d.month else rng_fr
+        spec["sub_label"] = f"{sd.year}"
+    spec["label"] = spec["label_ar"]
+    spec["range_label"] = spec["range_label_ar"]
+    return spec
+
+
+def revenue_bucket_specs(mode: str, now=None, start_date=None, end_date=None):
+    """Dashboard revenue buckets — default trailing windows or custom local date range."""
     if mode not in ("daily", "weekly", "monthly"):
         raise ValueError("الوضع يجب أن يكون daily أو weekly أو monthly")
     current = (now or datetime.now(timezone.utc))
@@ -59,7 +96,59 @@ def revenue_bucket_specs(mode: str, now=None):
         current = current.replace(tzinfo=timezone.utc)
     local_today = current.astimezone(_REPORT_TZ).date()
     specs = []
-    if mode == "daily":
+    custom = bool(start_date or end_date)
+    if custom:
+        if not (start_date and end_date):
+            raise ValueError("حدّد تاريخ البداية وتاريخ النهاية معًا")
+        try:
+            s_str, e_str = str(start_date).strip(), str(end_date).strip()
+            start_d = date.fromisoformat(s_str)
+            end_d = date.fromisoformat(e_str)
+            if start_d.isoformat() != s_str or end_d.isoformat() != e_str:
+                raise ValueError()
+        except (TypeError, ValueError):
+            raise ValueError("صيغة التاريخ غير صالحة — المطلوب YYYY-MM-DD")
+        if start_d > end_d:
+            raise ValueError("تاريخ البداية يجب أن يسبق تاريخ النهاية أو يساويه")
+        span = (end_d - start_d).days + 1
+        if mode == "daily":
+            if span > 366:
+                raise ValueError("المدة القصوى للرسم اليومي 366 يومًا — اختر أسبوعيًا أو شهريًا للمدد الأطول")
+            d = start_d
+            while d <= end_d:
+                specs.append({"key": d.isoformat(), "start_d": d, "end_d": d + timedelta(days=1)})
+                d += timedelta(days=1)
+        elif mode == "weekly":
+            if span > 1900:
+                raise ValueError("المدة القصوى للرسم الأسبوعي 5 سنوات — اختر شهريًا للمدد الأطول")
+            # Align buckets to Saturday business weeks, clamped to chosen range
+            this_sat = start_d - timedelta(days=(start_d.weekday() + 2) % 7)
+            end_excl = end_d + timedelta(days=1)
+            sat = this_sat
+            while sat < end_excl:
+                bs = max(sat, start_d)
+                be = min(sat + timedelta(days=7), end_excl)
+                if bs < be:
+                    specs.append({"key": sat.isoformat(), "start_d": bs, "end_d": be})
+                sat += timedelta(days=7)
+        else:
+            if span > 3660:
+                raise ValueError("المدة القصوى للرسم الشهري 10 سنوات")
+            y, m = start_d.year, start_d.month
+            end_excl = end_d + timedelta(days=1)
+            while True:
+                ms = date(y, m, 1)
+                ny, nm = (y + 1, 1) if m == 12 else (y, m + 1)
+                me = date(ny, nm, 1)
+                if ms >= end_excl:
+                    break
+                bs, be = max(ms, start_d), min(me, end_excl)
+                if bs < be:
+                    specs.append({"key": f"{y:04d}-{m:02d}", "start_d": bs, "end_d": be})
+                y, m = ny, nm
+        for i, spec in enumerate(specs):
+            _annotate_bucket_labels(spec, mode, i)
+    elif mode == "daily":
         for i in range(13, -1, -1):
             d = local_today - timedelta(days=i)
             specs.append({"key": d.isoformat(), "start_d": d, "end_d": d + timedelta(days=1)})
@@ -83,9 +172,11 @@ def revenue_bucket_specs(mode: str, now=None):
         for yy, mm in keys:
             ny, nm = (yy + 1, 1) if mm == 12 else (yy, mm + 1)
             specs.append({"key": f"{yy:04d}-{mm:02d}", "start_d": date(yy, mm, 1), "end_d": date(ny, nm, 1)})
-    for spec in specs:
+    for i, spec in enumerate(specs):
         spec["start"] = datetime.combine(spec["start_d"], time.min, tzinfo=_REPORT_TZ).astimezone(timezone.utc)
         spec["end"] = datetime.combine(spec["end_d"], time.min, tzinfo=_REPORT_TZ).astimezone(timezone.utc)
+        if "label_ar" not in spec:
+            _annotate_bucket_labels(spec, mode, i)
     return specs
 
 
@@ -719,20 +810,40 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
         })
 
     @router.get("/reports/revenue-bars")
-    async def get_revenue_bars(mode: str = "daily", user: dict = Depends(block_cashier)):
-        from services.reporting import active_sales_window
+    async def get_revenue_bars(
+        mode: str = "daily",
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        user: dict = Depends(block_cashier),
+    ):
+        from services.reporting import INACTIVE_SALE_STATUSES
         try:
-            specs = revenue_bucket_specs(mode)
+            specs = revenue_bucket_specs(mode, start_date=start_date, end_date=end_date)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
         start, end = specs[0]["start"], specs[-1]["end"]
-        rows = await db.sales.find(
-            {**active_sales_window(start, end), "total": dict(FINITE_BAND)}, {"_id": 0, "created_at": 1, "total": 1}
-        ).to_list(50000)
-        buckets = {sp["key"]: {"key": sp["key"], "total": 0.0, "count": 0} for sp in specs}
+        min_lk = specs[0]["start_d"].isoformat()
+        max_lk = (specs[-1]["end_d"] - timedelta(days=1)).isoformat()
+        # Wide prefilter tolerates both BSON datetime and ISO strings (Z / +00:00),
+        # then exact local-day + UTC window filter in Python (p670/p672 pattern).
+        q = {
+            **_field_window("created_at", start - timedelta(days=2), end + timedelta(days=2)),
+            "status": {"$nin": list(INACTIVE_SALE_STATUSES)},
+            "total": dict(FINITE_BAND),
+        }
+        rows = await db.sales.find(q, {"_id": 0, "created_at": 1, "total": 1}).to_list(100000)
+        buckets = {
+            sp["key"]: {
+                "key": sp["key"], "total": 0.0, "count": 0,
+                "label": sp["label"], "label_ar": sp["label_ar"], "label_fr": sp["label_fr"],
+                "range_label": sp["range_label"], "range_label_ar": sp["range_label_ar"], "range_label_fr": sp["range_label_fr"],
+                "sub_label": sp["sub_label"],
+            }
+            for sp in specs
+        }
         for sale in rows:
             lk = _local_day_key(sale.get("created_at"))
-            if not lk:
+            if not lk or not (min_lk <= lk <= max_lk):
                 continue
             try:
                 key = _revenue_bucket_key(lk, mode)
@@ -741,8 +852,19 @@ def create_stats_routes(db, get_current_user, get_tenant_admin, require_tenant, 
             if key in buckets:
                 buckets[key]["total"] += finite_or_zero(sale.get("total"))
                 buckets[key]["count"] += 1
-        items = [{"key": k, "total": round(v["total"], 2), "count": v["count"]} for k, v in buckets.items()]
-        return sanitize_finite_tree({"mode": mode, "items": items, "total": round(sum(x["total"] for x in items), 2)})
+        items = []
+        for sp in specs:
+            b = buckets[sp["key"]]
+            b["total"] = round(b["total"], 2)
+            items.append(b)
+        return sanitize_finite_tree({
+            "mode": mode,
+            "custom": bool(start_date or end_date),
+            "start_date": min_lk,
+            "end_date": max_lk,
+            "items": items,
+            "total": round(sum(x["total"] for x in items), 2),
+        })
 
     # ── p668: unified exact-period report (local YYYY-MM-DD, inclusive) ──
     @router.get("/reports/period")

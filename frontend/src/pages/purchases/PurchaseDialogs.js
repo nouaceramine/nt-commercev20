@@ -48,6 +48,7 @@ export default function PurchaseDialogs({
   // p620a: Quick Product Dialog
   showQuickProductDialog, setShowQuickProductDialog,
   quickProductData, setQuickProductData,
+  productFamilies = [], quickFamId = '', setQuickFamId = null, quickMatches = [], quickExactMatch = null, onPickExistingQuick = null,
   addingQuickProduct, handleQuickAddProduct,
   // p620b: Pay Purchase Dialog
   showPayPurchaseDialog, setShowPayPurchaseDialog, payTargetPurchase,
@@ -448,7 +449,16 @@ export default function PurchaseDialogs({
               />
             </div>
             <div>
-              <Label>{language === 'ar' ? 'سعر الشراء (دج)' : "Prix d'achat (DA)"}</Label>
+              <Label>{language === 'ar' ? 'العائلة (اختياري — لتنظيم المخزون)' : 'Famille'}</Label>
+              {setQuickFamId && (
+                <select value={quickFamId} onChange={(e) => setQuickFamId(e.target.value)} className="mt-1 w-full h-10 rounded-md border bg-background px-2 text-sm" data-testid="quick-product-family">
+                  <option value="">{language === 'ar' ? '— بدون عائلة —' : '— Sans famille —'}</option>
+                  {(productFamilies || []).map(f => <option key={f.id} value={f.id}>{f.name_ar || f.name_en || f.name}</option>)}
+                </select>
+              )}
+            </div>
+            <div>
+              <Label className="font-bold text-primary">{language === 'ar' ? 'سعر الوحدة الواحدة بالدج (وليس سعر الكرتون كله!)' : "Prix d'achat unitaire (DA)"}</Label>
               <Input
                 type="number" min="0" step="any"
                 value={quickProductData.purchase_price}
@@ -456,13 +466,38 @@ export default function PurchaseDialogs({
                 placeholder="0"
                 data-testid="quick-product-price"
               />
+              {Number(quickProductData.purchase_price) >= 200 && (
+                <p className="text-[11px] text-amber-700 font-bold mt-1" data-testid="quick-product-big-price-warn">
+                  {language === 'ar' ? 'تنبيه: مبلغ كبير — إن كان سعر كرتون فيه عدة وحدات، أدخل سعر الوحدة الواحدة هنا ثم اكتب عدد الوحدات في كمية السلة.' : 'Attention au prix unitaire'}
+                </p>
+              )}
             </div>
+            {quickMatches && quickMatches.length > 0 && (
+              <div className="rounded-lg border border-amber-300 bg-amber-50 p-2.5 space-y-1.5 text-xs" data-testid="quick-product-matches">
+                <p className="font-bold text-amber-800">{language === 'ar' ? 'وجدنا أصنافًا موجودة مسبقًا بأسماء قريبة — اختر منها بدل إنشاء منتج جديد:' : 'Produits similaires existants :'}</p>
+                {quickMatches.map(pm => (
+                  <div key={pm.id} className="flex items-center justify-between gap-2 border-t border-amber-200 pt-1.5">
+                    <span className="font-bold">{pm.name_ar || pm.name} {pm.family_name ? <span className="text-muted-foreground font-normal">({pm.family_name})</span> : ''} — {pm.purchase_price || 0} دج</span>
+                    {onPickExistingQuick && (
+                      <Button type="button" size="sm" variant="outline" className="h-7 text-[11px] bg-white" onClick={() => onPickExistingQuick(pm)} data-testid={`quick-use-existing-${pm.id}`}>
+                        {language === 'ar' ? 'استخدم الموجود' : 'Utiliser'}
+                      </Button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+            {quickExactMatch && (
+              <p className="text-xs font-bold text-red-600" data-testid="quick-product-exact-error">
+                {language === 'ar' ? `منتج بنفس الاسم موجود مسبقًا — لا يمكن تكراره. استخدم الموجود أعلاه.` : 'Nom déjà existant'}
+              </p>
+            )}
             <p className="text-xs text-muted-foreground">
               {language === 'ar'
                 ? 'يُسجَّل كمكوّن شراء (سعر بيع 0) ويُدرج مباشرة في الفاتورة الحالية — يمكنك إكمال تفاصيله لاحقًا من صفحة المنتجات.'
                 : 'Créé comme ingrédient (prix de vente 0) et inséré dans la facture — détails plus tard depuis la page Produits.'}
             </p>
-            <Button onClick={handleQuickAddProduct} disabled={addingQuickProduct} className="w-full"
+            <Button onClick={handleQuickAddProduct} disabled={addingQuickProduct || !!quickExactMatch} className="w-full"
               data-testid="quick-product-submit">
               {addingQuickProduct
                 ? <RefreshCw className="h-4 w-4 animate-spin me-2" />

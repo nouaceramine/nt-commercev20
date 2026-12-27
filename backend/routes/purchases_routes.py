@@ -2,7 +2,7 @@
 Purchase Routes - Extracted from server.py
 Full CRUD with supplier balance, cash box updates
 """
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, Body, HTTPException, Depends
 from services.balances import adjust_supplier_mirror
 from pydantic import BaseModel, Field
 from typing import Optional
@@ -63,6 +63,17 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
     from utils.permissions import create_permission_checker
     require_permission = create_permission_checker(db, get_current_user)
     router = APIRouter(prefix="/purchases", tags=["purchases"])
+    _PUR_MANAGER_ROLES = ("admin", "tenant_admin", "super_admin", "manager", "owner")
+
+    def _is_purchase_manager(user: dict) -> bool:
+        return str((user or {}).get("role") or "") in _PUR_MANAGER_ROLES
+
+    def _require_purchase_manager(user: dict):
+        if not _is_purchase_manager(user):
+            raise HTTPException(
+                status_code=403,
+                detail="إلغاء المشتريات خاص بالمدير فقط — لا يمكن للعامل إلغاء فاتورة إلا بإرسال طلب إلغاء للمدير",
+            )
 
     async def _generate_invoice_number(prefix: str, session=None) -> str:
         today = datetime.now(timezone.utc).strftime("%Y%m%d")
@@ -124,6 +135,11 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
         paid_amount: Optional[float] = Field(default=None, allow_inf_nan=False)
         # p580-004: unbounded notes stored 1MB strings (P577-009 class)
         notes: Optional[str] = Field(default=None, max_length=1000)
+        # p672: full purchase edit (items, quantities, unit prices, supplier, method, code)
+        items: Optional[list] = None
+        supplier_id: Optional[str] = Field(default=None, max_length=100)
+        payment_method: Optional[str] = Field(default=None, max_length=40)
+        code: Optional[str] = Field(default=None, max_length=60)
 
     # ── Create Purchase ──
     async def _sync_item_extras(product, item: dict, ref: str, now: str, admin_name: str, item_index: int = 0, base_qty=None, session=None):
@@ -864,6 +880,7 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
 
     @router.post("/{purchase_id}/reopen")
     async def reopen_purchase(purchase_id: str, admin: dict = Depends(require_permission("purchases.edit"))):
+        _require_purchase_manager(admin)  # p672: worker cannot reopen/cancel purchases directly
         import asyncio
         from config.database import client
         from pymongo.errors import DuplicateKeyError, PyMongoError
@@ -897,6 +914,252 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
         return sanitize_finite_tree(purchase)  # p580-001
 
     # ── Update Purchase ──
+    async def _apply_full_purchase_edit(old_p: dict, update_data, admin: dict, session):
+        """p672: full atomic purchase edit — items/qty/prices/supplier/method/paid/notes/code.
+        Adjusts stock deltas with ledger entries, weighted cost, supplier mirror, cash boxes
+        and outbox accounting event inside ONE Mongo transaction. Money integrity preserved."""
+        if not _doc_money_finite(old_p):
+            raise HTTPException(status_code=409, detail=NON_FINITE_DOC_DETAIL)
+        if not _doc_methods_sane(old_p):
+            raise HTTPException(status_code=409, detail=POISONED_METHOD_DETAIL)
+        now = datetime.now(timezone.utc).isoformat()
+        old_total = round(float(old_p.get("total") or 0.0), 2)
+        old_paid = round(float(old_p.get("paid_amount") or 0.0), 2)
+        old_remaining = round(float(old_p.get("remaining") if old_p.get("remaining") is not None else max(0.0, old_total - old_paid)), 2)
+        stock_confirmed = (old_p.get("stock_status", "confirmed") == "confirmed")
+        financial_active = old_p.get("financial_status") == "active" or (
+            "financial_status" not in old_p and stock_confirmed)
+
+        supplier_id = (update_data.supplier_id or old_p.get("supplier_id") or "").strip()
+        if not supplier_id:
+            raise HTTPException(status_code=400, detail="المورد مطلوب")
+        supplier = await db.suppliers.find_one({"id": supplier_id}, session=session)
+        if not supplier:
+            raise HTTPException(status_code=404, detail="المورد غير موجود")
+        payment_method = (update_data.payment_method or old_p.get("payment_method") or "cash").strip()
+        if not payment_method or len(payment_method) > 40 or not isinstance(payment_method, str):
+            raise HTTPException(status_code=400, detail="وسيلة الدفع غير صالحة")
+
+        raw_items = update_data.items if update_data.items is not None else (old_p.get("items") or [])
+        if not isinstance(raw_items, list) or not raw_items or len(raw_items) > 500:
+            raise HTTPException(status_code=400, detail="فاتورة المشتريات يجب أن تحتوي صنفًا واحدًا على الأقل")
+
+        new_items = []
+        new_base_qty = {}
+        new_line_prices = {}
+        for raw in raw_items:
+            if not isinstance(raw, dict):
+                raise HTTPException(status_code=400, detail="بند فاتورة غير صالح")
+            pid = str(raw.get("product_id") or "").strip()
+            if not pid or len(pid) > 100:
+                raise HTTPException(status_code=400, detail="معرّف منتج غير صالح")
+            prod = await db.products.find_one({"id": pid}, session=session)
+            if not prod:
+                raise HTTPException(status_code=400, detail="منتج غير موجود — أعد اختياره من القائمة")
+            if not _finite_money(raw.get("quantity"), raw.get("unit_price")):
+                raise HTTPException(status_code=400, detail="كمية أو سعر غير صالح")
+            qty = float(raw.get("quantity") or 0)
+            up = float(raw.get("unit_price") or 0)
+            if qty <= 0 or qty > 1e9 or up < 0 or up > 1e9:
+                raise HTTPException(status_code=400, detail="الكمية يجب أن تكون أكبر من صفر والسعر صفر أو أكثر")
+            rp = raw.get("retail_price")
+            rp_val = None
+            if rp is not None and rp != "":
+                if not _finite_money(rp) or float(rp) < 0:
+                    raise HTTPException(status_code=400, detail="سعر البيع غير صالح")
+                rp_val = round(float(rp), 2)
+            bq, bup = _to_base_units(qty, up, prod)
+            pname = raw.get("product_name")
+            if not isinstance(pname, str) or not pname.strip():
+                pname = prod.get("name_ar") or prod.get("name") or prod.get("name_en") or pid
+            line_total = round(qty * up, 2)
+            new_items.append({
+                "product_id": pid,
+                "product_name": pname[:300],
+                "quantity": round(qty, 4),
+                "unit_price": round(up, 4),
+                "total": line_total,
+                "update_product_prices": bool(raw.get("update_product_prices", True)),
+                "retail_price": rp_val,
+                "expiry_date": raw.get("expiry_date") or "",
+                "alert_days": raw.get("alert_days") if isinstance(raw.get("alert_days"), int) else 30,
+                "_bup": bup, "_bp_price_weight": bq * bup, "_bq": bq,
+            })
+            new_base_qty[pid] = round(new_base_qty.get(pid, 0.0) + bq, 6)
+            w, sq = new_line_prices.get(pid, (0.0, 0.0))
+            new_line_prices[pid] = (w + bq * bup, sq + bq)
+
+        clean_items = [{k: v for k, v in it.items() if not k.startswith("_")} for it in new_items]
+        new_total = round(sum(it["total"] for it in new_items), 2)
+        new_paid = old_paid if update_data.paid_amount is None else float(update_data.paid_amount)
+        if not math.isfinite(new_paid) or new_paid < -0.001:
+            raise HTTPException(status_code=400, detail="المبلغ المدفوع غير صالح")
+        if new_paid > new_total + 0.01:
+            raise HTTPException(status_code=400, detail=f"المبلغ المدفوع ({new_paid:.2f}) يتجاوز إجمالي الفاتورة الجديد ({new_total:.2f})")
+        new_paid = round(min(max(0.0, new_paid), new_total), 2)
+        new_remaining = round(max(0.0, new_total - new_paid), 2)
+        new_status = "paid" if new_remaining <= 0.009 else ("partial" if new_paid > 0 else "unpaid")
+
+        # Old base quantities
+        old_base_qty = {}
+        for it in (old_p.get("items") or []):
+            pid = it.get("product_id")
+            if not pid:
+                continue
+            prod_old = await db.products.find_one({"id": pid}, session=session)
+            bq, _ = _to_base_units(float(it.get("quantity") or 0), float(it.get("unit_price") or 0), prod_old or {})
+            old_base_qty[pid] = round(old_base_qty.get(pid, 0.0) + bq, 6)
+
+        # Apply stock deltas
+        if stock_confirmed:
+            from services.stock_ledger import record_movement as _rec_mv
+            for pid in sorted(set(old_base_qty) | set(new_base_qty)):
+                dq = round(new_base_qty.get(pid, 0.0) - old_base_qty.get(pid, 0.0), 4)
+                prod = await db.products.find_one({"id": pid}, session=session)
+                if not prod:
+                    raise HTTPException(status_code=400, detail="منتج في الفاتورة القديمة غير موجود")
+                old_q = float(prod.get("quantity") or 0)
+                old_avg = float(prod.get("avg_cost") or prod.get("purchase_price") or 0)
+                inc = {}
+                set_u = {"updated_at": now}
+                new_pp = None
+                if pid in new_line_prices:
+                    wsum, qsum = new_line_prices[pid]
+                    cand_pp = round(wsum / qsum, 4) if qsum > 0 else 0.0
+                    # Do not overwrite FINAL menu dish cost from a purchase line
+                    is_final_dish = float(prod.get("retail_price") or 0) > 0
+                    old_pp = float(prod.get("purchase_price") or 0)
+                    if not is_final_dish and abs(cand_pp - old_pp) > 1e-6:
+                        set_u["purchase_price"] = cand_pp
+                        new_pp = cand_pp
+                        await db.price_history.insert_one({
+                            "id": str(uuid.uuid4()), "product_id": pid,
+                            "product_name": prod.get("name_ar") or prod.get("name") or pid,
+                            "old_price": old_pp, "new_price": cand_pp,
+                            "price_type": "purchase_price",
+                            "change_percent": round(((cand_pp - old_pp) / old_pp) * 100, 2) if old_pp else 0.0,
+                            "changed_by": admin.get("name", ""), "changed_by_name": admin.get("name", ""),
+                            "source": "purchase_edit", "reference": old_p.get("invoice_number", ""),
+                            "created_at": now,
+                        }, session=session)
+                    else:
+                        new_pp = cand_pp
+                    if dq > 0:
+                        set_u["avg_cost"] = _weighted_avg_cost(old_q, old_avg, dq, cand_pp)
+                        set_u["last_purchase_date"] = now
+                    elif old_avg <= 0 and cand_pp > 0:
+                        set_u["avg_cost"] = cand_pp
+                if abs(dq) > 1e-9:
+                    inc["quantity"] = dq
+                    if old_p.get("warehouse_id"):
+                        from services.warehouse_stock import adjust_warehouse_stock
+                        await adjust_warehouse_stock(
+                            db, pid, old_p["warehouse_id"], dq,
+                            product_quantity_before=old_q, session=session,
+                            initialize_from_product=True, allow_negative=True,
+                        )
+                if inc or len(set_u) > 1:
+                    upd = {}
+                    if inc:
+                        upd["$inc"] = inc
+                    if set_u:
+                        upd["$set"] = set_u
+                    await db.products.update_one({"id": pid}, upd, session=session)
+                if abs(dq) > 1e-9:
+                    await _rec_mv(
+                        db, product_id=pid, change=dq, source="purchase",
+                        reference_id=old_p.get("invoice_number") or old_p.get("id"),
+                        unit_cost=(new_pp if new_pp is not None else prod.get("purchase_price")),
+                        created_by=admin.get("name") or None,
+                        note="تعديل كميات فاتورة مشتريات", session=session)
+
+        # Financials: supplier mirror + cash boxes + transactions + payments list
+        box_deltas = {}
+        if financial_active:
+            old_sup = old_p.get("supplier_id")
+            if old_sup == supplier_id:
+                await adjust_supplier_mirror(
+                    db, supplier_id,
+                    total_purchases=round(new_total - old_total, 2),
+                    balance=round(new_remaining - old_remaining, 2),
+                    session=session)
+            else:
+                await adjust_supplier_mirror(
+                    db, old_sup,
+                    total_purchases=-old_total, balance=-old_remaining, session=session)
+                await adjust_supplier_mirror(
+                    db, supplier_id,
+                    total_purchases=new_total, balance=new_remaining, session=session)
+
+            old_net_by_m = {}
+            for pay in (old_p.get("payments") or []):
+                if isinstance(pay, dict):
+                    m = pay.get("method") or old_p.get("payment_method") or "cash"
+                    old_net_by_m[m] = old_net_by_m.get(m, 0.0) + float(pay.get("amount") or 0)
+            if not old_net_by_m and abs(old_paid) > 1e-9:
+                old_net_by_m[old_p.get("payment_method") or "cash"] = old_paid
+            new_net_by_m = {payment_method: new_paid} if new_paid > 0 else {}
+            for m in sorted(set(old_net_by_m) | set(new_net_by_m)):
+                if not isinstance(m, str) or not m or len(m) > 40:
+                    raise HTTPException(status_code=409, detail=POISONED_METHOD_DETAIL)
+                d_paid = round(new_net_by_m.get(m, 0.0) - old_net_by_m.get(m, 0.0), 2)
+                box_deltas[m] = d_paid  # positive = extra cash paid out of box now
+                if abs(d_paid) > 1e-9:
+                    if not await db.cash_boxes.find_one({"id": m}, {"_id": 0, "id": 1}, session=session):
+                        raise HTTPException(status_code=404, detail=f"الصندوق '{m}' غير موجود")
+                    await db.cash_boxes.update_one(
+                        {"id": m}, {"$inc": {"balance": -d_paid}, "$set": {"updated_at": now}},
+                        session=session)
+                    await db.transactions.insert_one({
+                        "id": str(uuid.uuid4()), "cash_box_id": m,
+                        "type": "expense" if d_paid > 0 else "income", "amount": abs(d_paid),
+                        "description": f"تعديل فاتورة المشتريات - {old_p.get('invoice_number', '')}",
+                        "reference_type": "purchase", "reference_id": old_p["id"],
+                        "created_at": now, "created_by": admin["name"],
+                    }, session=session)
+
+        new_payments = ([{"amount": new_paid, "method": payment_method, "at": now}] if new_paid > 0 else [])
+        edit_id = str(uuid.uuid4())
+        hist = list(old_p.get("edit_history") or [])[-19:]
+        hist.append({
+            "at": now, "by": admin.get("name", ""),
+            "old_total": old_total, "new_total": new_total,
+            "old_paid": old_paid, "new_paid": new_paid,
+            "old_items_count": len(old_p.get("items") or []), "new_items_count": len(new_items),
+        })
+        set_fields = {
+            "supplier_id": supplier_id, "supplier_name": supplier.get("name") or old_p.get("supplier_name") or "",
+            "items": clean_items, "total": new_total, "paid_amount": new_paid,
+            "remaining": new_remaining, "status": new_status, "payment_method": payment_method,
+            "payments": new_payments, "updated_at": now, "updated_by": admin.get("name", ""),
+            "edit_history": hist,
+        }
+        if update_data.notes is not None:
+            set_fields["notes"] = update_data.notes
+        if update_data.code is not None:
+            set_fields["code"] = update_data.code
+        # Editing a confirmed purchase keeps it confirmed; editing a draft updates items only
+        await db.purchases.update_one({"id": old_p["id"]}, {"$set": set_fields}, session=session)
+        updated = await db.purchases.find_one({"id": old_p["id"]}, {"_id": 0}, session=session)
+
+        if financial_active:
+            from services.outbox import outbox_write
+            from config.database import main_db as _main_db
+            await outbox_write(
+                _main_db, "purchase.updated",
+                {
+                    "purchase_id": old_p["id"], "edit_id": edit_id,
+                    "invoice_number": old_p.get("invoice_number", ""),
+                    "delta_total": round(new_total - old_total, 2),
+                    "delta_remaining": round(new_remaining - old_remaining, 2),
+                    "box_deltas": box_deltas,
+                    "total": new_total, "paid_amount": new_paid, "remaining": new_remaining,
+                    "payment_method": payment_method, "supplier_id": supplier_id,
+                },
+                tenant_id=admin.get("tenant_id") or "platform",
+                source="purchases_routes", session=session)
+        return {"message": "تم تحديث المشتريات بنجاح", "purchase": updated}
+
     async def _update_purchase_impl(purchase_id: str, update_data: PurchaseUpdate, admin: dict, session):
         # Read and adjust inside one transaction. A concurrent absolute-payment
         # update retries against the committed value instead of applying the
@@ -913,6 +1176,9 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
             # P631-006: payment_method={"$ne":""} debited an ARBITRARY box on
             # the adjust path (proven on staging: cash -50, 200 OK).
             raise HTTPException(status_code=409, detail=POISONED_METHOD_DETAIL)
+        if (update_data.items is not None or update_data.supplier_id is not None
+                or update_data.payment_method is not None or update_data.code is not None):
+            return await _apply_full_purchase_edit(purchase, update_data, admin, session)
         now = datetime.now(timezone.utc).isoformat()
         update_dict = {"updated_at": now, "updated_by": admin["name"]}
         old_paid = float(purchase.get("paid_amount", 0) or 0)
@@ -1185,6 +1451,7 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
 
     @router.delete("/{purchase_id}")
     async def delete_purchase(purchase_id: str, admin: dict = Depends(require_permission("purchases.delete"))):
+        _require_purchase_manager(admin)  # p672: worker must request manager cancellation
         import asyncio
         from config.database import client
         from pymongo.errors import DuplicateKeyError, PyMongoError
@@ -1202,5 +1469,99 @@ def create_purchases_routes(db, get_current_user, get_tenant_admin, require_tena
                 if not await db.purchases.find_one({"id": purchase_id}, {"_id": 1}):
                     raise HTTPException(status_code=404, detail="Purchase not found")
                 await asyncio.sleep(0.02 * (2 ** attempt))
+
+    # ── p672: طلبات إلغاء المشتريات — العامل يطلب والمدير يوافق أو يرفض ──
+    class CancelRequestBody(BaseModel):
+        reason: str = Field(min_length=2, max_length=500)
+
+    @router.post("/{purchase_id}/cancel-request", status_code=201)
+    async def request_purchase_cancel(purchase_id: str, data: CancelRequestBody, user: dict = Depends(get_current_user)):
+        purchase = await db.purchases.find_one({"id": purchase_id}, {"_id": 0})
+        if not purchase:
+            raise HTTPException(status_code=404, detail="فاتورة الشراء غير موجودة")
+        if purchase.get("financial_status") == "inactive" and purchase.get("stock_status") != "confirmed":
+            pass
+        now_iso = datetime.now(timezone.utc).isoformat()
+        existing = purchase.get("cancel_request") or {}
+        req_name = user.get("name") or user.get("email") or "مستخدم"
+        if existing.get("status") == "pending":
+            cr = {**existing, "reason": data.reason.strip(), "updated_at": now_iso,
+                  "reminded_by": req_name}
+            await db.purchases.update_one({"id": purchase_id}, {"$set": {"cancel_request": cr}})
+            return {"ok": True, "already_pending": True, "cancel_request": cr}
+        cr = {
+            "status": "pending", "reason": data.reason.strip(),
+            "requested_by_id": user.get("id") or "", "requested_by_name": req_name,
+            "requested_at": now_iso,
+            "invoice_number": purchase.get("invoice_number", ""),
+            "total": purchase.get("total", 0),
+        }
+        await db.purchases.update_one({"id": purchase_id}, {"$set": {"cancel_request": cr}})
+        # Notify all managers/admins — unique reference per request event avoids unread-unique collisions
+        admins = await db.users.find(
+            {"role": {"$in": ["admin", "tenant_admin", "manager", "super_admin"]}},
+            {"_id": 0, "id": 1}).to_list(50)
+        from pymongo.errors import DuplicateKeyError as _DKE
+        ref_base = f"purch_cancel_req:{purchase_id}"
+        msg = f"طلب إلغاء مشتريات {purchase.get('code') or purchase.get('invoice_number', '')} ({purchase.get('total', 0):.0f} دج) من {req_name} — السبب: {data.reason.strip()}"
+        for a in admins:
+            rid = a.get("id")
+            if not rid:
+                continue
+            try:
+                await db.notifications.insert_one({
+                    "id": str(uuid.uuid4()), "user_id": rid, "type": "purchase_cancel_request",
+                    "title": "طلب إلغاء فاتورة مشتريات", "message": msg, "message_ar": msg,
+                    "reference_id": f"{ref_base}:{uuid.uuid4().hex[:8]}",
+                    "data": {"purchase_id": purchase_id, "request_reference": ref_base},
+                    "read": False, "created_at": now_iso,
+                })
+            except _DKE:
+                pass
+            except Exception:
+                pass
+        return {"ok": True, "cancel_request": cr}
+
+    @router.post("/{purchase_id}/cancel-request/approve")
+    async def approve_purchase_cancel(purchase_id: str, user: dict = Depends(get_current_user)):
+        _require_purchase_manager(user)
+        import asyncio
+        from config.database import client
+        from pymongo.errors import DuplicateKeyError, PyMongoError
+        purchase = await db.purchases.find_one({"id": purchase_id}, {"_id": 0})
+        if not purchase:
+            raise HTTPException(status_code=404, detail="فاتورة الشراء غير موجودة أو أُلغيت مسبقًا")
+        for attempt in range(5):
+            try:
+                async with await client.start_session() as tx_session:
+                    async with tx_session.start_transaction():
+                        res = await _delete_purchase_impl(purchase_id, user, tx_session)
+                        break
+            except (DuplicateKeyError, PyMongoError) as exc:
+                if attempt == 4 or (not isinstance(exc, DuplicateKeyError) and not exc.has_error_label("TransientTransactionError")):
+                    raise
+                await asyncio.sleep(0.02 * (2 ** attempt))
+        import re as _re
+        await db.notifications.update_many(
+            {"reference_id": {"$regex": "^" + _re.escape(f"purch_cancel_req:{purchase_id}") + "(:|$)"}},
+            {"$set": {"read": True}})
+        return {"ok": True, "approved": True, "purchase_id": purchase_id, "message": res.get("message")}
+
+    @router.post("/{purchase_id}/cancel-request/reject")
+    async def reject_purchase_cancel(purchase_id: str, data: dict = Body(default={}), user: dict = Depends(get_current_user)):
+        _require_purchase_manager(user)
+        purchase = await db.purchases.find_one({"id": purchase_id}, {"_id": 0})
+        if not purchase:
+            raise HTTPException(status_code=404, detail="فاتورة الشراء غير موجودة")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        cr = {**(purchase.get("cancel_request") or {}), "status": "rejected",
+              "rejected_by": user.get("name", ""), "rejected_at": now_iso,
+              "reject_note": str(data.get("note") or "")[:500]}
+        await db.purchases.update_one({"id": purchase_id}, {"$set": {"cancel_request": cr}})
+        import re as _re
+        await db.notifications.update_many(
+            {"reference_id": {"$regex": "^" + _re.escape(f"purch_cancel_req:{purchase_id}") + "(:|$)"}},
+            {"$set": {"read": True}})
+        return {"ok": True, "cancel_request": cr}
 
     return router

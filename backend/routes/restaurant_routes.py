@@ -86,6 +86,17 @@ def effective_daily_wage(amount, period="daily"):
     return round(x / WAGE_PERIOD_DIVISORS[period], 2)
 
 
+def _worker_eff_daily(w: dict) -> float:
+    """p672: المعدل اليومي المعتمد فعليًا للاستحقاق (يحترم أجر الأسبوع/الشهر المخزن)."""
+    w = w or {}
+    base = w.get("wage_amount") if w.get("wage_amount") is not None else w.get("daily_wage")
+    val = finite_or_zero(base)
+    if val <= 0:
+        return 0.0
+    div = WAGE_PERIOD_DIVISORS.get(str(w.get("wage_period") or "daily"), 1)
+    return round(val / div, 2)
+
+
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
@@ -3815,7 +3826,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         w = await db.workers.find_one({"id": wid}, {"_id": 0})
         if not w:
             raise HTTPException(status_code=404, detail="العامل غير موجود")
-        wage = _fnum(w.get("daily_wage"))
+        wage = _worker_eff_daily(w)  # p672: daily rate for monthly/weekly wage workers too
         att = await db.worker_attendance.find(
             {"worker_id": wid, "present": True}, {"_id": 0, "date": 1}
         ).to_list(5000)
@@ -3828,18 +3839,24 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                             if isinstance(a.get("date"), str)})
         accrued = round(present_days * wage, 2)
         adv = await db.worker_advances.find(
-            {"worker_id": wid}, {"_id": 0, "amount": 1}
+            {"worker_id": wid}, {"_id": 0, "amount": 1, "kind": 1}
         ).to_list(5000)
         adv_total = round(sum(_fnum(a.get("amount")) for a in adv), 2)
+        staff_meals_total = round(sum(_fnum(a.get("amount")) for a in adv if a.get("kind") == "staff_meal"), 2)
+        cash_advances_total = round(adv_total - staff_meals_total, 2)
         pays = await db.worker_payouts.find(
             {"worker_id": wid}, {"_id": 0, "amount": 1}
         ).to_list(5000)
         pay_total = round(sum(_fnum(x.get("amount")) for x in pays), 2)
         return {
             "present_days": present_days,
+            "effective_daily_wage": wage,
             "wages_accrued": accrued,
             "advances_total": adv_total,
+            "cash_advances_total": cash_advances_total,
+            "staff_meals_total": staff_meals_total,
             "payouts_total": pay_total,
+            "paid_to_worker_total": round(adv_total + pay_total, 2),
             "balance": round(accrued - adv_total - pay_total, 2),
         }
 
@@ -3896,6 +3913,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             # p599-001: الحقل الخام نفسه قد يكون مسمومًا (موروث ما قبل الجدران)
             out.append({**{k: v for k, v in w.items() if k != "portal_token"},
                         "daily_wage": _fnum(w.get("daily_wage")),
+                        "effective_daily_wage": _worker_eff_daily(w),
                         **await _worker_fin(w["id"])})  # p666: الرمز لا يُسرَّب في القوائم — يُجلب من /qr حصرًا
         return {"workers": out, "skipped_malformed": skipped}
 
@@ -4096,6 +4114,93 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         wid: str, data: MoneyBody, user: dict = Depends(_workers_edit)
     ):
         return await _add_money(wid, data, user, "worker_payouts")
+
+    class WorkerSettleIn(BaseModel):
+        kind: str = Field("payout", max_length=20)  # advance | payout
+        amount: float = Field(gt=0, le=1e12, allow_inf_nan=False)
+        payment_method: str = Field("cash", min_length=1, max_length=40)
+        notes: Optional[str] = Field("", max_length=500)
+        date: Optional[str] = Field(None, max_length=40)
+
+    @router.post("/workers/{wid}/settle", status_code=201)
+    async def settle_worker(wid: str, data: WorkerSettleIn, user: dict = Depends(_workers_edit)):
+        """p672: سحب سلفة أو تسديد مستحقات بشكل ذرّي — المصروف + حركة الصندوق + حركة العامل
+        + حدث القيد المحاسبي في معاملة واحدة (لا يبقى مصروف يتيم عند فشل خطوة العامل)."""
+        from config.database import client as _client, main_db as _main_db
+        from pymongo.errors import PyMongoError
+        from services.code_generator import generate_code
+        from services.outbox import outbox_write
+
+        w = await db.workers.find_one({"id": wid}, {"_id": 0})
+        if not w:
+            raise HTTPException(status_code=404, detail="العامل غير موجود")
+        kind = data.kind if data.kind in ("advance", "payout") else "payout"
+        amt = round(float(data.amount), 2)
+        if not math.isfinite(amt) or amt <= 0 or amt > 1e12:
+            raise HTTPException(status_code=400, detail="المبلغ يجب أن يكون أكبر من صفر")
+        method = data.payment_method or "cash"
+        if not await db.cash_boxes.find_one({"id": method}, {"_id": 0, "id": 1}):
+            raise HTTPException(status_code=400, detail="الصندوق المختار غير موجود")
+        day = _day_iso(data.date)
+        now_iso = _now().isoformat()
+        code = await generate_code(db, "expenses", "CH", 5, with_year=True)
+        exp_id = str(uuid.uuid4())
+        title = f"{'سلفة' if kind == 'advance' else 'تسديد مستحقات'} — {w.get('name') or ''}".strip()
+        cat = "سلف عمال" if kind == "advance" else "أجور عمال"
+        open_sess = await db.daily_sessions.find_one(
+            {"$or": [{"user_id": user.get("id")}, {"user_name": user.get("name")}], "status": "open"},
+            {"_id": 0, "id": 1})
+        exp_doc = {
+            "id": exp_id, "title": title, "category": cat, "amount": amt,
+            "currency": "DZD", "payment_method": method, "cash_box_id": method,
+            "date": now_iso, "created_at": now_iso, "code": code, "expense_number": code,
+            "notes": (data.notes or "").strip(), "recurring": False,
+            "created_by": user.get("name", ""), "user_id": user.get("id") or "",
+        }
+        if open_sess and open_sess.get("id"):
+            exp_doc["session_id"] = open_sess["id"]
+        mv_doc = {
+            "id": str(uuid.uuid4()), "worker_id": wid, "amount": amt,
+            "expense_id": exp_id, "notes": (data.notes or "").strip(),
+            "date": day, "created_at": now_iso, "created_by": user.get("name", ""),
+        }
+        coll = "worker_advances" if kind == "advance" else "worker_payouts"
+        for attempt in range(5):
+            try:
+                async with await _client.start_session() as tx:
+                    async with tx.start_transaction():
+                        await db.expenses.insert_one(dict(exp_doc), session=tx)
+                        moved = await db.cash_boxes.update_one(
+                            {"id": method},
+                            {"$inc": {"balance": -amt}, "$set": {"updated_at": now_iso}},
+                            session=tx)
+                        if moved.matched_count != 1:
+                            raise HTTPException(status_code=400, detail="الصندوق غير موجود")
+                        await db.transactions.insert_one({
+                            "id": str(uuid.uuid4()), "cash_box_id": method,
+                            "type": "expense", "amount": amt,
+                            "description": f"مصروف - {title}",
+                            "reference_type": "expense", "reference_id": exp_id,
+                            "created_at": now_iso, "created_by": user.get("name", ""),
+                        }, session=tx)
+                        await db[coll].insert_one(dict(mv_doc), session=tx)
+                        await outbox_write(
+                            _main_db, "expense.created",
+                            {"expense_id": exp_id, "code": code, "title": title,
+                             "amount": amt, "currency": "DZD", "payment_method": method,
+                             "category": cat},
+                            tenant_id=user.get("tenant_id") or "platform",
+                            source="restaurant_routes", session=tx)
+                break
+            except HTTPException:
+                raise
+            except PyMongoError as exc:
+                if attempt == 4 or not exc.has_error_label("TransientTransactionError"):
+                    raise
+                await asyncio.sleep(0.05 * (2 ** attempt))
+        exp_clean = dict(exp_doc)
+        mv_clean = dict(mv_doc)
+        return {"ok": True, "movement": mv_clean, "expense": exp_clean, "fin": await _worker_fin(wid)}
 
     # ---------- p666: رابط QR لرصيد العامل (بوابة عامة بلا دخول) ----------
     @router.get("/workers/{wid}/qr")
@@ -4443,7 +4548,8 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             s = it.get("status")
             if s in counts:
                 counts[s] += 1
-        return {"items": items, "counts": counts}
+        return {"items": items, "counts": counts,
+                "tenant_id": user.get("tenant_id") or "", "jobs_path": ("/jobs/" + str(user.get("tenant_id"))) if user.get("tenant_id") else ""}
 
     @router.put("/job-applications/{aid}")
     async def update_job_application(
@@ -4473,14 +4579,14 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         w = await db.workers.find_one({"id": wid}, {"_id": 0})
         if not w:
             raise HTTPException(status_code=404, detail="العامل غير موجود")
-        wage = _fnum(w.get("daily_wage"))
+        wage = _worker_eff_daily(w)
         att = await db.worker_attendance.find(
             {"worker_id": wid},
             {"_id": 0, "date": 1, "present": 1, "recorded_at": 1, "recorded_by": 1}
         ).to_list(5000)
         adv = await db.worker_advances.find(
             {"worker_id": wid},
-            {"_id": 0, "date": 1, "amount": 1, "notes": 1,
+            {"_id": 0, "date": 1, "amount": 1, "notes": 1, "kind": 1,
              "created_at": 1, "created_by": 1}
         ).to_list(5000)
         pays = await db.worker_payouts.find(
@@ -4514,6 +4620,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         for x in adv:
             rows.append({
                 "kind": "advance",
+                "sub_kind": "staff_meal" if x.get("kind") == "staff_meal" else "advance",
                 "date": _txt(x.get("date")),
                 "present": None,
                 "amount": _fnum(x.get("amount")),
@@ -4531,9 +4638,20 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 "time": _txt(x.get("created_at")),   # p666
                 "by": _txt(x.get("created_by")),     # p666
             })
-        rows.sort(key=lambda r: r["date"], reverse=True)
-        return {"worker": {**w, "daily_wage": wage}, "rows": rows,
-                **await _worker_fin(wid)}
+        # p672: الرصيد الجاري بعد كل عملية محسوب زمنيًا من الأقدم للأحدث ثم تُعرض الأحدث أولًا
+        chrono = sorted(rows, key=lambda r: (r["date"][:10], r.get("time") or r["date"]))
+        _bal = 0.0
+        for r in chrono:
+            if r["kind"] == "attendance":
+                _d = r["amount"] if r.get("present") else 0.0
+            else:
+                _d = -abs(r["amount"])
+            r["delta"] = round(_d, 2)
+            _bal = round(_bal + _d, 2)
+            r["balance_after"] = _bal
+        rows.sort(key=lambda r: (r["date"], r.get("time") or ""), reverse=True)
+        return {"worker": {**w, "daily_wage": wage, "effective_daily_wage": wage},
+                "rows": rows, **await _worker_fin(wid)}
 
     # ---------- p558: لوحة العمليات اليومية — مدخول/مخروج/صافي اليوم داخل POS المطعم ----------
     @router.get("/daily-ops")
@@ -11024,14 +11142,23 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
     @router.get("/public/kiosk/{tenant_id}")
     async def public_kiosk_menu(tenant_id: str):
         t, tdb, ks = await _kiosk_ctx(tenant_id)
-        fams = {
-            f["id"]: (f.get("name_ar") or f.get("name") or "")
-            for f in await tdb.families.find(
-                {}, {"_id": 0, "id": 1, "name": 1, "name_ar": 1}
-            ).to_list(500)
-        }
+        # p672: مصدر موحّد للعائلات (Grillades/Malfouf/Bourek كانت غائبة من db.families!)
+        fams = {}
+        for coll_name in ("families", "product_families"):
+            for f in await tdb[coll_name].find(
+                {}, {"_id": 0, "id": 1, "name": 1, "name_ar": 1, "name_en": 1}
+            ).to_list(1000):
+                if f.get("id") and (f.get("name_ar") or f.get("name") or f.get("name_en")):
+                    fams[f["id"]] = f.get("name_ar") or f.get("name") or f.get("name_en")
+        _os_doc = await tdb.restaurant_settings.find_one(
+            {"_id": "order_settings"}, {"_id": 0, "visible_family_ids": 1}
+        ) or {}
+        _vis_ids = _os_doc.get("visible_family_ids") or []
+        _pq = {"retail_price": {"$gt": 0}, "is_active": {"$ne": False}, "is_blocked": {"$ne": True}}
+        if _vis_ids:
+            _pq["family_id"] = {"$in": _vis_ids}
         prods = await tdb.products.find(
-            {"retail_price": {"$gt": 0}, "is_active": {"$ne": False}},
+            _pq,
             {
                 "_id": 0,
                 "id": 1,
@@ -11040,6 +11167,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 "name_en": 1,
                 "retail_price": 1,
                 "family_id": 1,
+                "family_name": 1,
                 "modifier_groups": 1,
                 "dietary_tags": 1,
                 "image_url": 1,
@@ -11053,7 +11181,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 "name_en": p.get("name_en")
                 or "",  # p368: مفتاح اللغة الثانية في القوائم العامة
                 "price": p.get("retail_price") or 0,
-                "family": fams.get(p.get("family_id")) or "",
+                "family": fams.get(p.get("family_id")) or p.get("family_name") or "",
                 "family_id": p.get("family_id") or "",  # p647
                 "modifier_groups": p.get("modifier_groups") or [],
                 "dietary_tags": p.get("dietary_tags") or [],
@@ -11115,6 +11243,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             mods = []
             extra = 0.0
             groups = p.get("modifier_groups") or []
+            _cnt_by_grp = {}
             for m in it.modifiers or []:
                 hit = None
                 for g in groups:
@@ -11127,6 +11256,8 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 if not hit:
                     raise HTTPException(status_code=400, detail="خيار غير صالح")
                 g, opt = hit
+                _gname = g.get("name")
+                _cnt_by_grp[_gname] = _cnt_by_grp.get(_gname, 0) + 1
                 delta = float(opt.get("price_delta") or 0)
                 mods.append(
                     {
@@ -11138,6 +11269,15 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                     }
                 )
                 extra += delta
+            # p672: تحقق إجباري المجموعات وسقف الاختيار في الخادم (لا يُتجاوز من المتصفح)
+            for _g in groups:
+                _gn = _g.get("name")
+                _nsel = _cnt_by_grp.get(_gn, 0)
+                if _g.get("required") and _nsel == 0:
+                    raise HTTPException(status_code=400, detail=f"اختر من المجموعة الإجبارية: {_gn}")
+                _mx = _g.get("max_select")
+                if isinstance(_mx, int) and not isinstance(_mx, bool) and _mx >= 1 and _nsel > _mx:
+                    raise HTTPException(status_code=400, detail=f"الحد الأقصى للاختيار في {_gn} هو {_mx}")
             # p647: «بدون» — تحقق من قائمة المنتج الرسمية وخذ الاسم منها
             _rem_allowed = p.get("removable_ingredients") or []
             removed = []
@@ -11360,13 +11500,14 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             {"worker_id": wid},
             {"_id": 0, "date": 1, "amount": 1, "notes": 1, "created_at": 1}
         ).to_list(5000)
+        eff_w = _worker_eff_daily(w)
         fin = compute_worker_fin(
             [a.get("date") for a in att if a.get("present")],
-            w.get("daily_wage"),
+            eff_w,
             [a.get("amount") for a in adv],
             [x.get("amount") for x in pays],
         )
-        wage = _wfin_cap(w.get("daily_wage"))
+        wage = eff_w
         rows = []
         seen_att = {}
         for a in att:

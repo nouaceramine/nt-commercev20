@@ -77,11 +77,25 @@ export default function CostsPage() {
   const [apps, setApps] = useState(null);    // {items, counts}
   const [appFilter, setAppFilter] = useState('new');
 
+  // p672: كائن user عند دخول المطعم يخزّن معرّف المطعم في id (وليس tenant_id) — كان الرابط يُبنى /jobs/ ويحوّل للرئيسية!
   const tenantId = useMemo(() => {
-    try { return JSON.parse(localStorage.getItem('user') || '{}').tenant_id || ''; }
-    catch (_e) { return ''; }
+    try {
+      const u = JSON.parse(localStorage.getItem('user') || '{}');
+      let jwtTid = '';
+      const t = localStorage.getItem('token') || '';
+      if (t.split('.').length === 3) {
+        const b64 = t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+        jwtTid = JSON.parse(decodeURIComponent(escape(atob(b64)))).tenant_id || '';
+      }
+      return u.tenant_id || jwtTid || u.id || '';
+    } catch (_e) { return ''; }
   }, []);
-  const jobsUrl = `${window.location.origin}/jobs/${tenantId}`;
+  const effJobsTid = (apps && apps.tenant_id) || tenantId;
+  const jobsUrl = useMemo(() => {
+    if (!effJobsTid) return '';
+    const origin = window.location.hostname.endsWith('nt-commerce.net') ? window.location.origin : 'https://nt-commerce.net';
+    return `${origin}/jobs/${effJobsTid}`;
+  }, [effJobsTid]);
 
   const fetchAll = useCallback(async () => {
     try {
@@ -120,17 +134,13 @@ export default function CostsPage() {
     const { kind, worker } = moneyOpen;
     setBusy(true);
     try {
-      const expRes = await apiClient.post('/expenses', {
-        title: `${kind === 'advance' ? (isAr ? 'سلفة' : 'Avance') : (isAr ? 'تسديد مستحقات' : 'Paiement dues')} — ${worker.name}`,
-        category: kind === 'advance' ? 'سلف عمال' : 'أجور عمال',
-        amount: amt,
-        payment_method: boxId || '',
-        notes: moneyNotes.trim(),
+      // p672: عملية واحدة ذرّية — المصروف + الصندوق + خصم رصيد العامل معًا أو لا شيء
+      await apiClient.post(`/restaurant/workers/${worker.id}/settle`, {
+        kind, amount: amt, payment_method: boxId || 'cash', notes: moneyNotes.trim(), date,
       });
-      await apiClient.post(`/restaurant/workers/${worker.id}/${kind}`, {
-        amount: amt, expense_id: expRes.data?.id || null, notes: moneyNotes.trim(), date,
-      });
-      toast.success(kind === 'advance' ? (isAr ? 'سُجّلت السلفة' : 'Avance') : (isAr ? 'سُجّل التسديد' : 'Paiement'));
+      toast.success(kind === 'advance'
+        ? (isAr ? 'سُجّلت السلفة وخُصمت من استحقاق العامل' : 'Avance enregistrée')
+        : (isAr ? 'سُجّل التسديد وخُصم من الرصيد المتبقي للعامل' : 'Paiement enregistré'));
       setMoneyOpen(null);
       fetchAll();
     } catch (e) { toast.error(errText(e)); }
@@ -205,9 +215,15 @@ export default function CostsPage() {
           <div className="flex items-center gap-2 flex-wrap">
             {section === 'overview' && <Input type="date" value={date} onChange={e => setDate(e.target.value)} className="h-10 w-40" data-testid="costs-date" />}
             <Button variant="outline" size="sm" onClick={fetchAll} data-testid="costs-refresh"><RefreshCw className="h-4 w-4" /></Button>
-            <Button variant="outline" size="sm" className="gap-1" onClick={() => copyText(jobsUrl, isAr ? 'نُسخ رابط التوظيف — انشره حيث تريد' : 'Lien copie')} data-testid="costs-jobs-link">
-              <Link2 className="h-4 w-4" />{isAr ? 'رابط التوظيف' : 'Lien recrutement'}
+            <Button variant="outline" size="sm" className="gap-1" disabled={!jobsUrl} onClick={() => copyText(jobsUrl, isAr ? 'نُسخ رابط التوظيف — انشره حيث تريد' : 'Lien copié')} data-testid="costs-jobs-link">
+              <Link2 className="h-4 w-4" />{isAr ? 'نسخ رابط التوظيف' : 'Copier lien emploi'}
             </Button>
+            {jobsUrl && (
+              <a href={jobsUrl} target="_blank" rel="noopener noreferrer" data-testid="costs-jobs-open"
+                className="inline-flex items-center gap-1 h-9 px-3 rounded-md border text-xs font-bold text-emerald-700 border-emerald-300 bg-emerald-50 hover:bg-emerald-100">
+                {isAr ? 'فتح الرابط للتأكد' : 'Vérifier le lien'}
+              </a>
+            )}
             <Button variant="outline" size="sm" className="gap-1 relative" onClick={() => setAppsOpen(true)} data-testid="costs-apps-open">
               <Briefcase className="h-4 w-4" />{isAr ? 'طلبات التوظيف' : 'Candidatures'}
               {newApps > 0 && <span className="absolute -top-1.5 -left-1.5 bg-red-600 text-white text-[10px] font-bold rounded-full h-5 min-w-5 px-1 flex items-center justify-center" data-testid="costs-apps-badge">{newApps}</span>}
@@ -442,6 +458,16 @@ export default function CostsPage() {
               <DialogTitle className="flex items-center gap-2"><Briefcase className="h-4 w-4" />{isAr ? 'طلبات التوظيف الواردة' : 'Candidatures'}</DialogTitle>
             </DialogHeader>
             <div className="space-y-3">
+              {jobsUrl && (
+                <div className="rounded-xl border bg-emerald-50/60 p-3 space-y-2" data-testid="costs-jobs-url-box">
+                  <p className="text-xs font-bold text-emerald-800">{isAr ? 'رابط إعلان التوظيف العام (يعمل بدون تسجيل دخول — انسخه وانشره):' : 'Lien public de recrutement :'}</p>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <Input readOnly value={jobsUrl} dir="ltr" onFocus={e => e.target.select()} className="flex-1 min-w-[220px] bg-white font-mono text-xs h-9" data-testid="costs-jobs-url-input" />
+                    <Button size="sm" onClick={() => copyText(jobsUrl)} data-testid="costs-jobs-copy-2"><Copy className="h-3.5 w-3.5 ml-1" />{isAr ? 'نسخ' : 'Copier'}</Button>
+                    <a href={jobsUrl} target="_blank" rel="noopener noreferrer" className="text-xs font-bold text-primary underline px-2">{isAr ? 'معاينة' : 'Aperçu'}</a>
+                  </div>
+                </div>
+              )}
               <div className="flex items-center gap-1 flex-wrap">
                 {['all', ...Object.keys(STATUS_AR)].map(s => (
                   <button key={s} onClick={() => setAppFilter(s)} data-testid={`costs-apps-filter-${s}`}

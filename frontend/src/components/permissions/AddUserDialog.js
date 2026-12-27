@@ -41,8 +41,8 @@ export default function AddUserDialog({
     <Dialog open={open} onOpenChange={handleClose}>
       <DialogContent className="max-w-md">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2"><Plus className="h-5 w-5 text-primary" />{ar ? 'إضافة عامل جديد' : 'Ajouter un employé'}</DialogTitle>
-          <DialogDescription>{ar ? 'أدخل بيانات العامل الجديد' : 'Entrez les informations du nouvel employé'}</DialogDescription>
+          <DialogTitle className="flex items-center gap-2"><Plus className="h-5 w-5 text-primary" />{ar ? 'إضافة مستخدم جديد (حساب دخول للنظام)' : 'Nouvel utilisateur (compte de connexion)'}</DialogTitle>
+          <DialogDescription>{ar ? 'ينشئ حساب دخول بالبريد وكلمة مرور مع دور وصلاحيات — لا يضيف عاملًا لكشف الرواتب (للرواتب: التكاليف ← العمال)' : 'Crée un compte de connexion — ne crée pas une fiche paie ouvrier'}</DialogDescription>
         </DialogHeader>
         <div className="space-y-4 py-4">
           <div className="space-y-2">
