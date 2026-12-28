@@ -326,6 +326,15 @@ async def register_tenant(request: Request, tenant: TenantCreate):
     except Exception as _bp_err:
         print(f"[REG] business profile apply failed (non-fatal): {_bp_err}")
 
+    # p675: optional curated Pizzeria starter menu (non-fatal, never blocks registration)
+    if getattr(tenant, "with_pizzeria_template", False):
+        try:
+            from services.pizzeria_template import apply_pizzeria_template as _apply_piz
+            _tpl_res = await _apply_piz(tenant_id, apply_settings=True)
+            print(f"[REG] pizzeria template applied for {tenant_id}: products={_tpl_res.get('products_added')}")
+        except Exception as _tpl_err:
+            print(f"[REG] pizzeria template apply failed (non-fatal): {_tpl_err}")
+
     if tenant_doc.get("agent_id"):
         agent = await db.saas_agents.find_one({"id": tenant_doc["agent_id"]})
         if agent:

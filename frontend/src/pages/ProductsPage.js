@@ -1,3 +1,4 @@
+import { errText } from '../lib/errorText';
 import { useState, useEffect, useRef } from 'react';
 import { Link, useSearchParams, useNavigate } from 'react-router-dom';
 import apiClient from '../lib/apiClient';
@@ -160,6 +161,16 @@ export default function ProductsPage() {
   const [selectedProducts, setSelectedProducts] = useState(new Set());
   const [selectMode, setSelectMode] = useState(false);
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
+  // p675: أصناف القالب النموذجي — لافتة وحذف بنقرة واحدة
+  const [tplStatus, setTplStatus] = useState(null);
+  const [tplClearOpen, setTplClearOpen] = useState(false);
+  const [tplClearing, setTplClearing] = useState(false);
+  const refreshTplStatus = async () => {
+    try {
+      const res = await apiClient.get('/pizzeria-template/status');
+      setTplStatus(res.data || null);
+    } catch { setTplStatus(null); }
+  };
   const [deleting, setDeleting] = useState(false);
   
   // Pagination state
@@ -343,6 +354,24 @@ export default function ProductsPage() {
     fetchProducts();
   }, [searchQuery, modelFilter, familyFilter, kindFilter, stockAlertFilter, stockAlert, currentPage, itemsPerPage]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  useEffect(() => { refreshTplStatus(); }, []);
+
+  const handleClearTemplate = async () => {
+    setTplClearing(true);
+    try {
+      const res = await apiClient.post('/pizzeria-template/clear');
+      toast.success(res.data?.message || 'تم حذف الأصناف النموذجية');
+      setTplClearOpen(false);
+      await refreshTplStatus();
+      fetchProducts();
+      setTimeout(() => window.location.reload(), 700);
+    } catch (err) {
+      toast.error(errText(err) || (language === 'ar' ? 'تعذّر حذف الأصناف النموذجية' : 'Failed to clear template products'));
+    } finally {
+      setTplClearing(false);
+    }
+  };
+
   useEffect(() => {
     fetchStoreProducts();
   }, [isAdmin]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -515,6 +544,38 @@ export default function ProductsPage() {
   return (
     <Layout>
       <div className="space-y-6 animate-fade-in" data-testid="products-page">
+        {tplStatus?.active_template_products > 0 && (
+          <div className="rounded-xl border border-orange-200 bg-orange-50 dark:bg-orange-950/20 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3" data-testid="pizzeria-template-banner">
+            <div>
+              <p className="font-semibold text-orange-900 dark:text-orange-200">
+                يحتوي حسابك على أصناف القالب النموذجي ({tplStatus.active_template_products} صنف)
+              </p>
+              <p className="text-xs text-orange-800/80 dark:text-orange-300/80 mt-1">
+                يمكنك تعديل الأسعار والوصفات مباشرة، أو حذف الأصناف النموذجية بنقرة واحدة والبدء بأصنافك الخاصة.
+              </p>
+            </div>
+            <Button variant="outline" className="border-orange-300 text-orange-800 hover:bg-orange-100 shrink-0" onClick={() => setTplClearOpen(true)} data-testid="pizzeria-template-clear-btn">
+              <Trash2 className="h-4 w-4 me-2" />
+              حذف الأصناف النموذجية بنقرة واحدة
+            </Button>
+          </div>
+        )}
+        <AlertDialog open={tplClearOpen} onOpenChange={setTplClearOpen}>
+          <AlertDialogContent data-testid="pizzeria-template-clear-dialog">
+            <AlertDialogHeader>
+              <AlertDialogTitle>حذف أصناف القالب النموذجي؟</AlertDialogTitle>
+              <AlertDialogDescription className="leading-relaxed">
+                سيتم حذف الأصناف النموذجية التي لم تُبع نهائياً. أما الأصناف التي لها فواتير مسجّلة فسيتم إخفاؤها من القوائم فقط دون المساس بأي فاتورة أو قيد محاسبي، وستعود قائمة عائلات الكاشير لعرض كل عائلاتك. هذا الإجراء لا يلغي أصنافك الخاصة التي أضفتها بنفسك.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={tplClearing}>تراجع</AlertDialogCancel>
+              <AlertDialogAction onClick={(e) => { e.preventDefault(); handleClearTemplate(); }} disabled={tplClearing} data-testid="pizzeria-template-clear-confirm">
+                {tplClearing ? 'جارٍ الحذف...' : 'نعم، احذف الأصناف النموذجية'}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
         {/* Header */}
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
           <div>

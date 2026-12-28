@@ -1458,6 +1458,7 @@ _AUTO_REG_MODULES = [
     'routes.wallet.wallet_billing_routes',
     'routes.partners_routes',  # p182: partners & profit distribution
     'routes.saas.business_profiles_routes',  # p183: business activity profiles
+    'routes.saas.pizzeria_template_routes',  # p675: curated Pizzeria template
     'routes.saas.id_audit_routes',  # p266: ID-system audit for super admin
     'routes.saas.module_registry_routes',  # p340: full module registry (gates + coverage audit)
     'routes.saas.owner_notifications_routes',  # p344: owner email/telegram alerts

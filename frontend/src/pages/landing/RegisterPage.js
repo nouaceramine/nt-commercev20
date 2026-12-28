@@ -40,6 +40,7 @@ export default function RegisterPage() {
   
   const [businessProfiles, setBusinessProfiles] = useState([]);
   const [businessType, setBusinessType] = useState('retail');
+  const [withPizzeriaTemplate, setWithPizzeriaTemplate] = useState(true);
   const [formData, setFormData] = useState({
     name: '',
     email: '',
@@ -101,7 +102,8 @@ export default function RegisterPage() {
         password: formData.password,
         plan_id: selectedPlan,
         subscription_type: billingCycle,
-        business_type: businessType
+        business_type: businessType,
+        with_pizzeria_template: businessType === 'restaurant' && withPizzeriaTemplate
       });
       
       toast.success('تم إنشاء حسابك بنجاح!');
@@ -407,6 +409,28 @@ export default function RegisterPage() {
                     </Select>
                     <p className="text-xs text-gray-500">سيُكيَّف النظام تلقائياً حسب نشاطك (الميزات والقوائم والعائلات)</p>
                   </div>
+
+                  {businessType === 'restaurant' && (
+                    <div className="rounded-xl border border-orange-200 bg-orange-50/70 p-3.5 text-right" data-testid="pizzeria-template-offer">
+                      <label className="flex items-start gap-3 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={withPizzeriaTemplate}
+                          onChange={(e) => setWithPizzeriaTemplate(e.target.checked)}
+                          className="mt-1 h-4 w-4 accent-orange-600"
+                          data-testid="pizzeria-template-checkbox"
+                        />
+                        <div className="space-y-1">
+                          <span className="text-sm font-semibold text-orange-950 block">
+                            أريد البدء بمنيو بيتزيريا جاهز قابل للتعديل (أصناف وأحجام ووصفات نموذجية)
+                          </span>
+                          <span className="text-xs text-orange-800/80 block leading-relaxed">
+                            يتضمن منيو جاهزاً بأسعار نموذجية ووصفاته، مع الكشك وتفعيل الوضع المرن للمخزون. يمكنك حذف الأصناف النموذجية بضغطة واحدة من صفحة المنتجات لاحقاً.
+                          </span>
+                        </div>
+                      </label>
+                    </div>
+                  )}
 
                   <div className="space-y-2">
                     <Label htmlFor="password">كلمة المرور *</Label>

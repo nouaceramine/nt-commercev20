@@ -153,6 +153,7 @@ class TenantCreate(BaseModel):
     agent_id: Optional[str] = None
     business_type: str = "retail"
     role: str = "admin"
+    with_pizzeria_template: bool = False
 
     @field_validator("name")
     @classmethod

@@ -109,6 +109,7 @@ export default function SubscribersPage() {
   const [plans, setPlans] = useState([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
+  const [tplBusy, setTplBusy] = useState(false);
   const [activityFilter, setActivityFilter] = useState('all');  // p330: فلترة حسب النشاط
 
   // — Tenant form dialog (create / edit)
@@ -467,6 +468,35 @@ export default function SubscribersPage() {
     );
   }
 
+  const handleRebuildPizzeriaTemplate = async () => {
+    setTplBusy(true);
+    try {
+      const res = await apiClient.post('/saas/pizzeria-template/rebuild-from-gostofood', {});
+      const c = res.data?.counts || {};
+      toast.success(`تم بناء قالب البيتزيريا: ${c.menu_products || 0} صنف قائمة، ${c.recipes || 0} وصفة`);
+    } catch (err) {
+      toast.error(errText(err) || 'تعذّر بناء قالب البيتزيريا');
+    } finally {
+      setTplBusy(false);
+    }
+  };
+
+  const handleApplyPizzeriaTemplate = async (tenant) => {
+    setTplBusy(true);
+    try {
+      const res = await apiClient.post(`/saas/pizzeria-template/apply/${tenant.id}`, { apply_settings: true });
+      if (res.data?.already_applied) {
+        toast.info(res.data.message || 'قالب البيتزيريا مطبّق مسبقاً على هذا المشترك');
+      } else {
+        toast.success(`تم تطبيق قالب البيتزيريا: ${res.data?.products_added || 0} صنف و ${res.data?.recipes_added || 0} وصفة`);
+      }
+    } catch (err) {
+      toast.error(errText(err) || 'تعذّر تطبيق قالب البيتزيريا');
+    } finally {
+      setTplBusy(false);
+    }
+  };
+
   return (
     <Layout>
       <div className="space-y-6 animate-fade-in" data-testid="saas-subscribers-page">
@@ -475,10 +505,16 @@ export default function SubscribersPage() {
           subtitleAr="إدارة جميع المستأجرين، اشتراكاتهم، ومحافظهم"
           icon={Users}
           extra={
-            <Button onClick={() => openTenantDialog()} data-testid="add-tenant-btn">
-              <Plus className="h-4 w-4 me-2" />
-              إضافة مشترك
-            </Button>
+            <div className="flex items-center gap-2 flex-wrap">
+              <Button variant="outline" onClick={handleRebuildPizzeriaTemplate} disabled={tplBusy} data-testid="rebuild-pizzeria-template-btn" title="بناء/تحديث القالب المرجعي من منيو قوسطو فوود المعتمد">
+                <Store className="h-4 w-4 me-2 text-orange-600" />
+                {tplBusy ? 'جارٍ...' : 'قالب البيتزيريا المرجعي'}
+              </Button>
+              <Button onClick={() => openTenantDialog()} data-testid="add-tenant-btn">
+                <Plus className="h-4 w-4 me-2" />
+                إضافة مشترك
+              </Button>
+            </div>
           }
         />
 
@@ -620,6 +656,9 @@ export default function SubscribersPage() {
                     </TableCell>
                     <TableCell>
                       <div className="flex items-center justify-center gap-1">
+                        <Button variant="ghost" size="sm" onClick={() => handleApplyPizzeriaTemplate(tenant)} disabled={tplBusy} title="تجهيز قالب بيتزيريا نموذجي (منيو وأحجام ووصفات)" data-testid={`apply-pizzeria-template-${tenant.id}`}>
+                          <Store className="h-4 w-4 text-orange-600" />
+                        </Button>
                         <Button variant="ghost" size="sm" onClick={() => openWalletChargeDialog(tenant)} title="شحن المحفظة" data-testid={`wallet-charge-open-${tenant.id}`}>
                           <Wallet className="h-4 w-4 text-green-600" />
                         </Button>
