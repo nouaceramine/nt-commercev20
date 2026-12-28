@@ -19,13 +19,15 @@ services:
       - ./backups:/backups
       - ./legacy_uploads:/legacy_uploads
     restart: unless-stopped
+    stop_grace_period: 35s
     networks:
       - ntcommerce
 
   mongodb:
     image: mongo:7.0
     container_name: ntcommerce-mongodb
-    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all", "--wiredTigerCacheSizeGB", "1.5"]
+    stop_grace_period: 30s
     ulimits:
       nofile:
         soft: 65536

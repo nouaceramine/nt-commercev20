@@ -1572,6 +1572,11 @@ for _mod_path in _AUTO_REG_MODULES:
         print(f'[INIT] auto-registered {_mod_path}')
     except Exception as _e:
         print(f'[INIT] AUTO-SKIP {_mod_path}: {_e}')
+        try:
+            import logging as _lg
+            _lg.getLogger('nt.core').exception(f'[INIT] AUTO-SKIP {_mod_path} failed to register: {_e}')
+        except Exception:
+            pass
 
 # ============ ROUND 4: RESTORED & MISSING ENDPOINTS ============
 if "block_cashier" not in globals():

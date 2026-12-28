@@ -232,8 +232,8 @@ const DailyReportPage = lazy(() => import("./pages/DailyReportPage"));  // p273
 
 
 // Protected Route Component
-const ProtectedRoute = ({ children, adminOnly = false, tenantOnly = false, superAdminOnly = false, cashierBlocked = false, featureKey = null }) => {
-  const { isAuthenticated, loading, isAdmin, isSuperAdmin, isEffectiveSuperAdmin, isTenant, isCashier, isCook, user: _user, isFeatureEnabled } = useAuth();
+const ProtectedRoute = ({ children, adminOnly = false, tenantOnly = false, superAdminOnly = false, agentOnly = false, cashierBlocked = false, featureKey = null }) => {
+  const { isAuthenticated, loading, isAdmin, isSuperAdmin, isEffectiveSuperAdmin, isTenant, isCashier, isCook, isAgent, user: _user, isFeatureEnabled } = useAuth();
 
   if (loading) {
     return (
@@ -289,6 +289,10 @@ const ProtectedRoute = ({ children, adminOnly = false, tenantOnly = false, super
   }
 
   if (superAdminOnly && !isEffectiveSuperAdmin) {
+    return <Navigate to="/" replace />;
+  }
+
+  if (agentOnly && !isAgent) {
     return <Navigate to="/" replace />;
   }
 
@@ -431,7 +435,7 @@ function AppRoutes() {
       
       {/* Agent Dashboard */}
       <Route path="/dashboard" element={<DashboardRouter />} />
-      <Route path="/agent/dashboard" element={<AgentDashboardPage />} />
+      <Route path="/agent/dashboard" element={<ProtectedRoute agentOnly><AgentDashboardPage /></ProtectedRoute>} />
 
       {/* p160: legacy dashboard URLs redirect to the unified dashboard */}
       <Route path="/tenant/dashboard" element={<Navigate to="/" replace />} />
@@ -504,7 +508,7 @@ function AppRoutes() {
       <Route
         path="/digital-admin"
         element={
-          <ProtectedRoute>
+          <ProtectedRoute featureKey="digital_services">
             <DigitalAdminPage />
           </ProtectedRoute>
         }
@@ -657,7 +661,7 @@ function AppRoutes() {
       <Route
         path="/marketplace"
         element={
-          <ProtectedRoute>
+          <ProtectedRoute featureKey="ecommerce_hub">
             <MarketplacePage />
           </ProtectedRoute>
         }
@@ -669,7 +673,7 @@ function AppRoutes() {
       <Route path="/data-import-export" element={<ProtectedRoute><DataImportExportPage /></ProtectedRoute>} />
       <Route path="/import-wizard" element={<ProtectedRoute><ImportDataPage /></ProtectedRoute>} />  {/* p151 */}
       <Route path="/legacy-migration" element={<ProtectedRoute><LegacyMigrationPage /></ProtectedRoute>} />  {/* p349 */}
-      <Route path="/security-dashboard" element={<ProtectedRoute><SecurityDashboardPage /></ProtectedRoute>} />
+      <Route path="/security-dashboard" element={<ProtectedRoute superAdminOnly><SecurityDashboardPage /></ProtectedRoute>} />
       <Route path="/manager" element={<ProtectedRoute><ManagerDashboardPage /></ProtectedRoute>} />  {/* M11 */}
       <Route path="/crm" element={<ProtectedRoute featureKey="real_estate_crm"><CrmPage /></ProtectedRoute>} />  {/* M13 + p620: opt-in gate */}
       <Route path="/motherboard" element={<ProtectedRoute superAdminOnly><MotherboardPage /></ProtectedRoute>} />
@@ -867,7 +871,7 @@ function AppRoutes() {
       <Route
         path="/installments"
         element={
-          <ProtectedRoute>
+          <ProtectedRoute featureKey="credit_sales">
             <InstallmentsPage />
           </ProtectedRoute>
         }
@@ -956,7 +960,7 @@ function AppRoutes() {
       <Route
         path="/debts"
         element={
-          <ProtectedRoute adminOnly>
+          <ProtectedRoute adminOnly featureKey="credit_sales">
             <DebtsPage />
           </ProtectedRoute>
         }
@@ -989,7 +993,7 @@ function AppRoutes() {
       <Route
         path="/system-updates"
         element={
-          <ProtectedRoute adminOnly>
+          <ProtectedRoute superAdminOnly>
             <SystemUpdatesPage />
           </ProtectedRoute>
         }
@@ -1143,7 +1147,7 @@ function AppRoutes() {
       <Route
         path="/sim-management"
         element={
-          <ProtectedRoute adminOnly>
+          <ProtectedRoute adminOnly featureKey="recharge">
             <SimManagementPage />
           </ProtectedRoute>
         }

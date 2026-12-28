@@ -25,7 +25,8 @@ def create_sales_routes(db, get_current_user, get_tenant_admin, require_tenant) 
     @router.get("")
     async def get_sales(
         start_date: Optional[str] = None, end_date: Optional[str] = None,
-        customer_id: Optional[str] = None, user: dict = Depends(require_tenant)
+        customer_id: Optional[str] = None, limit: Optional[int] = None,
+        user: dict = Depends(require_tenant)
     ):
         query = {}
         if customer_id:
@@ -38,7 +39,13 @@ def create_sales_routes(db, get_current_user, get_tenant_admin, require_tenant) 
             else:
                 query["created_at"] = {"$lte": end_date}
         # P577: legacy-poisoned numbers must not blind the whole list
-        sales = await db.sales.find(query, {"_id": 0}).sort("created_at", -1).to_list(1000)
+        # p674: احترام limit عند تمريره ورفع السقف الصامت من 1000 إلى 10000
+        cur = db.sales.find(query, {"_id": 0}).sort("created_at", -1)
+        if limit is not None and int(limit) > 0:
+            _lim = min(int(limit), 10000)
+            sales = await cur.limit(_lim).to_list(_lim)
+        else:
+            sales = await cur.to_list(10000)
         return [sanitize_sale_numbers(s) for s in sales]
 
     # ── Paginated Sales ──

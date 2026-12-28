@@ -518,8 +518,13 @@ async def get_product_families(user: dict = Depends(require_tenant)):
         {"$group": {"_id": "$family_id", "n": {"$sum": 1}}},
     ]).to_list(None)
     _counts_map = {c["_id"]: c["n"] for c in _counts}
+    from datetime import datetime as _dt
     for family in families:
         family["product_count"] = _counts_map.get(family["id"], 0)
+        if isinstance(family.get("created_at"), _dt):
+            family["created_at"] = family["created_at"].isoformat()
+        elif family.get("created_at") is not None and not isinstance(family.get("created_at"), str):
+            family["created_at"] = str(family["created_at"])
 
     return [ProductFamilyResponse(**f) for f in families]
 

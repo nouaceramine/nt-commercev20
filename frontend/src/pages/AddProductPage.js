@@ -3,6 +3,7 @@ import { useState, useRef, useEffect } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import apiClient from '../lib/apiClient';
 import { useLanguage } from '../contexts/LanguageContext';
+import { useAuth } from '../contexts/AuthContext';
 import { Layout } from '../components/Layout';
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card';
 import { Button } from '../components/ui/button';
@@ -27,6 +28,8 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '../com
 const UOM_OPTIONS = ['U', 'KG', 'G', 'L', 'ML', 'M', 'CM', 'BOX', 'PKT'];
 
 export default function AddProductPage() {
+  const { isFeatureEnabled } = useAuth();
+  const ecomHubOn = isFeatureEnabled('ecommerce_hub');  // p674: لا استدعاء لشركات الشحن عند تعطيل المتجر
   const navigate = useNavigate();
   const { t, language, isRTL } = useLanguage();
   const BackArrow = isRTL ? ArrowRight : ArrowLeft;
@@ -139,8 +142,12 @@ export default function AddProductPage() {
       setFamilies(response.data);
       const brandsRes = await apiClient.get(`/product-brands`);  // p217
       setBrands(brandsRes.data);
-      const provRes = await apiClient.get(`/ecom/shipping/providers`).catch(() => ({ data: null }));  // p150
-      setShippingProviders((provRes.data?.providers || []).filter(pr => pr.key !== 'mock'));
+      if (ecomHubOn) {
+        const provRes = await apiClient.get(`/ecom/shipping/providers`).catch(() => ({ data: null }));  // p150
+        setShippingProviders((provRes.data?.providers || []).filter(pr => pr.key !== 'mock'));
+      } else {
+        setShippingProviders([]);
+      }
     } catch (error) {
       console.error('Error fetching families:', error);
     }

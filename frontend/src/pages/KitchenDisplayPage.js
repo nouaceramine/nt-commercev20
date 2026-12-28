@@ -12,7 +12,7 @@ import { toast } from "sonner";
 const COLS = [
   { status: "pending", label: "جديد", color: "text-amber-600" },
   { status: "preparing", label: "قيد التحضير", color: "text-blue-600" },
-  { status: "served", label: "جاهز", color: "text-emerald-600" },
+  { status: "served", label: "مُسلَّم (آخر 4 ساعات)", color: "text-emerald-600" },
 ];
 // p338: هوية مصدر الطلب — تُفرّق QR الزبون عن النادل والكاشير والتوصيل والمطبخ
 const SRC = {
@@ -205,9 +205,11 @@ export default function KitchenDisplayPage() {
     localStorage.setItem("kds_autoprint", v ? "1" : "0");
     toast.success(v ? "الطبع التلقائي مفعّل — كل طلب جديد يُطبع فورًا" : "الطبع التلقائي متوقف");
   };
+  const isRecentServedOrder = (o) => { const t = Date.parse(o?.updated_at || o?.created_at || "") || 0; return t > 0 && (Date.now() - t) <= 4 * 3600 * 1000; };
+
   const fetchOrders = useCallback(async () => {
     try {
-      const res = await apiClient.get("/restaurant/kitchen-orders?limit=2000");  // p671: لا اقتطاع صامت عند 200 طلب
+      const res = await apiClient.get("/restaurant/kitchen-orders?limit=2000&kds=1");  // p671: لا اقتطاع صامت عند 200 طلب
       setOrders((res.data || []).filter(x => !x.needs_approval));  // p644: طلبات QR تنتظر الموافقة في POS أولًا
       apiClient.get("/restaurant/kitchen-stats?days=1").then(r => setStats(r.data)).catch(() => {});  // p363
     } catch (_e) { /* عرض خفيف: لا إزعاج عند فشل جلب دوري */ }
@@ -633,7 +635,7 @@ export default function KitchenDisplayPage() {
       ) : loading ? <p className="text-muted-foreground">جارٍ التحميل...</p> : (
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           {COLS.map((col) => {
-            const list = orders.filter((o) => o.status === col.status && (srcFilter === 'all' || (o.source || 'pos') === srcFilter));  // p338
+            const list = orders.filter((o) => o.status === col.status && (srcFilter === 'all' || (o.source || 'pos') === srcFilter) && (col.status !== "served" || isRecentServedOrder(o)));  // p674  // p338
             return (
               <div key={col.status} className="space-y-3" data-testid={`kds-col-${col.status}`}>
                 <h2 className={`font-semibold flex items-center gap-2 ${col.color}`}>

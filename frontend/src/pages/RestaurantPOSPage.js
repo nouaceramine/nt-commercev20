@@ -112,6 +112,10 @@ export default function RestaurantPOSPage() {
   const [remSel, setRemSel] = useState([]);  // p621: «بدون» — مكوّنات يحذفها الزبون من الصنف المختار
   const [selVar, setSelVar] = useState(null);    // p561: المتغير/الحجم المختار داخل الحوار
   const [custPrice, setCustPrice] = useState(''); // p561: سعر مخصص (اختياري)
+  // p674-F1: تعديل سعر الحجم نهائياً في بطاقة المنتج (لجميع المنتجات ذات الأحجام)
+  const [sizePriceMode, setSizePriceMode] = useState(false);
+  const [sizePriceDrafts, setSizePriceDrafts] = useState({});
+  const [sizePriceSaving, setSizePriceSaving] = useState(false);
   const [sending, setSending] = useState(false);
   const [bill, setBill] = useState(null); // order being billed (table mode)
   const [discType, setDiscType] = useState('percent');
@@ -593,6 +597,39 @@ export default function RestaurantPOSPage() {
     setRemSel((o.removed || []).map(x => x.product_id));  // p621
     setCustPrice(basePrice !== (Number(p.retail_price) || 0) ? String(basePrice) : '');
   };
+  const modBaseKey = modFor ? modFor.base : null;
+  useEffect(() => { setSizePriceMode(false); setSizePriceDrafts({}); }, [modBaseKey]);
+  const saveSizePrices = async (onlyId = null) => {
+    if (!modFor || sizePriceSaving) return;
+    const targets = (modFor.variants || []).filter(v => {
+      if (onlyId && v.id !== onlyId) return false;
+      const raw = sizePriceDrafts[v.id];
+      if (raw === undefined || raw === '') return false;
+      const np = Number(raw);
+      return isFinite(np) && np > 0 && Math.abs(np - (Number(v.retail_price) || 0)) > 1e-9;
+    });
+    if (!targets.length) { toast.info(isAr ? 'لا توجد أسعار معدّلة لحفظها (السعر يجب أن يكون أكبر من 0)' : 'Aucun prix modifie valide'); return; }
+    setSizePriceSaving(true);
+    let okCount = 0;
+    try {
+      for (const v of targets) {
+        const np = Math.round(Number(sizePriceDrafts[v.id]) * 100) / 100;
+        await apiClient.put(`/products/${v.id}`, { retail_price: np });
+        okCount += 1;
+        const upd = (arr) => (arr || []).map(x => x.id === v.id ? { ...x, retail_price: np } : x);
+        setProducts(upd);
+        setModFor(prev => prev ? { ...prev, variants: upd(prev.variants) } : prev);
+        setSelVar(prev => (prev && prev.id === v.id) ? { ...prev, retail_price: np } : prev);
+        setSizePriceDrafts(prev => ({ ...prev, [v.id]: String(np) }));
+      }
+      toast.success(isAr ? `حُفظت أسعار ${okCount} حجم في قائمة الأسعار` : `${okCount} prix enregistres`);
+    } catch (e) {
+      toast.error((isAr ? 'تعذّر حفظ بعض الأسعار: ' : 'Echec sauvegarde: ') + errText(e));
+    } finally {
+      setSizePriceSaving(false);
+    }
+  };
+
   const total = cart.reduce((s, o) => s + o.price * o.qty, 0);
   const count = cart.reduce((s, o) => s + o.qty, 0);
 
@@ -1643,21 +1680,62 @@ export default function RestaurantPOSPage() {
               </div>
 
               {modFor.variants.length > 1 && (
-                <div>
-                  <p className="font-semibold text-sm mb-1">{isAr ? 'الحجم' : 'Taille'} *</p>
-                  <div className="flex flex-wrap gap-2">
-                    {modFor.variants.map(v => {
-                      const lblM = (dn(v)).match(SIZE_RE);  /* p602 */ const lbl = (lblM && (lblM[1] || lblM[2] || lblM[3])) || dn(v);  // p602
-                      const sel = selVar.id === v.id;
-                      return (
-                        <Button key={v.id} variant={sel ? 'default' : 'outline'}
-                          data-testid={`resto-size-${lbl}`}
-                          onClick={() => setSelVar(v)}>
-                          <span dir="ltr">{lbl}</span> — {fmt(v.retail_price)}
-                        </Button>
-                      );
-                    })}
+                <div data-testid="pos-size-section">
+                  <div className="flex items-center justify-between mb-1.5 gap-2 flex-wrap">
+                    <p className="font-semibold text-sm">{isAr ? 'الحجم' : 'Taille'} *</p>
+                    <Button type="button" variant={sizePriceMode ? 'secondary' : 'outline'} size="sm" className="h-8 text-xs"
+                      onClick={() => {
+                        if (!sizePriceMode) {
+                          const init = {};
+                          for (const v of modFor.variants) init[v.id] = String(v.retail_price ?? 0);
+                          setSizePriceDrafts(init);
+                        }
+                        setSizePriceMode(m => !m);
+                      }}
+                      data-testid="pos-size-price-mode-btn">
+                      {sizePriceMode ? (isAr ? 'رجوع لاختيار الحجم' : 'Retour au choix') : (isAr ? 'تعديل أسعار الأحجام' : 'Modifier les prix')}
+                    </Button>
                   </div>
+                  {!sizePriceMode ? (
+                    <div className="flex flex-wrap gap-2">
+                      {modFor.variants.map(v => {
+                        const lblM = (dn(v)).match(SIZE_RE);  /* p602 */ const lbl = (lblM && (lblM[1] || lblM[2] || lblM[3])) || dn(v);  // p602
+                        const sel = selVar.id === v.id;
+                        return (
+                          <Button key={v.id} type="button" variant={sel ? 'default' : 'outline'}
+                            data-testid={`resto-size-${lbl}`}
+                            onClick={() => { setSelVar(v); if (!editKey) setCustPrice(''); }}>
+                            <span dir="ltr">{lbl}</span> — {fmt(v.retail_price)}
+                          </Button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="space-y-2 rounded-xl border bg-muted/30 p-2.5" data-testid="pos-size-price-editor">
+                      <p className="text-xs text-muted-foreground">{isAr ? 'غيّر سعر كل حجم ثم اضغط «حفظ» — يُحفظ نهائياً في بطاقة المنتج ويُطبَّق على كل الأحجام والكاشير.' : 'Modifiez puis enregistrez — applique a tous les postes.'}</p>
+                      {modFor.variants.map(v => {
+                        const lblM = (dn(v)).match(SIZE_RE);
+                        const lbl = (lblM && (lblM[1] || lblM[2] || lblM[3])) || dn(v);
+                        return (
+                          <div key={v.id} className="flex items-center gap-2">
+                            <span className="flex-1 text-sm font-bold">{lbl}</span>
+                            <Input value={sizePriceDrafts[v.id] ?? ''}
+                              onChange={e => setSizePriceDrafts(prev => ({ ...prev, [v.id]: e.target.value.replace(/[^0-9.]/g, '') }))}
+                              inputMode="decimal" dir="ltr" className="w-28 text-center font-bold bg-white"
+                              data-testid={`pos-size-price-input-${lbl}`} />
+                            <Button type="button" size="sm" variant="outline" disabled={sizePriceSaving}
+                              onClick={() => saveSizePrices(v.id)} data-testid={`pos-size-price-save-${lbl}`}>
+                              {isAr ? 'حفظ' : 'OK'}
+                            </Button>
+                          </div>
+                        );
+                      })}
+                      <Button type="button" size="sm" className="w-full" disabled={sizePriceSaving}
+                        onClick={() => saveSizePrices(null)} data-testid="pos-size-prices-save-all">
+                        {sizePriceSaving ? (isAr ? 'جارٍ الحفظ...' : 'Enregistrement...') : (isAr ? 'حفظ جميع الأسعار المعدّلة' : 'Enregistrer tout')}
+                      </Button>
+                    </div>
+                  )}
                 </div>
               )}
 

@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import apiClient from '../lib/apiClient';
 import { useLanguage } from '../contexts/LanguageContext';
+import { useAuth } from '../contexts/AuthContext';
 import { Layout } from '../components/Layout';  // p530-D1: standalone /loyalty route
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '../components/ui/card';
 import { Button } from '../components/ui/button';
@@ -52,6 +53,8 @@ import {
 } from 'lucide-react';
 
 export default function LoyaltyPage() {
+  const { isFeatureEnabled } = useAuth();
+  const smsOn = isFeatureEnabled('sms');  // p674: SMS معطّل — لا استدعاء لحملات SMS
   const { language } = useLanguage();
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState('settings');
@@ -88,7 +91,7 @@ export default function LoyaltyPage() {
     try {
       const [settingsRes, campaignsRes, customersRes, reactRes] = await Promise.all([
         apiClient.get(`/loyalty/settings`),
-        apiClient.get(`/marketing/sms/campaigns`),
+        (smsOn ? apiClient.get(`/marketing/sms/campaigns`) : Promise.resolve({ data: [] })),  // p674
         apiClient.get(`/customers`),
         apiClient.get(`/loyalty/reactivation/settings`).catch(() => ({ data: null }))
       ]);

@@ -155,12 +155,13 @@ export const Layout = ({ children }) => {
   const navRef = useRef(null);
 
   // ── طلبات المتجر: شارة العدد + تنبيه صوتي عند وصول طلب جديد ──
+  const storeOrdersFeatureOn = isFeatureEnabled('ecommerce_hub');  // p674: قيمة حية تتبع تحميل features
   const [pendingStoreOrders, setPendingStoreOrders] = useState(0);
   const pendingOrdersRef = useRef(null);
   useEffect(() => {
     // p544: skip the ecom order poll entirely when the store feature is off —
     // otherwise /store/orders 403'd every 30s and the global red toast looped
-    if (!isFeatureEnabled('ecommerce_hub')) return;
+    if (!storeOrdersFeatureOn) return;
     const playBeep = () => {
       try {
         const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -199,7 +200,7 @@ export const Layout = ({ children }) => {
     tick();
     const timer = setInterval(tick, 30000);
     return () => clearInterval(timer);
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [storeOrdersFeatureOn]); // p674: يُلغي المؤقت فور تغيّر علامة المتجر
 
   // Fetch tenant branding (custom logo + name)
   useEffect(() => {
@@ -375,9 +376,8 @@ export const Layout = ({ children }) => {
   const fetchNotifications = async () => {
     if (isSuperAdmin) return;
     try {
-      // Generate automatic notifications first
-      await apiClient.post(`/notifications/generate`).catch(() => {});
-      // Then fetch all notifications
+      // p674: لا توليد كتابي عند كل فتح صفحة — التوليد أصبح محكوماً بكابح خادمي
+      // Fetch notifications read-only
       const response = await apiClient.get(`/notifications`);
       setNotifications(response.data);
     } catch (error) {

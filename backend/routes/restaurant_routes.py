@@ -910,6 +910,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         until: Optional[str] = None,
         for_pos: bool = False,  # p671: طلبات POS الحية فقط (لا طلبات سريعة مدفوعة قديمة)
         unpaid_closed: bool = False,  # p671: طلبات served غير المحصلة للمراجعة والتحصيل اليدوي
+        kds: bool = False,  # p674: وضع شاشة المطبخ — بلا ملغاة وبلا طلبات تنتظر موافقة الكاشير
         limit: int = 200,
         user: dict = Depends(get_current_user),
     ):
@@ -921,11 +922,13 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             .to_list(50)
         )
         for d in due:
-            await _orders().update_one(
-                {"id": d["id"]}, {"$set": {"status": "pending", "updated_at": _now()}}
+            # p674: حماية ذرية ضد التفعيل المزدوج عند تزامن استطلاعات GET
+            _up = await _orders().update_one(
+                {"id": d["id"], "status": "scheduled"}, {"$set": {"status": "pending", "updated_at": _now()}}
             )
-            d["status"] = "pending"
-            await _publish("kitchen_order.created", d, user)
+            if _up.modified_count:
+                d["status"] = "pending"
+                await _publish("kitchen_order.created", d, user)
         # p643: جاهزية تلقائية بلا شاشة مطبخ — الطلب المطبوع (preparing) يُعلَّم
         # «جاهز» (served) بعد auto_serve_minutes من آخر تحديث/طبع
         _as = (
@@ -980,6 +983,12 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         # p671: POS filters active orders in Mongo BEFORE limit — paid fast orders never crowd tables/QR
         if unpaid_closed:
             q = {"status": "served", "payment_status": {"$ne": "paid"}}
+        elif kds:
+            q["status"] = {"$in": ["pending", "preparing", "served"]}
+            q["needs_approval"] = {"$ne": True}
+            # p674: شاشة المطبخ تعرض نافذة آخر 24 ساعة فقط ما لم يُطلب بحث نصي صريح
+            if not (search and search.strip()):
+                q["created_at"] = {"$gte": _now() - timedelta(hours=24)}
         elif for_pos:
             q["status"] = {"$in": ["pending", "preparing", "pending_payment"]}
             pos_or = [
@@ -3914,6 +3923,8 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 continue
             # p599-001: الحقل الخام نفسه قد يكون مسمومًا (موروث ما قبل الجدران)
             out.append({**{k: v for k, v in w.items() if k != "portal_token"},
+                        "is_active": bool(w.get("active", True)),  # p674: توحيد active/is_active
+                        "wage_period": w.get("wage_period") or "daily",
                         "daily_wage": _fnum(w.get("daily_wage")),
                         "effective_daily_wage": _worker_eff_daily(w),
                         **await _worker_fin(w["id"])})  # p666: الرمز لا يُسرَّب في القوائم — يُجلب من /qr حصرًا
@@ -8558,11 +8569,13 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             .to_list(50)
         )
         for d in due:
-            await _orders().update_one(
-                {"id": d["id"]}, {"$set": {"status": "pending", "updated_at": _now()}}
+            # p674: حماية ذرية ضد التفعيل المزدوج عند تزامن استطلاعات GET
+            _up = await _orders().update_one(
+                {"id": d["id"], "status": "scheduled"}, {"$set": {"status": "pending", "updated_at": _now()}}
             )
-            d["status"] = "pending"
-            await _publish("kitchen_order.created", d, user)
+            if _up.modified_count:
+                d["status"] = "pending"
+                await _publish("kitchen_order.created", d, user)
         rows = (
             await _orders()
             .find({"status": "scheduled"})
@@ -11666,6 +11679,29 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         }
         await tdb.job_applications.insert_one(doc)
         doc.pop("_id", None)
+        # p674: إشعار فوري للمالك + بث حي عبر SSE (outbox -> Redis pub/sub) ليظهر الطلب بلا تحديث صفحة
+        try:
+            await tdb.notifications.insert_one({
+                "id": str(uuid.uuid4()),
+                "type": "job_application",
+                "title": f"طلب توظيف جديد: {name}",
+                "message": f"{name}" + (f" — {position}" if position else "") + f" ({phone})",
+                "reference_id": doc["id"],
+                "read": False,
+                "created_at": _now().isoformat(),
+            })
+        except Exception:
+            pass
+        try:
+            from services.outbox import outbox_write
+            from config.database import main_db as _main_db
+            await outbox_write(
+                _main_db, "job_application.created",
+                {"id": doc["id"], "name": name, "position": position},
+                tenant_id=tenant_id, source="restaurant",
+            )
+        except Exception:
+            pass
         return {"ok": True, "id": doc["id"]}
 
     @router.get("/public/board/{tenant_id}")
@@ -11703,9 +11739,18 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         # (مخزون سالب = شراء غير مسجَّل)، فلا يصح إظهار «نفدت» في المنيو العام
         _flex_gs = await tdb.settings.find_one({"id": "general"}, {"_id": 0, "auto_consume_recipe": 1})
         _flex = bool((_flex_gs or {}).get("auto_consume_recipe"))
+        # p674: اتحاد مصدري العائلات حتى لا تختفي عائلات product_families من الشاشة العامة
         _fam_docs = await tdb.families.find(
             {}, {"_id": 0, "id": 1, "name": 1, "name_ar": 1}
         ).to_list(500)
+        _seen_fids = {f.get("id") for f in _fam_docs if f.get("id")}
+        _pf_docs = await tdb.product_families.find(
+            {}, {"_id": 0, "id": 1, "name_en": 1, "name_ar": 1}
+        ).to_list(500)
+        for _pf in _pf_docs:
+            if _pf.get("id") and _pf["id"] not in _seen_fids:
+                _fam_docs.append({"id": _pf["id"], "name": _pf.get("name_en") or _pf.get("name_ar") or "", "name_ar": _pf.get("name_ar") or ""})
+                _seen_fids.add(_pf["id"])
         fams = {  # p602: French canonical key
             f["id"]: (f.get("name") or f.get("name_ar") or "")
             for f in _fam_docs

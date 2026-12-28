@@ -8,7 +8,7 @@ import os
 import time
 
 import jwt
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.responses import StreamingResponse
 
@@ -22,8 +22,13 @@ def create_events_routes(db, get_current_user, get_tenant_admin) -> dict:
     router = APIRouter(prefix="/events", tags=["events"])
 
     @router.get("/stream")
-    async def stream(token: str = Query(...)):
-        # EventSource cannot send Authorization headers; still run the full auth dependency.
+    async def stream(request: Request, token: str = Query(None)):
+        # p674: يدعم Authorization header (fetch SSE بلا JWT في الرابط/السجلات) مع توافق ?token= القديم
+        auth_h = request.headers.get("authorization") or ""
+        raw_token = token or (auth_h[7:].strip() if auth_h.lower().startswith("bearer ") else "")
+        if not raw_token:
+            raise HTTPException(status_code=401, detail="Missing token")
+        token = raw_token
         try:
             from utils.auth import SECRET_KEY, ALGORITHM, get_current_user as authenticate
             payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
@@ -34,7 +39,7 @@ def create_events_routes(db, get_current_user, get_tenant_admin) -> dict:
         credentials = HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
         user = await authenticate(credentials)
         tenant_id = user.get("tenant_id") or "platform"
-        expires_at = float(payload["exp"])
+        expires_at = float(payload.get("exp") or (time.time() + 3600))
         can_receive_platform = user.get("role") == "super_admin" or user.get("user_type") == "super_admin"
 
         async def gen():

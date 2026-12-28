@@ -27,6 +27,8 @@ def _is_transient_tx(exc) -> bool:
 
 logger = logging.getLogger(__name__)
 
+_GEN_THROTTLE = {}  # p674: {tenant_id: last_epoch_seconds}
+
 
 PRODUCT_EXCEL_HEADERS = [
     "الباركود", "الاسم (عربي)", "الاسم (إنجليزي)", "الوصف (عربي)",
@@ -204,9 +206,23 @@ def create_notifications_routes(db, require_tenant, get_tenant_admin, get_curren
         )
         return {"message": "Notification marked as read"}
 
+    # p674: كابح يمنع تكرار التوليد عبر التصفحات المتزامنة (مرة كل 15 دقيقة لكل مستأجر)
     @router.post("/notifications/generate")
     async def generate_auto_notifications(user: dict = Depends(require_tenant)):
         """Generate automatic notifications for low stock and due debts"""
+        # p674: قفل ذري في Redis (SET NX EX) يعمل عبر جميع عمال uvicorn الأربعة
+        import os as _os
+        _tid = user.get("tenant_id") or user.get("sub") or "unknown"
+        _locked = False
+        try:
+            import redis.asyncio as _aredis
+            _r = _aredis.from_url(_os.environ.get("REDIS_URL", "redis://localhost:6379/0"))
+            _locked = bool(await _r.set(f"notif_gen_lock:{_tid}", "1", nx=True, ex=900))
+            await _r.aclose()
+        except Exception:
+            _locked = True  # عند غياب Redis لا نمنع الميزة
+        if not _locked:
+            return {"message": "Skipped recent run", "created": 0, "throttled": True, "notifications_created": []}
         notifications_created = []
 
         # p518: race-safe idempotency — the frontend Layout calls this before every
@@ -246,18 +262,20 @@ def create_notifications_routes(db, require_tenant, get_tenant_admin, get_curren
         await _ensure_unread_index()
 
         # 1. Low stock notifications
-        low_stock_products = await db.products.find(low_stock_filter()).to_list(100)
+        # p674: استثناء الأصناف غير المخزونية (الأطباق بوصفاتها) من تنبيهات النقص دون تغيير عقد low_stock_filter
+        low_stock_products = await db.products.find({"$and": [low_stock_filter(), {"is_non_stockable": {"$ne": True}}]}).to_list(100)
 
         for product in low_stock_products:
             product_id = product.get("id")
             if not product_id:
                 continue
             quantity = product.get("quantity", 0)
-            # Check if notification already exists for this product
+            # p674: عدم إعادة إنشاء تنبيه نفس المنتج خلال 24 ساعة حتى لو قرأه المستخدم سابقاً
+            _day_ago_iso = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
             existing = await db.notifications.find_one({
                 "type": "low_stock",
                 "reference_id": product_id,
-                "read": False
+                "created_at": {"$gte": _day_ago_iso}
             })
             if not existing:
                 notif = {

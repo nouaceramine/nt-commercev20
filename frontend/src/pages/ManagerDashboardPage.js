@@ -2,6 +2,7 @@ import _React, { useState, useEffect, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import apiClient from '../lib/apiClient';
 import { useLanguage } from '../contexts/LanguageContext';
+import { useAuth } from '../contexts/AuthContext';
 import { Layout } from '../components/Layout';
 import { Card, CardContent } from '../components/ui/card';
 import { Button } from '../components/ui/button';
@@ -18,6 +19,8 @@ import {
 // M11: Manager PWA dashboard (لوحة المدير) — mobile-first KPI cockpit.
 // Read-only aggregation over existing endpoints; safe to poll.
 const ManagerDashboardPage = () => {
+  const { isFeatureEnabled } = useAuth();
+  const creditSalesOn = isFeatureEnabled('credit_sales');  // p674
   const { language } = useLanguage();
   const isAr = language === 'ar';
   const cur = isAr ? 'دج' : 'DA';
@@ -40,7 +43,7 @@ const ManagerDashboardPage = () => {
         apiClient.get('/dashboard/sales-stats'),
         apiClient.get('/dashboard/profit-stats'),
         apiClient.get('/dashboard/alerts'),
-        apiClient.get('/debts/summary'),
+        (creditSalesOn ? apiClient.get('/debts/summary') : Promise.resolve({ data: null })),  // p674
         apiClient.get('/tasks/stats/summary'),
         apiClient.get('/dashboard/sales-chart'),
       ]);
@@ -56,7 +59,7 @@ const ManagerDashboardPage = () => {
     } finally {
       setLoading(false);
     }
-  }, [isAr]);
+  }, [isAr, creditSalesOn]);
 
   useEffect(() => { loadAll(); }, [loadAll]);
   useEffect(() => {

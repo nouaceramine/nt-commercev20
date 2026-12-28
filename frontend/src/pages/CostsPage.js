@@ -5,6 +5,7 @@ import { useState, useEffect, useCallback, useMemo } from 'react';
 import apiClient from '../lib/apiClient';
 import { errText } from '../lib/errorText';
 import { useLanguage } from '../contexts/LanguageContext';
+import { onEvent, startRealtime } from '../lib/realtime';
 import { useLocation, useNavigate } from 'react-router-dom';
 import WorkersPage from './WorkersPage';
 import ExpensesPage from './ExpensesPage';
@@ -116,6 +117,41 @@ export default function CostsPage() {
   }, [date]);
 
   useEffect(() => { fetchAll(); }, [fetchAll]);
+
+  // p674-F2: جلب خفيف لطلبات التوظيف فقط + تحديث فوري عبر أحداث SSE واستطلاع احتياطي كل 12 ثانية
+  const fetchApps = useCallback(async () => {
+    try {
+      const r = await apiClient.get('/restaurant/job-applications');
+      setApps(r.data);
+      return r.data;
+    } catch (_e) { return null; }
+  }, []);
+
+  useEffect(() => {
+    try { startRealtime(); } catch (_e) {}
+    let baselineNew = null;
+    const tick = async () => {
+      const d = await fetchApps();
+      if (d && d.counts) {
+        const nNew = Number(d.counts.new || 0);
+        if (baselineNew !== null && nNew > baselineNew) {
+          toast.success(isAr ? `وصلت ${nNew - baselineNew} طلبات توظيف جديدة` : `${nNew - baselineNew} nouvelles candidatures`);
+        }
+        baselineNew = nNew;
+      }
+    };
+    tick();
+    const un = onEvent('job_application.created', (payload) => {
+      baselineNew = null;
+      fetchApps();
+      toast.success(isAr ? `طلب توظيف جديد: ${(payload && payload.name) || ''}` : 'Nouvelle candidature reçue');
+    });
+    const timer = setInterval(() => { if (!document.hidden) tick(); }, 12000);
+    const onVis = () => { if (!document.hidden) tick(); };
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('focus', onVis);
+    return () => { clearInterval(timer); try { un && un(); } catch (_e) {} document.removeEventListener('visibilitychange', onVis); window.removeEventListener('focus', onVis); };
+  }, [fetchApps, isAr]);
 
   const toggleAtt = async (w) => {
     try {
@@ -472,7 +508,11 @@ export default function CostsPage() {
         <Dialog open={appsOpen} onOpenChange={setAppsOpen}>
           <DialogContent dir="rtl" className="max-w-2xl max-h-[85vh] overflow-y-auto" data-testid="costs-apps-dialog">
             <DialogHeader>
-              <DialogTitle className="flex items-center gap-2"><Briefcase className="h-4 w-4" />{isAr ? 'طلبات التوظيف الواردة' : 'Candidatures'}</DialogTitle>
+              <DialogTitle className="flex items-center gap-2"><Briefcase className="h-4 w-4" />{isAr ? 'طلبات التوظيف الواردة' : 'Candidatures'}
+                <span className="mr-auto inline-flex items-center gap-1 text-[11px] font-normal text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-full px-2 py-0.5" data-testid="costs-apps-live-indicator">
+                  <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />{isAr ? 'مباشر — يتحدّث تلقائياً' : 'En direct'}
+                </span>
+              </DialogTitle>
             </DialogHeader>
             <div className="space-y-3">
               {jobsUrl && (

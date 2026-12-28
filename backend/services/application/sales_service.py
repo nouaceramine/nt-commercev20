@@ -143,6 +143,15 @@ async def _create_sale_impl(db, s, user: dict, _tx) -> dict:
     if s.payment_type in ["credit", "partial"] and not s.customer_id:
         raise HTTPException(status_code=400, detail="Customer required for credit sale")
 
+    # p674: منع بيع نقدي بمبلغ ناقص بلا زبون — يُحسب قبل أي خصم مخزون أو أثر جانبي
+    _early_dfee = float(s.delivery.fee or 0) if (s.delivery and s.delivery.enabled) else 0.0
+    _early_rem = round(float(s.total or 0) + _early_dfee - float(s.paid_amount or 0), 2)
+    if _early_rem > 0.01 and not s.customer_id and s.payment_type not in ("credit", "installment"):
+        raise HTTPException(
+            status_code=400,
+            detail="لا يُقبل نقص الدفع بدون زبون مسجّل — استلم المبلغ كاملاً أو اختر زبوناً للدين",
+        )
+
     # ── Atomic stock claim (all-or-nothing) — BEFORE any side effect ──
     # Same pattern as services/digital_inventory.claim_codes: conditional
     # find_one_and_update per product; any shortfall rolls back prior claims
@@ -180,6 +189,22 @@ async def _create_sale_impl(db, s, user: dict, _tx) -> dict:
             )
 
     _pre_qty = {}  # p503: global quantity per product BEFORE the claim (location init)
+    # p674: منع الخصم المزدوج — الصنف ذو الوصفة يُخصم عبر مكونات وصفته فقط (p303)
+    if _claim_qty:
+        _recipe_pids = set()
+        async for _rd in db.recipes.find(
+            {"product_id": {"$in": list(_claim_qty.keys())}, "components": {"$exists": True, "$ne": []}},
+            {"_id": 0, "product_id": 1},
+        ):
+            if _rd.get("product_id"):
+                _recipe_pids.add(_rd["product_id"])
+        for _rp in _recipe_pids:
+            _claim_qty.pop(_rp, None)
+        if _recipe_pids and _claim_variants:
+            for _vk in list(_claim_variants.keys()):
+                if _vk[0] in _recipe_pids:
+                    _claim_variants.pop(_vk, None)
+
     for pid, qty in _claim_qty.items():
         product = await db.products.find_one({"id": pid}, {"_id": 0, "name_ar": 1, "name_en": 1, "quantity": 1, "is_non_stockable": 1})
         # p494: a referenced product must EXIST — ghosts were silently exempt
