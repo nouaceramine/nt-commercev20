@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "policy": {
+    "scope_dirs": [
+      "routes",
+      "services",
+      "core",
+      "utils",
+      "robots",
+      "middleware"
+    ],
+    "excluded": [
+      "tests",
+      "__pycache__"
+    ],
+    "max_function_lines_target": 120,
+    "ratchet_metrics": [
+      "functions_over_120_lines",
+      "max_function_lines",
+      "bare_except_clauses",
+      "max_cyclomatic_complexity"
+    ],
+    "rule": "Caps never increase unless explicitly rebaselined after verified refactoring. P681 unified across staging+prod."
+  },
+  "metrics": {
+    "files_count": 342,
+    "total_lines": 112344,
+    "functions_total": 3820,
+    "functions_over_120_lines": 184,
+    "max_function_lines": 11386,
+    "bare_except_clauses": 0,
+    "max_cyclomatic_complexity": 170
+  }
+}

@@ -387,8 +387,9 @@ async def handle_tenant_subscription_expired(event: Event) -> None:
     )
     # Email notification (best-effort — handler must not crash on email failure)
     try:
-        tenant = await main_db.saas_tenants.find_one({"id": tenant_id}, {"_id": 0, "email": 1, "name": 1, "company_name": 1})
-        if tenant and tenant.get("email"):
+        tenant = await main_db.saas_tenants.find_one({"id": tenant_id}, {"_id": 0, "email": 1, "name": 1, "company_name": 1, "is_test": 1, "is_permanent_test": 1})
+        from services.email_service import should_send_automated_tenant_email
+        if tenant and should_send_automated_tenant_email(tenant, tenant.get("email")):
             from services.email_service import EmailService
             email_svc = EmailService()
             subject = "انتهاء اشتراكك في NT Commerce"

@@ -222,7 +222,8 @@ class ReportRobot:
                 )
                 html = self._daily_html(report)
                 email = tenant.get("email")
-                if email:
+                from services.email_service import should_send_automated_tenant_email
+                if should_send_automated_tenant_email(tenant, email):
                     await self.email.send_email(email, f"التقرير اليومي - {day_key}", html)
             except Exception as e:
                 logger.error(f"Daily report failed for {tenant.get('id')}: {e}")
@@ -267,7 +268,8 @@ class ReportRobot:
                 self.stats["reports_generated"] += 1
                 html = self._weekly_html(report)
                 email = tenant.get("email")
-                if email:
+                from services.email_service import should_send_automated_tenant_email
+                if should_send_automated_tenant_email(tenant, email):
                     await self.email.send_email(email, f"التقرير الاسبوعي - {week_key}", html)
             except Exception as e:
                 logger.error(f"Weekly report failed for {tenant.get('id')}: {e}")

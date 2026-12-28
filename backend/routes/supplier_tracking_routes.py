@@ -143,6 +143,29 @@ def create_supplier_tracking_routes(db, get_current_user, get_tenant_admin) -> d
             raise HTTPException(status_code=404, detail="العنصر غير موجود")
         return {"message": "تم الحذف"}
 
+    async def _resolve_missing_product_ids(items):
+        """P681: fill product_id on lines that carry only product_name via exact
+        catalog match (name / name_ar / name_en). Leaves non-matching name-only
+        lines unchanged at create so they can be edited, but receive will refuse
+        to mark an order received with an unlinked line (no more silent stock skip)."""
+        out = []
+        for it in items:
+            if not isinstance(it, dict):
+                out.append(it)
+                continue
+            d = dict(it)
+            if not d.get("product_id"):
+                nm = str(d.get("product_name") or "").strip()
+                if nm:
+                    p = await db.products.find_one(
+                        {"$or": [{"name": nm}, {"name_ar": nm}, {"name_en": nm}]},
+                        {"_id": 0, "id": 1},
+                    )
+                    if p:
+                        d["product_id"] = p["id"]
+            out.append(d)
+        return out
+
     # ── Supplier Orders ──
     @router.post("/orders")
     async def create_order(data: SupplierOrderCreate, admin: dict = Depends(get_tenant_admin)):
@@ -167,10 +190,12 @@ def create_supplier_tracking_routes(db, get_current_user, get_tenant_admin) -> d
         if not math.isfinite(total) or total > 1e18:
             # p601-003: defense in depth — never store a non-finite total.
             raise HTTPException(status_code=422, detail="إجمالي الطلبية يفيض عن النطاق الآمن")
+        _resolved_order_items = await _resolve_missing_product_ids(data.items)
         order = {
             "id": str(uuid.uuid4()),
             "order_number": order_number,
             **data.dict(),
+            "items": _resolved_order_items,
             "status": "pending",
             "total_amount": total,
             "created_by": admin.get("name", admin.get("email", "")),
@@ -249,6 +274,7 @@ def create_supplier_tracking_routes(db, get_current_user, get_tenant_admin) -> d
             if current.get("status") == "received":
                 raise HTTPException(status_code=400, detail="لا يمكن تعديل بنود طلبية مستلمة")
             _validate_items(updates["items"])
+            updates["items"] = await _resolve_missing_product_ids(updates["items"])
             updates["total_amount"] = sum(
                 float(i.get("quantity", 0)) * float(i.get("unit_price", 0))
                 for i in updates["items"])
@@ -303,8 +329,24 @@ def create_supplier_tracking_routes(db, get_current_user, get_tenant_admin) -> d
                                     raise HTTPException(
                                         status_code=400,
                                         detail="بنود الطلبية تحمل قيماً خارج النطاق الآمن (بيانات موروثة تالفة) — يلزم إصلاح البيانات")
-                                if not pid or qty <= 0:
+                                if qty <= 0:
                                     continue
+                                if not pid and str(it.get("product_name") or "").strip():
+                                    # P681: legacy name-only lines (or lines whose link was
+                                    # lost) resolve by exact name at receive instead of
+                                    # being silently skipped.
+                                    _pnm = str(it.get("product_name")).strip()
+                                    _pm = await db.products.find_one(
+                                        {"$or": [{"name": _pnm}, {"name_ar": _pnm}, {"name_en": _pnm}]},
+                                        {"_id": 0, "id": 1}, session=_tx)
+                                    if _pm:
+                                        pid = _pm["id"]
+                                if not pid:
+                                    # P681: abort transaction — never mark received with
+                                    # skipped stock. User fixes order items and retries.
+                                    raise HTTPException(
+                                        status_code=400,
+                                        detail="بند الطلبية بلا منتج مطابق في الكتالوج — حدّث البنود بمعرف المنتج قبل تأكيد الاستلام")
                                 product = await db.products.find_one({"id": pid}, {"_id": 0}, session=_tx)
                                 if not product:
                                     # p588-008: the silent skip used to mark

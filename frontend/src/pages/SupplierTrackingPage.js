@@ -23,7 +23,9 @@ export default function SupplierTrackingPage() {
   const [showCreateOrder, setShowCreateOrder] = useState(false);
   const [goodsForm, setGoodsForm] = useState({ supplier_id: '', product_id: '', purchase_price: 0, quality_rating: 5, is_preferred: false });
   const [orderForm, setOrderForm] = useState({ supplier_id: '', items: [], notes: '' });
-  const [orderItem, setOrderItem] = useState({ product_name: '', quantity: 1, unit_price: 0 });
+  const [orderItem, setOrderItem] = useState({ product_id: '', product_name: '', quantity: 1, unit_price: 0 });
+  const [products, setProducts] = useState([]);
+  const [suppliers, setSuppliers] = useState([]);
 
   const token = localStorage.getItem('token');
   const headers = { Authorization: `Bearer ${token}` };
@@ -45,29 +47,68 @@ export default function SupplierTrackingPage() {
 
   useEffect(() => { fetchData(); }, [fetchData]);
 
+  // P681: load catalog products & suppliers for pickers (best-effort, non-blocking)
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const r = await apiClient.get('/products?limit=5000');
+        if (!cancelled) setProducts(Array.isArray(r.data) ? r.data : (r.data?.items || []));
+      } catch (_e) {}
+      try {
+        const r = await apiClient.get('/suppliers?limit=1000');
+        if (!cancelled) setSuppliers(Array.isArray(r.data) ? r.data : (r.data?.items || []));
+      } catch (_e) {}
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
   const addGoods = async () => {
     try {
       await apiClient.post(`/supplier-tracking/goods`, goodsForm, { headers });
       toast.success(isAr ? 'تم الإضافة' : 'Ajouté');
       setShowAddGoods(false);
       fetchData();
-    } catch (_e) { toast.error('Error'); }
+    } catch (err) { toast.error(err?.response?.data?.detail || (isAr ? 'تعذّر حفظ الربط' : 'Erreur')); }
   };
 
   const addOrderItem = () => {
-    if (!orderItem.product_name) return;
+    if (!orderItem.product_name || orderItem.quantity <= 0) return;
     setOrderForm(prev => ({ ...prev, items: [...prev.items, { ...orderItem }] }));
-    setOrderItem({ product_name: '', quantity: 1, unit_price: 0 });
+    setOrderItem({ product_id: '', product_name: '', quantity: 1, unit_price: 0 });
   };
 
+  const onPickOrderProduct = (pid) => {
+    const p = products.find(x => x.id === pid);
+    if (!p) { setOrderItem(prev => ({ ...prev, product_id: '', product_name: '' })); return; }
+    setOrderItem(prev => ({
+      ...prev,
+      product_id: p.id,
+      product_name: p.name_ar || p.name || p.name_en || '',
+      unit_price: Number(p.purchase_price) || 0,
+    }));
+  };
+
+  const onPickGoodsProduct = (pid) => {
+    const p = products.find(x => x.id === pid);
+    setGoodsForm(prev => ({
+      ...prev,
+      product_id: pid,
+      ...(!prev.purchase_price && p ? { purchase_price: Number(p.purchase_price) || 0 } : {}),
+    }));
+  };
+
+  const selCls = 'bg-card border border-border rounded-md text-foreground text-sm h-10 px-2 w-full';
+
   const createOrder = async () => {
+    if (!orderForm.supplier_id) { toast.error(isAr ? 'اختر المورد أولاً' : 'Choisissez un fournisseur'); return; }
     try {
       await apiClient.post(`/supplier-tracking/orders`, orderForm, { headers });
       toast.success(isAr ? 'تم إنشاء الطلب' : 'Commande créée');
       setShowCreateOrder(false);
       setOrderForm({ supplier_id: '', items: [], notes: '' });
       fetchData();
-    } catch (_e) { toast.error('Error'); }
+    } catch (err) { toast.error(err?.response?.data?.detail || (isAr ? 'تعذّر إنشاء الطلب' : 'Erreur')); }
   };
 
   const statusColor = (s) => ({ pending: 'bg-amber-500/10 text-amber-400', shipped: 'bg-blue-500/10 text-blue-400', delivered: 'bg-emerald-500/10 text-emerald-400', cancelled: 'bg-red-500/10 text-red-400' }[s] || 'bg-gray-500/10 text-muted-foreground');
@@ -144,8 +185,14 @@ export default function SupplierTrackingPage() {
           <DialogContent className="bg-background border-border text-foreground max-w-md">
             <DialogHeader><DialogTitle>{isAr ? 'ربط منتج بمورد' : 'Lier produit'}</DialogTitle></DialogHeader>
             <div className="space-y-4">
-              <Input placeholder={isAr ? 'معرف المورد' : 'ID Fournisseur'} value={goodsForm.supplier_id} onChange={e => setGoodsForm({...goodsForm, supplier_id: e.target.value})} className="bg-card border-border" />
-              <Input placeholder={isAr ? 'معرف المنتج' : 'ID Produit'} value={goodsForm.product_id} onChange={e => setGoodsForm({...goodsForm, product_id: e.target.value})} className="bg-card border-border" />
+              <select data-testid="goods-supplier-select" className={selCls} value={goodsForm.supplier_id} onChange={e => setGoodsForm({...goodsForm, supplier_id: e.target.value})}>
+                <option value="">{isAr ? '— اختر المورد —' : '— Fournisseur —'}</option>
+                {suppliers.map(s => <option key={s.id} value={s.id}>{s.name || s.id}</option>)}
+              </select>
+              <select data-testid="goods-product-select" className={selCls} value={goodsForm.product_id} onChange={e => onPickGoodsProduct(e.target.value)}>
+                <option value="">{isAr ? '— اختر المنتج —' : '— Produit —'}</option>
+                {products.map(p => <option key={p.id} value={p.id}>{p.name_ar || p.name || p.id}</option>)}
+              </select>
               <Input type="number" placeholder={isAr ? 'سعر الشراء' : 'Prix d\'achat'} value={goodsForm.purchase_price} onChange={e => setGoodsForm({...goodsForm, purchase_price: parseFloat(e.target.value) || 0})} className="bg-card border-border" />
               <Button onClick={addGoods} className="w-full">{isAr ? 'حفظ' : 'Enregistrer'}</Button>
             </div>
@@ -157,17 +204,24 @@ export default function SupplierTrackingPage() {
           <DialogContent className="bg-background border-border text-foreground max-w-md">
             <DialogHeader><DialogTitle>{isAr ? 'طلب جديد' : 'Nouvelle commande'}</DialogTitle></DialogHeader>
             <div className="space-y-4">
-              <Input placeholder={isAr ? 'معرف المورد' : 'ID Fournisseur'} value={orderForm.supplier_id} onChange={e => setOrderForm({...orderForm, supplier_id: e.target.value})} className="bg-card border-border" />
+              <select data-testid="order-supplier-select" className={selCls} value={orderForm.supplier_id} onChange={e => setOrderForm({...orderForm, supplier_id: e.target.value})}>
+                <option value="">{isAr ? '— اختر المورد —' : '— Fournisseur —'}</option>
+                {suppliers.map(s => <option key={s.id} value={s.id}>{s.name || s.id}</option>)}
+              </select>
               <div className="border border-border rounded p-3 space-y-2">
                 <p className="text-xs text-muted-foreground">{isAr ? 'المنتجات' : 'Produits'} ({orderForm.items.length})</p>
-                <div className="flex gap-2">
-                  <Input placeholder={isAr ? 'اسم المنتج' : 'Produit'} value={orderItem.product_name} onChange={e => setOrderItem({...orderItem, product_name: e.target.value})} className="bg-card border-border text-sm" />
-                  <Input type="number" placeholder={isAr ? 'كمية' : 'Qté'} value={orderItem.quantity} onChange={e => setOrderItem({...orderItem, quantity: parseInt(e.target.value) || 1})} className="bg-card border-border w-20 text-sm" />
-                  <Button size="sm" onClick={addOrderItem}><Plus className="w-3 h-3" /></Button>
+                <select data-testid="order-product-select" className={selCls} value={orderItem.product_id} onChange={e => onPickOrderProduct(e.target.value)}>
+                  <option value="">{isAr ? '— اختر منتجًا من الكتالوج —' : '— Produit —'}</option>
+                  {products.map(p => <option key={p.id} value={p.id}>{p.name_ar || p.name || p.id}</option>)}
+                </select>
+                <div className="flex gap-2 items-center">
+                  <Input type="number" min="0" placeholder={isAr ? 'سعر' : 'Prix'} data-testid="order-unit-price-input" value={orderItem.unit_price} onChange={e => setOrderItem({...orderItem, unit_price: parseFloat(e.target.value) || 0})} className="bg-card border-border w-20 text-sm" />
+                  <Input type="number" min="1" placeholder={isAr ? 'كمية' : 'Qté'} value={orderItem.quantity} onChange={e => setOrderItem({...orderItem, quantity: parseInt(e.target.value) || 1})} className="bg-card border-border w-20 text-sm" />
+                  <Button size="sm" data-testid="order-add-item-btn" onClick={addOrderItem}><Plus className="w-3 h-3" /></Button>
                 </div>
-                {orderForm.items.map((it, i) => <p key={`order-item-${it.product_name}-${i}`} className="text-xs text-muted-foreground">{it.product_name} x{it.quantity}</p>)}
+                {orderForm.items.map((it, i) => <p key={`order-item-${it.product_name}-${i}`} data-testid={`order-line-${i}`} className="text-xs text-muted-foreground">{it.product_name} x{it.quantity} ({it.unit_price})</p>)}
               </div>
-              <Button onClick={createOrder} className="w-full">{isAr ? 'إنشاء الطلب' : 'Créer commande'}</Button>
+              <Button onClick={createOrder} data-testid="order-create-submit" className="w-full">{isAr ? 'إنشاء الطلب' : 'Créer commande'}</Button>
             </div>
           </DialogContent>
         </Dialog>

@@ -342,6 +342,25 @@ class EmailService:
         return True
 
 
+def should_send_automated_tenant_email(tenant: dict, email: str) -> bool:
+    """P681: policy for AUTOMATED bulk/notice emails to tenants (daily/weekly reports,
+    subscription expiry notices). Never fire at platform-owned demo mailboxes
+    (@nt-commerce.net) or test/TEST-* tenants — protects Resend domain reputation
+    and prevents bounce loops on intentional suppression entries."""
+    if not isinstance(tenant, dict):
+        return False
+    em = (email or "").strip().lower()
+    if not em or "@" not in em:
+        return False
+    if em.endswith("@nt-commerce.net"):
+        return False
+    if tenant.get("is_test") or tenant.get("is_permanent_test"):
+        return False
+    if str(tenant.get("name") or "").upper().startswith("TEST-"):
+        return False
+    return True
+
+
 # Module-level convenience wrapper used by other routers.
 # Accepts either `html=` or `body=` (plain-text body is auto-wrapped in <pre>).
 _default_service = EmailService()
@@ -386,6 +405,7 @@ __all__ = [
     "get_email_provider",
     "get_email_provider_async",
     "invalidate_email_settings_cache",
+    "should_send_automated_tenant_email",
     "RESEND_AVAILABLE",
     "SENDGRID_AVAILABLE",
     "BREVO_AVAILABLE",
