@@ -10815,20 +10815,24 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
 
     async def _qr_tenant(tenant_id: str):
         from config.database import main_db as _mdb
+        from core.business_profiles import get_effective_features
 
         t = await _mdb.saas_tenants.find_one(
             {"id": tenant_id},
             {
                 "_id": 0,
+                "id": 1,
                 "name": 1,
                 "company_name": 1,
-                "features_override": 1,
                 "is_active": 1,
             },
         )
         if not t or t.get("is_active") is False:
             raise HTTPException(status_code=404, detail="غير موجود")
-        if not (t.get("features_override") or {}).get("restaurant"):
+        # P679: use canonical effective features — features_override is intentionally {} for
+        # tenants following their live business profile (restaurant=True from profile).
+        eff = await get_effective_features(_mdb, tenant_id)
+        if not eff.get("restaurant"):
             raise HTTPException(status_code=404, detail="غير موجود")
         return t
 

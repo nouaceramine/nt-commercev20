@@ -259,6 +259,8 @@ def create_display_routes(db, main_db, get_tenant_db, get_current_user, get_tena
         await get_tenant_db(t["id"]).display_screens.update_one(
             {"token": token}, {"$set": {"last_seen": _now()}}
         )
+        from core.business_profiles import get_effective_features as _get_eff_disp
+        _has_rest_eff = bool((await _get_eff_disp(main_db, t["id"])).get("restaurant"))
         _biz = t.get("company_name") or t.get("name") or ""
         return {
             "name": s.get("name") or "شاشة عرض",
@@ -266,7 +268,7 @@ def create_display_routes(db, main_db, get_tenant_db, get_current_user, get_tena
             "tenant_id": t["id"],
             "restaurant_name": _biz,   # توافق p322
             "business_name": _biz,     # p329
-            "has_restaurant": bool((t.get("features_override") or {}).get("restaurant")),  # p329
+            "has_restaurant": _has_rest_eff,  # p329 / P679: canonical effective features
             "product_ids": s.get("product_ids") or [],   # p333
             "grid_layout": s.get("grid_layout") or 0,    # p333
             "menu_families": s.get("menu_families") or [],  # p552
