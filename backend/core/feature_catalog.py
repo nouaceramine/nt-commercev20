@@ -160,6 +160,13 @@ def resolve_features_sync(plan_doc: Optional[dict], tenant_doc: Optional[dict], 
     if isinstance(enforce_plan, bool) and enforce_plan:
         _apply_layer_with_aliases(fmap, translate_plan_features(plan.get("features") or {}))
 
+    # P678: paid-plan entitlement grant — Enterprise plans include has_ecommerce=True.
+    # Unlock ecommerce_hub for entitled tenants even when legacy plan_restrictions_enforced
+    # is unset. Layers 3 & 4 (features_override / features_manual_override) below still win.
+    _pf_grant = plan.get("features") if isinstance(plan.get("features"), dict) else {}
+    if _pf_grant.get("has_ecommerce") is True:
+        _apply_layer_with_aliases(fmap, {"ecommerce_hub": True})
+
     allowed_input = CANONICAL_FEATURE_KEYS | _ALL_ALIAS_KEYS
 
     # Layer 3: legacy features_override (transition — existing tenants keep explicit values)

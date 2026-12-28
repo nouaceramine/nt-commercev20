@@ -2014,3 +2014,38 @@ async def _p677_auto_migrations_startup():
         _aio.create_task(_run_startup_migrations())
     except Exception:
         pass
+
+
+# P678: aggregated lightweight onboarding status for the E-Commerce Hub quick-start card.
+@app.get("/api/ecom/onboarding-status")
+async def get_ecom_onboarding_status(current_user: dict = Depends(get_current_user)):
+    tid = current_user.get("tenant_id")
+    if not tid:
+        raise HTTPException(status_code=400, detail="Tenant context required")
+    from config.database import get_tenant_db as _get_tdb_ecom, main_db as _mdb_ecom
+    tdb = _get_tdb_ecom(tid)
+    tdoc = await _mdb_ecom.saas_tenants.find_one({"id": tid}, {"_id": 0, "plan_id": 1, "business_type": 1}) or {}
+    plan = await _mdb_ecom.saas_plans.find_one({"id": tdoc.get("plan_id")}, {"_id": 0, "name": 1, "name_ar": 1, "features.has_ecommerce": 1}) or {}
+    st = await tdb.store_settings.find_one({}, {"_id": 0, "enabled": 1, "store_slug": 1, "store_name": 1, "delivery_rates": 1, "delivery_fee": 1}) or {}
+    integrations_count = await tdb.ecom_integrations.count_documents({})
+    orders_count = await tdb.ecom_orders.count_documents({})
+    products_count = await tdb.products.count_documents({})
+    delivery_rates = st.get("delivery_rates")
+    delivery_configured = bool(
+        (isinstance(delivery_rates, dict) and len(delivery_rates) > 0)
+        or (isinstance(delivery_rates, list) and len(delivery_rates) > 0)
+        or st.get("delivery_fee") is not None
+    )
+    return {
+        "plan_name": plan.get("name") or "",
+        "plan_name_ar": plan.get("name_ar") or "",
+        "plan_has_ecommerce": bool(((plan.get("features") or {}).get("has_ecommerce"))),
+        "integrations_count": integrations_count,
+        "store_has_settings": bool(st),
+        "store_enabled": bool(st.get("enabled")),
+        "store_slug": st.get("store_slug") or "",
+        "store_name": st.get("store_name") or "",
+        "delivery_configured": delivery_configured,
+        "orders_count": orders_count,
+        "products_count": products_count,
+    }

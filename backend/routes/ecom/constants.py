@@ -129,22 +129,13 @@ async def require_ecom_feature(current_user: dict) -> dict:
     if not current_user.get("tenant_id") and current_user.get("role") in ("admin", "super_admin"):
         return current_user
 
-    # Fast path: features may already be on the user (only when login/impersonate ran)
-    features = current_user.get("features")
-    if not features:
-        tenant_id = current_user.get("tenant_id")
-        if tenant_id:
-            tenant = await main_db.saas_tenants.find_one(
-                {"id": tenant_id},
-                {"_id": 0, "plan_id": 1, "features_override": 1},
-            )
-            plan = None
-            if tenant and tenant.get("plan_id"):
-                plan = await main_db.saas_plans.find_one({"id": tenant["plan_id"]}, {"_id": 0, "features": 1})
-            features = {
-                **((plan or {}).get("features") or {}),
-                **((tenant or {}).get("features_override") or {}),
-            }
+    # P678: delegate to the single canonical cached resolver (profile + plan grants +
+    # features_override + features_manual_override) — removes legacy fallback drift.
+    from core.business_profiles import get_effective_features as _get_eff
+    _tid_ecom = current_user.get("tenant_id")
+    if not _tid_ecom:
+        return current_user
+    features = await _get_eff(main_db, _tid_ecom)
 
     flag = (features or {}).get("ecommerce_hub")
 

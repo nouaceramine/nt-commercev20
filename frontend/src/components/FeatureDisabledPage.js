@@ -2,19 +2,22 @@ import { useNavigate } from 'react-router-dom';
 import { useLanguage } from '../contexts/LanguageContext';
 import { Lock, Home, ArrowRight, ArrowLeft } from 'lucide-react';
 
-const FeatureDisabledPage = () => {
+const FeatureDisabledPage = ({ featureKey = null }) => {
+  const isEcomHub = featureKey === 'ecommerce_hub';
   const navigate = useNavigate();
   const { language } = useLanguage();
   const isRTL = language === 'ar';
 
   const t = {
-    title: language === 'ar' ? 'الميزة غير مفعّلة' : 'Fonctionnalité désactivée',
-    subtitle: language === 'ar'
-      ? 'هذه الميزة غير مفعّلة في حسابك الحالي'
-      : 'Cette fonctionnalité n\'est pas activée pour votre compte',
-    description: language === 'ar'
-      ? 'تواصل مع مسؤول النظام إذا كنت بحاجة إلى الوصول إلى هذه الخدمة.'
-      : 'Contactez votre administrateur si vous avez besoin d\'accéder à ce service.',
+    title: isEcomHub
+      ? (language === 'ar' ? 'مركز التجارة الإلكترونية غير مفعّل' : 'E-Commerce Hub is not enabled')
+      : (language === 'ar' ? 'الميزة غير مفعّلة' : 'Fonctionnalité désactivée'),
+    subtitle: isEcomHub
+      ? (language === 'ar' ? 'المتجر الإلكتروني وقنوات البيع والشحن الموحّد في مكان واحد' : 'Online store, sales channels & shipping in one place')
+      : (language === 'ar' ? 'هذه الميزة غير مفعّلة في حسابك الحالي' : 'Cette fonctionnalité n\'est pas activée pour votre compte'),
+    description: isEcomHub
+      ? (language === 'ar' ? 'المركز متضمَّن ضمن خطة Enterprise. إن كنت على خطة Enterprise ولم يظهر لديك أو ترغب بتفعيله في خطتك الحالية، أرسل طلب تفعيل للدعم.' : 'Included in the Enterprise plan. Contact support to request activation.')
+      : (language === 'ar' ? 'تواصل مع مسؤول النظام إذا كنت بحاجة إلى الوصول إلى هذه الخدمة.' : 'Contactez votre administrateur si vous avez besoin d\'accéder à ce service.'),
     goHome: language === 'ar' ? 'العودة إلى الرئيسية' : 'Retour à l\'accueil',
     goBack: language === 'ar' ? 'رجوع' : 'Retour',
   };
@@ -38,6 +41,15 @@ const FeatureDisabledPage = () => {
         </div>
 
         <div className="flex flex-col sm:flex-row gap-3 justify-center">
+          {isEcomHub && (
+            <button
+              onClick={() => navigate('/support')}
+              data-testid="ecom-support-btn"
+              className="flex items-center justify-center gap-2 px-4 py-2 rounded-md border border-primary text-primary bg-primary/5 hover:bg-primary/10 transition-colors text-sm font-medium"
+            >
+              {language === 'ar' ? 'طلب تفعيل / الدعم' : 'Request activation'}
+            </button>
+          )}
           <button
             onClick={() => navigate(-1)}
             className="flex items-center justify-center gap-2 px-4 py-2 rounded-md border border-border bg-background hover:bg-muted transition-colors text-sm font-medium"

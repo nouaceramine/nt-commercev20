@@ -726,8 +726,11 @@ export const Layout = ({ children }) => {
       title: language === 'ar' ? 'التجارة الإلكترونية' : 'E-Commerce',
       icon: Store,
       items: [
-        // ── p46: single entry — كل التجارة الإلكترونية داخل المركز ──
-        { path: '/ecom-hub', icon: Inbox, label: language === 'ar' ? 'صندوق الطلبات الموحَّد' : 'Boîte unifiée', featureKey: 'ecommerce_hub' },
+        // P678: أسماء واضحة لمركز التجارة الإلكترونية وأهم أبوابه داخل القائمة الجانبية
+        { path: '/ecom-hub', icon: Store, label: language === 'ar' ? 'مركز التجارة الإلكترونية' : 'E-Commerce Hub', featureKey: 'ecommerce_hub' },
+        { path: '/ecom-hub/store', icon: Store, label: language === 'ar' ? 'المتجر الإلكتروني' : 'Boutique en ligne', featureKey: 'ecommerce_hub' },
+        { path: '/ecom-hub/channels', icon: ShoppingBag, label: language === 'ar' ? 'قنوات البيع والتكاملات' : 'Canaux & Intégrations', featureKey: 'ecommerce_hub' },
+        { path: '/ecom-hub/shipping', icon: Truck, label: language === 'ar' ? 'الشحن الموحّد' : 'Livraison unifiée', featureKey: 'ecommerce_hub' },
       ]
     },
     {

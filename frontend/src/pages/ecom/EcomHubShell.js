@@ -9,7 +9,6 @@ import { Tabs, TabsList, TabsTrigger } from '../../components/ui/tabs';
 const SUB_TABS = {
   store: [
     { path: '/ecom-hub/store', ar: 'إدارة المتجر', fr: 'Boutique' },
-    { path: '/ecom-hub/store/loyalty', ar: 'الولاء', fr: 'Fidélité' },
     { path: '/ecom-hub/store/referrals', ar: 'الإحالات', fr: 'Parrainage' },
     { path: '/ecom-hub/store/multi', ar: 'المتاجر الفرعية', fr: 'Sous-boutiques' },
   ],

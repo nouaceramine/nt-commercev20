@@ -22,7 +22,7 @@ export const defaultMenuSections = [
         "path": "/manager",
         "icon": "Smartphone",
         "labelAr": "لوحة المدير",
-        "labelFr": "Tableau manager",
+        "labelFr": "Manager",
         "visible": true
       }
     ]
@@ -194,8 +194,8 @@ export const defaultMenuSections = [
         "id": "production",
         "path": "/production",
         "icon": "Factory",
-        "labelAr": "الإنتاج",
-        "labelFr": "Production",
+        "labelAr": "الوصفات والإنتاج",
+        "labelFr": "Recettes & production",
         "visible": true,
         "featureKey": "production"
       },
@@ -242,7 +242,7 @@ export const defaultMenuSections = [
         "path": "/auto-reorder",
         "icon": "PackagePlus",
         "labelAr": "إعادة الطلب التلقائي",
-        "labelFr": "Réapprovisionnement auto",
+        "labelFr": "Réassort auto",
         "visible": true
       },
       {
@@ -431,8 +431,8 @@ export const defaultMenuSections = [
         "id": "restaurant-pos",
         "path": "/restaurant-pos",
         "icon": "UtensilsCrossed",
-        "labelAr": "POS المطعم",
-        "labelFr": "POS Resto",
+        "labelAr": "نقطة البيع",
+        "labelFr": "Point de vente",
         "visible": true,
         "featureKey": "restaurant"
       },
@@ -440,7 +440,7 @@ export const defaultMenuSections = [
         "id": "tables",
         "path": "/tables",
         "icon": "UtensilsCrossed",
-        "labelAr": "خريطة الطاولات",
+        "labelAr": "الطاولات",
         "labelFr": "Tables",
         "visible": true,
         "featureKey": "restaurant"
@@ -725,8 +725,8 @@ export const defaultMenuSections = [
         "id": "costs",
         "path": "/costs",
         "icon": "Package",
-        "labelAr": "/costs",
-        "labelFr": "/costs",
+        "labelAr": "التكاليف والمصاريف والعمال",
+        "labelFr": "Coûts, dépenses et employés",
         "visible": true,
         "featureKey": "restaurant"
       },
@@ -734,8 +734,8 @@ export const defaultMenuSections = [
         "id": "sales",
         "path": "/sales",
         "icon": "Receipt",
-        "labelAr": "المبيعات",
-        "labelFr": "Ventes",
+        "labelAr": "سجل المبيعات",
+        "labelFr": "Historique des ventes",
         "visible": true
       },
       {
@@ -743,7 +743,7 @@ export const defaultMenuSections = [
         "path": "/daily-report",
         "icon": "Calendar",
         "labelAr": "التقرير اليومي",
-        "labelFr": "Rapport Journalier",
+        "labelFr": "Rapport journalier",
         "visible": true
       },
       {
@@ -1088,10 +1088,37 @@ export const defaultMenuSections = [
         "id": "ecom-hub",
         "path": "/ecom-hub",
         "icon": "Inbox",
-        "labelAr": "صندوق الطلبات الموحَّد",
-        "labelFr": "Boîte unifiée",
+        "labelAr": "مركز التجارة الإلكترونية",
+        "labelFr": "E-Commerce Hub",
         "visible": true,
         "minRole": "admin",
+        "featureKey": "ecommerce_hub"
+      },
+      {
+        "id": "ecom-hub-store",
+        "path": "/ecom-hub/store",
+        "icon": "Package",
+        "labelAr": "المتجر الإلكتروني",
+        "labelFr": "Boutique en ligne",
+        "visible": true,
+        "featureKey": "ecommerce_hub"
+      },
+      {
+        "id": "ecom-hub-channels",
+        "path": "/ecom-hub/channels",
+        "icon": "Package",
+        "labelAr": "قنوات البيع والتكاملات",
+        "labelFr": "Canaux & Intégrations",
+        "visible": true,
+        "featureKey": "ecommerce_hub"
+      },
+      {
+        "id": "ecom-hub-shipping",
+        "path": "/ecom-hub/shipping",
+        "icon": "Package",
+        "labelAr": "الشحن الموحّد",
+        "labelFr": "Livraison unifiée",
+        "visible": true,
         "featureKey": "ecommerce_hub"
       }
     ]
@@ -1118,7 +1145,7 @@ export const defaultMenuSections = [
         "path": "/kyc",
         "icon": "ShieldCheck",
         "labelAr": "توثيق الهوية",
-        "labelFr": "Vérification identité",
+        "labelFr": "KYC",
         "visible": true,
         "minRole": "admin"
       },
@@ -1152,7 +1179,7 @@ export const defaultMenuSections = [
         "path": "/legacy-migration",
         "icon": "Database",
         "labelAr": "الترحيل من نظام قديم",
-        "labelFr": "Migration ancien système",
+        "labelFr": "Migration legacy",
         "visible": true
       },
       {
@@ -1204,7 +1231,7 @@ export const defaultMenuSections = [
         "path": "/screens",
         "icon": "Tv",
         "labelAr": "شاشات العرض",
-        "labelFr": "Écrans TV",
+        "labelFr": "Ecrans TV",
         "visible": true
       },
       {
@@ -1331,8 +1358,8 @@ export const restoMenuSections = [
         "id": "restaurant-pos",
         "path": "/restaurant-pos",
         "icon": "UtensilsCrossed",
-        "labelAr": "POS المطعم",
-        "labelFr": "POS Resto",
+        "labelAr": "نقطة البيع",
+        "labelFr": "Point de vente",
         "visible": true,
         "featureKey": "restaurant"
       },
@@ -1340,7 +1367,7 @@ export const restoMenuSections = [
         "id": "tables",
         "path": "/tables",
         "icon": "UtensilsCrossed",
-        "labelAr": "خريطة الطاولات",
+        "labelAr": "الطاولات",
         "labelFr": "Tables",
         "visible": true,
         "featureKey": "restaurant"
@@ -1376,8 +1403,8 @@ export const restoMenuSections = [
         "id": "daily-sessions",
         "path": "/daily-sessions",
         "icon": "Clock",
-        "labelAr": "حصص البيع",
-        "labelFr": "Sessions",
+        "labelAr": "حصص العمل",
+        "labelFr": "Sessions de travail",
         "visible": true,
         "minRole": "admin"
       }
@@ -1435,8 +1462,8 @@ export const restoMenuSections = [
         "id": "products",
         "path": "/products",
         "icon": "Package",
-        "labelAr": "المنتجات",
-        "labelFr": "Produits",
+        "labelAr": "المنتجات والمنيو",
+        "labelFr": "Produits & menu",
         "visible": true,
         "minRole": "cashier",
         "subFeature": "products"
@@ -1473,8 +1500,8 @@ export const restoMenuSections = [
         "id": "production",
         "path": "/production",
         "icon": "Factory",
-        "labelAr": "الإنتاج",
-        "labelFr": "Production",
+        "labelAr": "الوصفات والإنتاج",
+        "labelFr": "Recettes & production",
         "visible": true,
         "featureKey": "production"
       },
@@ -1549,8 +1576,8 @@ export const restoMenuSections = [
         "id": "costs",
         "path": "/costs",
         "icon": "Package",
-        "labelAr": "/costs",
-        "labelFr": "/costs",
+        "labelAr": "التكاليف والمصاريف والعمال",
+        "labelFr": "Coûts, dépenses et employés",
         "visible": true,
         "featureKey": "restaurant"
       },
@@ -1558,8 +1585,8 @@ export const restoMenuSections = [
         "id": "sales",
         "path": "/sales",
         "icon": "Receipt",
-        "labelAr": "المبيعات",
-        "labelFr": "Ventes",
+        "labelAr": "سجل المبيعات",
+        "labelFr": "Historique des ventes",
         "visible": true
       },
       {
@@ -1567,7 +1594,7 @@ export const restoMenuSections = [
         "path": "/daily-report",
         "icon": "Calendar",
         "labelAr": "التقرير اليومي",
-        "labelFr": "Rapport Journalier",
+        "labelFr": "Rapport journalier",
         "visible": true
       },
       {
@@ -1604,7 +1631,7 @@ export const restoMenuSections = [
         "path": "/screens",
         "icon": "Tv",
         "labelAr": "شاشات العرض",
-        "labelFr": "Écrans TV",
+        "labelFr": "Ecrans TV",
         "visible": true
       },
       {

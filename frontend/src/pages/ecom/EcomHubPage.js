@@ -47,22 +47,20 @@ export default function EcomHubPage() {
   const [callScript, setCallScript] = useState(null); // { order_code, script }
   const [scriptLoading, setScriptLoading] = useState(false);
   const [smartData, setSmartData] = useState(null); // { morning, stock, cartLeak, wilayaRisk }
+  // P678: بيانات البطاقة التفاعلية للبداية السريعة
+  const [quickstart, setQuickstart] = useState(null);
+  const [quickstartDismissed, setQuickstartDismissed] = useState(
+    () => typeof window !== 'undefined' && localStorage.getItem('ecom_quickstart_dismissed') === '1',
+  );
 
   // Auto-poll for new orders + fire desktop notification when count increases.
   useEcomOrderNotifications(notifEnabled);
 
-  // ── Onboarding tour: redirect to guide on first visit only ──
+  // P678: لا تحويل قسري لصفحة الدليل عند أول زيارة — اللوحة الرئيسية تظهر فوراً مع بطاقة البداية السريعة.
   useEffect(() => {
-    const seen = localStorage.getItem('ecom_guide_seen');
-    if (!seen) {
-      localStorage.setItem('ecom_guide_seen', '1');
-      // Defer to avoid double-render; small grace period so the page doesn't flicker.
-      const t = setTimeout(() => {
-        toast.info('مرحباً! إليك دليل البداية السريعة لمركز التجارة الإلكترونية.', { duration: 4000 });
-        window.location.href = '/ecom-hub/guide';
-      }, 600);
-      return () => clearTimeout(t);
-    }
+    try {
+      if (!localStorage.getItem('ecom_guide_seen')) localStorage.setItem('ecom_guide_seen', '1');
+    } catch { /* storage unavailable */ }
   }, []);
 
   const toggleNotifications = async () => {
@@ -93,10 +91,11 @@ export default function EcomHubPage() {
       if (channelFilter !== 'all') params.append('channel', channelFilter);
       if (search.trim()) params.append('search', search.trim());
 
+      apiClient.get('/ecom/onboarding-status').then(r => setQuickstart(r.data)).catch(() => {});
       const [ordersRes, summaryRes, integrationsRes, cqRes] = await Promise.all([
         apiClient.get(`/ecom/orders?${params.toString()}`),
-        apiClient.get('/ecom/orders/summary'),
-        apiClient.get('/ecom/integrations'),
+        apiClient.get('/ecom/orders/summary').catch(() => ({ data: null })),
+        apiClient.get('/ecom/integrations').catch(() => ({ data: { items: [] } })),
         apiClient.get('/ecom/call-queue').catch(() => ({ data: null })),  // p108
       ]);
       setCallQueue(cqRes?.data?.queue || []);  // p108
@@ -109,10 +108,10 @@ export default function EcomHubPage() {
         .then(r => setLinkedCouriers(r.data?.items || []))
         .catch(() => setLinkedCouriers([]));
     } catch (err) {
-      if (err?.response?.status === 403) {
+      if (err?.response?.status === 403 && err?.response?.data?.detail === 'feature_disabled') {
         toast.error('مركز التجارة الإلكترونية غير مُفعّل لهذا الحساب');
       } else {
-        toast.error('فشل تحميل البيانات');
+        toast.error('تعذّر تحميل قائمة الطلبات — أعد المحاولة');
       }
     } finally {
       setLoading(false);
@@ -281,12 +280,11 @@ export default function EcomHubPage() {
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div>
             <h1 className="text-2xl md:text-3xl font-bold flex items-center gap-2">
-              <Inbox className="w-7 h-7 text-emerald-600" />
-              صندوق الطلبات الموحَّد
-              <Badge className="bg-amber-200 text-amber-900 text-xs">BETA</Badge>
+              <ShoppingBag className="w-7 h-7 text-emerald-600" />
+              مركز التجارة الإلكترونية
             </h1>
             <p className="text-sm text-muted-foreground mt-1">
-              جميع طلباتك من Shopify و Facebook و Instagram و WhatsApp و TikTok في مكان واحد.
+              متجرك الإلكتروني وقنوات البيع والشحن وجميع طلباتك من Shopify و Facebook و Instagram و WhatsApp و TikTok في مكان واحد.
             </p>
           </div>
           <div className="flex items-center gap-2 flex-wrap">
@@ -327,6 +325,75 @@ export default function EcomHubPage() {
             </Button>
           </div>
         </div>
+
+        {/* P678: بطاقة البداية السريعة التفاعلية — بديل غير مزعج عن التحويل القسري للدليل */}
+        {!quickstartDismissed && (
+          <Card className="border-emerald-200 bg-emerald-50/30" data-testid="ecom-quickstart">
+            <CardHeader className="pb-2 flex flex-row items-center justify-between space-y-0">
+              <CardTitle className="text-base">🚀 خطوات البداية السريعة للتجارة الإلكترونية</CardTitle>
+              <div className="flex items-center gap-2">
+                <Link to="/ecom-hub/channels/guide" className="text-xs text-primary underline">دليل مفصّل</Link>
+                <Button
+                  size="sm" variant="ghost"
+                  onClick={() => { try { localStorage.setItem('ecom_quickstart_dismissed', '1'); } catch {} setQuickstartDismissed(true); }}
+                  data-testid="ecom-quickstart-dismiss"
+                >إخفاء</Button>
+              </div>
+            </CardHeader>
+            <CardContent>
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                <div className={`border rounded-lg p-3 bg-background space-y-2 ${quickstart?.store_slug ? 'border-emerald-300' : ''}`} data-testid="qs-step-store">
+                  <div className="text-sm font-semibold flex items-center gap-1.5">
+                    <Badge className={quickstart?.store_slug ? 'bg-emerald-600' : ''}>{quickstart?.store_slug ? '✓' : '1'}</Badge>
+                    جهّز متجرك الإلكتروني
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {quickstart?.store_slug ? `رابط متجرك جاهز: /shop/${quickstart.store_slug}` : 'اختر اسم المتجر والرابط الخاص به وفعّله.'}
+                  </p>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <Link to="/ecom-hub/store"><Button size="sm" variant="outline">إعداد المتجر</Button></Link>
+                    {quickstart?.store_slug && (
+                      <a href={`/shop/${quickstart.store_slug}`} target="_blank" rel="noreferrer" className="text-xs text-emerald-700 underline">معاينة ↗</a>
+                    )}
+                  </div>
+                </div>
+
+                <div className={`border rounded-lg p-3 bg-background space-y-2 ${(quickstart?.integrations_count || 0) > 0 ? 'border-emerald-300' : ''}`} data-testid="qs-step-channels">
+                  <div className="text-sm font-semibold flex items-center gap-1.5">
+                    <Badge className={(quickstart?.integrations_count || 0) > 0 ? 'bg-emerald-600' : ''}>{(quickstart?.integrations_count || 0) > 0 ? '✓' : '2'}</Badge>
+                    اربط قناة بيع
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {(quickstart?.integrations_count || 0) > 0 ? `${quickstart.integrations_count} قناة/ربط مُعدّ` : 'WhatsApp أو Facebook أو Instagram أو Shopify.'}
+                  </p>
+                  <Link to="/ecom-hub/channels"><Button size="sm" variant="outline">ربط قناة</Button></Link>
+                </div>
+
+                <div className={`border rounded-lg p-3 bg-background space-y-2 ${quickstart?.delivery_configured ? 'border-emerald-300' : ''}`} data-testid="qs-step-shipping">
+                  <div className="text-sm font-semibold flex items-center gap-1.5">
+                    <Badge className={quickstart?.delivery_configured ? 'bg-emerald-600' : ''}>{quickstart?.delivery_configured ? '✓' : '3'}</Badge>
+                    أعدّ خيارات الشحن
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {quickstart?.delivery_configured ? 'أسعار/خيارات التوصيل مُعدّة' : 'أسعار التوصيل وشركات الشحن عبر الولايات.'}
+                  </p>
+                  <Link to="/ecom-hub/shipping"><Button size="sm" variant="outline">إعداد الشحن</Button></Link>
+                </div>
+
+                <div className={`border rounded-lg p-3 bg-background space-y-2 ${((quickstart?.orders_count ?? total) || 0) > 0 ? 'border-emerald-300' : ''}`} data-testid="qs-step-first-order">
+                  <div className="text-sm font-semibold flex items-center gap-1.5">
+                    <Badge className={((quickstart?.orders_count ?? total) || 0) > 0 ? 'bg-emerald-600' : ''}>{((quickstart?.orders_count ?? total) || 0) > 0 ? '✓' : '4'}</Badge>
+                    استلم أو أنشئ أول طلب
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {((quickstart?.orders_count ?? total) || 0) > 0 ? `${quickstart?.orders_count ?? total} طلب مسجّل في المركز` : 'جرّب إنشاء طلب يدوي فوراً دون الحاجة لربط خارجي.'}
+                  </p>
+                  <Button size="sm" onClick={() => setManualOpen(true)} data-testid="qs-create-first-order">إنشاء طلب يدوي</Button>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+        )}
 
         {/* KPI cards */}
         {summary && (

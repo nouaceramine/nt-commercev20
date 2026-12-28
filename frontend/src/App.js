@@ -294,7 +294,7 @@ const ProtectedRoute = ({ children, adminOnly = false, tenantOnly = false, super
 
   // Feature gate: super admins bypass this check (isFeatureEnabled already handles it)
   if (featureKey && !isFeatureEnabled(featureKey)) {
-    return <FeatureDisabledPage />;
+    return <FeatureDisabledPage featureKey={featureKey} />;
   }
 
   return children;

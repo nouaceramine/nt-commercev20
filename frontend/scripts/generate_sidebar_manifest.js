@@ -8,6 +8,13 @@ const layoutSrc = fs.readFileSync(path.join(feRoot, 'src/components/Layout.js'),
 const appSrc = fs.readFileSync(path.join(feRoot, 'src/App.js'), 'utf8');
 const oldMenuSrc = fs.readFileSync(path.join(feRoot, 'src/config/sidebarMenu.js'), 'utf8');
 
+const LABEL_OVERRIDES = {
+  '/ecom-hub': ['مركز التجارة الإلكترونية', 'E-Commerce Hub'],
+  '/ecom-hub/store': ['المتجر الإلكتروني', 'Boutique en ligne'],
+  '/ecom-hub/channels': ['قنوات البيع والتكاملات', 'Canaux & Intégrations'],
+  '/ecom-hub/shipping': ['الشحن الموحّد', 'Livraison unifiée'],
+};
+
 const plugins = ['jsx', 'classProperties', 'optionalChaining', 'nullishCoalescingOperator'];
 const layoutAst = parse(layoutSrc, { sourceType: 'module', plugins });
 const appAst = parse(appSrc, { sourceType: 'module', plugins });
@@ -99,7 +106,11 @@ function extractLayoutSections(varName) {
         const pth = strVal(n, 'path');
         if (typeof pth === 'string' && pth.startsWith('/') && !seen.has(pth)) {
           seen.add(pth);
-          items.push({ path: pth, featureKey: strVal(n, 'featureKey') || null, subFeature: strVal(n, 'subFeature') || null });
+          const lbl = prop(n, 'label');
+          let la = null, lf = null;
+          if (lbl && lbl.value.type === 'StringLiteral') { la = lbl.value.value; lf = lbl.value.value; }
+          if (lbl && lbl.value.type === 'ConditionalExpression' && lbl.value.consequent.type === 'StringLiteral' && lbl.value.alternate.type === 'StringLiteral') { la = lbl.value.consequent.value; lf = lbl.value.alternate.value; }
+          items.push({ path: pth, featureKey: strVal(n, 'featureKey') || null, subFeature: strVal(n, 'subFeature') || null, labelAr: la, labelFr: lf });
         }
       }
       for (const v of Object.values(n)) { if (Array.isArray(v)) v.forEach(walkItems); else if (v && typeof v === 'object') walkItems(v); }
@@ -124,8 +135,8 @@ function buildCanonical(layoutSecs) {
         id: strVal(oldI, 'id') || it.path.replace(/^\//, '').replace(/\//g, '-') || 'dashboard',
         path: it.path,
         icon: strVal(oldI, 'icon') || 'Package',
-        labelAr: strVal(oldI, 'labelAr') || it.path,
-        labelFr: strVal(oldI, 'labelFr') || it.path,
+        labelAr: LABEL_OVERRIDES[it.path] ? LABEL_OVERRIDES[it.path][0] : (it.labelAr || strVal(oldI, 'labelAr') || it.path),
+        labelFr: LABEL_OVERRIDES[it.path] ? LABEL_OVERRIDES[it.path][1] : (it.labelFr || strVal(oldI, 'labelFr') || it.path),
         visible: true,
       };
       if (minRole) item.minRole = minRole;
