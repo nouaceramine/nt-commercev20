@@ -852,10 +852,13 @@ export default function RestaurantPOSPage() {
     if (!cart.length) { toast.error(isAr ? 'السلة فارغة — لا يمكن إفراغ الطلب' : 'Panier vide'); return; }
     setSending(true);
     try {
-      await apiClient.put(`/restaurant/kitchen-orders/${editingOrder.id}/items`, { items: payload().items, reprint: reprintAfterEdit });
-      toast.success(isAr ? `حُدّث الطلب ${editingOrder.code}${reprintAfterEdit ? ' وأُرسل وصل معدّل للمطبخ' : ''}` : 'Commande mise a jour');
+      await apiClient.put(`/restaurant/kitchen-orders/${editingOrder.id}/items`, { items: payload().items, reprint: editingOrder.needs_approval ? false : reprintAfterEdit });
+      toast.success(editingOrder.needs_approval
+        ? (isAr ? `حُدّثت أصناف ${editingOrder.code} — ما زال بانتظار الموافقة ولم يُرسل للمطبخ` : 'Modifié — en attente de validation')
+        : (isAr ? `حُدّث الطلب ${editingOrder.code}${reprintAfterEdit ? ' وأُرسل وصل معدّل للمطبخ' : ''}` : 'Commande mise a jour'));
       setCart([]); setSelLine(null); setEditingOrder(null); setReprintAfterEdit(false);
       fetchAll();
+      if (typeof fetchTodayOrders === 'function') fetchTodayOrders();
     } catch (e) { toast.error(errText(e)); }
     finally { setSending(false); }
   };
@@ -896,7 +899,9 @@ export default function RestaurantPOSPage() {
     finally { setTodayBusy(false); }
   };
 
-  const orderTypeInfo = (o) => o.source === 'qr'  // p643: طلبات QR من هواتف الزبائن — تمييز بلون بنفسجي
+  const orderTypeInfo = (o) => o.source === 'kiosk'
+    ? { kind: 'kiosk', label: isAr ? 'كشك' : 'Kiosque', cls: 'bg-fuchsia-600' }
+    : o.source === 'qr'  // p643: طلبات QR من هواتف الزبائن — تمييز بلون بنفسجي
     ? { kind: 'qr', label: (isAr ? 'QR طاولة ' : 'QR table ') + (o.table_name || ''), cls: 'bg-violet-600' }
     : o.table_id
     ? { kind: 'tables', label: (isAr ? 'طاولة ' : 'Table ') + (o.table_name || ''), cls: 'bg-amber-500' }
@@ -1220,6 +1225,16 @@ export default function RestaurantPOSPage() {
   return (
     <Layout>
       <div className="p-3 space-y-3 pb-32 max-w-full" dir={isAr ? 'rtl' : 'ltr'} data-testid="resto-pos-page">
+        {qrPending > 0 && (
+          <div className="rounded-xl border-2 border-violet-300 bg-violet-50 p-3 flex items-center justify-between gap-2 flex-wrap" data-testid="pos-pending-approval-banner">
+            <div className="text-sm font-bold text-violet-900">
+              {isAr ? `لديك ${qrPending} طلب (كشك / QR) بانتظار الموافقة — لا يدخل للمطبخ قبل موافقتك` : `${qrPending} commande(s) en attente d'approbation`}
+            </div>
+            <Button size="sm" className="bg-violet-600 hover:bg-violet-700 text-white font-bold min-h-[40px]" onClick={() => { setTodayOpen(true); fetchTodayOrders(); }} data-testid="pos-open-approval-queue">
+              {isAr ? 'فتح قائمة الطلبات للموافقة / الإلغاء / التعديل' : 'Approuver / Modifier / Annuler'}
+            </Button>
+          </div>
+        )}
         {/* header */}
         <div className="flex items-center justify-between flex-wrap gap-2">
           <h1 className="text-xl font-bold flex items-center gap-2">
@@ -2083,10 +2098,17 @@ export default function RestaurantPOSPage() {
                       {(o.items || []).map(it => `${it.product_name} ×${it.quantity}`).join(' · ')}
                     </div>
                     {o.needs_approval && o.status !== 'cancelled' && (
-                      <Button size="sm" className="w-full min-h-[44px] bg-violet-600 hover:bg-violet-700 text-white font-extrabold"
-                        data-testid={`today-approve-${o.id}`} onClick={() => approveQr(o)}>
-                        <Printer className="h-4 w-4 ml-1" />{isAr ? 'موافقة وإرسال للمطبخ' : 'Approuver + cuisine'}
-                      </Button>
+                      <div className="rounded-lg border border-violet-200 bg-violet-50/60 p-2 space-y-1.5" data-testid={`approval-box-${o.id}`}>
+                        <div className="flex items-center justify-center">
+                          <Badge className="bg-violet-600 text-white text-[11px]" data-testid={`today-pending-badge-${o.id}`}>
+                            {o.source === 'kiosk' ? (isAr ? 'طلب كشك — بانتظار موافقتك' : 'Kiosque — en attente') : (isAr ? 'بانتظار موافقة الكاشير' : 'En attente de validation')}
+                          </Badge>
+                        </div>
+                        <Button size="sm" className="w-full min-h-[44px] bg-violet-600 hover:bg-violet-700 text-white font-extrabold"
+                          data-testid={`today-approve-${o.id}`} onClick={() => approveQr(o)}>
+                          <Printer className="h-4 w-4 ml-1" />{isAr ? 'موافقة وإرسال للمطبخ' : 'Approuver + cuisine'}
+                        </Button>
+                      </div>
                     )}
                     {editable ? (
                       <>

@@ -3,7 +3,7 @@ import { useState, useEffect, useMemo } from 'react';
 import { useParams } from 'react-router-dom';
 import { Button } from '../components/ui/button';
 import { Badge } from '../components/ui/badge';
-import { ShoppingCart, Plus, Minus, Trash2, CheckCircle2, Loader2, Store, Timer, ArrowRight, Layers, Search } from 'lucide-react';
+import { ShoppingCart, Plus, Minus, Trash2, CheckCircle2, Loader2, Store, Timer, ArrowRight, Layers, Search, XCircle } from 'lucide-react';
 
 const fmt = (n) => new Intl.NumberFormat('fr-DZ', { maximumFractionDigits: 2 }).format(n || 0);
 const TAG_AR = { gluten: 'غلوتين', nuts: 'مكسرات', dairy: 'ألبان', egg: 'بيض', fish: 'سمك', sesame: 'سمسم', spicy: 'حار', vegan: 'نباتي صرف', vegetarian: 'نباتي' };
@@ -28,6 +28,7 @@ export default function KioskPage() {
   const [query, setQuery] = useState('');
   const [sending, setSending] = useState(false);
   const [done, setDone] = useState(null);
+  const [ordState, setOrdState] = useState(null); // p673: waiting | approved | cancelled
   const [countdown, setCountdown] = useState(0);
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
@@ -74,17 +75,40 @@ export default function KioskPage() {
       .catch((e) => setError(e.message));
   }, [tenantId]);
 
+  // p673: متابعة حالة موافقة الكاشير على طلب الكشك كل 3 ثوانٍ حتى تظهر النتيجة للزبون
+  useEffect(() => {
+    if (!done?.id) { setOrdState(null); return; }
+    if (!done.needs_approval) { setOrdState('approved'); return; }
+    let alive = true;
+    setOrdState('waiting');
+    const tick = async () => {
+      try {
+        const r = await fetch(`/api/restaurant/public/kiosk/${tenantId}/status/${done.id}`, { cache: 'no-store' });
+        if (!r.ok) return;
+        const d = await r.json();
+        if (!alive) return;
+        if (d.status === 'cancelled') setOrdState('cancelled');
+        else if (!d.needs_approval) setOrdState('approved');
+        else setOrdState('waiting');
+      } catch (_e) {}
+    };
+    tick();
+    const iv = setInterval(tick, 3000);
+    return () => { alive = false; clearInterval(iv); };
+  }, [done, tenantId]);
+
   useEffect(() => {
     if (!done) return;
     setCountdown(RESET_SECONDS);
     const iv = setInterval(() => setCountdown((c) => {
+      if (ordState === 'waiting') return c; // لا تُصفّر الشاشة أثناء انتظار قرار الكاشير
       if (c <= 1) { clearInterval(iv); resetAll(); return 0; }
       return c - 1;
     }), 1000);
     return () => clearInterval(iv);
-  }, [done]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [done, ordState]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const resetAll = () => { setDone(null); setCart([]); setName(''); setPhone(''); setShowCart(false); setSelFamKey(null); setQuery(''); };
+  const resetAll = () => { setDone(null); setOrdState(null); setCart([]); setName(''); setPhone(''); setShowCart(false); setSelFamKey(null); setQuery(''); };
 
   const families = useMemo(() => {
     const m = new Map();
@@ -207,9 +231,31 @@ export default function KioskPage() {
   if (done) {
     return (
       <div dir={isAr ? 'rtl' : 'ltr'} className="min-h-screen flex flex-col items-center justify-center bg-background p-6 gap-5">
-        <CheckCircle2 className="h-20 w-20 text-green-600" />
-        <p className="text-2xl font-bold" data-testid="kiosk-done-title">{STR.gotIt}</p>
+        {ordState === 'cancelled'
+          ? <XCircle className="h-20 w-20 text-red-500" />
+          : ordState === 'waiting'
+            ? <Timer className="h-20 w-20 text-amber-500 animate-pulse" />
+            : <CheckCircle2 className="h-20 w-20 text-green-600" />}
+        <p className="text-2xl font-bold" data-testid="kiosk-done-title">
+          {ordState === 'cancelled' ? (isAr ? 'أُلغي الطلب' : 'Commande annulée') : ordState === 'waiting' ? (isAr ? 'استلمنا طلبك' : 'Commande reçue') : STR.gotIt}
+        </p>
         <p className="text-muted-foreground">{menu.payment_mode === 'prepaid' ? STR.prepaidDone : STR.inKitchen}</p>
+        {ordState === 'waiting' && (
+          <div className="rounded-2xl border-2 border-amber-300 bg-amber-50 text-amber-900 px-5 py-3 text-center max-w-md space-y-1" data-testid="kiosk-wait-approval">
+            <p className="font-black text-base">{isAr ? 'طلبك بانتظار موافقة الصندوق (POS)' : 'En attente de validation par la caisse'}</p>
+            <p className="text-xs">{isAr ? 'سيبدأ المطبخ بتحضير طلبك فور موافقة الكاشير — ابقَ قرب الشاشة لرؤية التأكيد.' : 'Le cuisinier commencera après validation de la caisse.'}</p>
+          </div>
+        )}
+        {ordState === 'approved' && (
+          <div className="rounded-2xl border-2 border-emerald-300 bg-emerald-50 text-emerald-800 px-5 py-2.5 text-center max-w-md" data-testid="kiosk-approved-ok">
+            <p className="font-black text-base">{isAr ? 'وافق الصندوق على طلبك — جارٍ التحضير الآن' : 'Commande validée — en préparation'}</p>
+          </div>
+        )}
+        {ordState === 'cancelled' && (
+          <div className="rounded-2xl border-2 border-red-300 bg-red-50 text-red-800 px-5 py-3 text-center max-w-md" data-testid="kiosk-cancelled-info">
+            <p className="font-black text-base">{isAr ? 'تم إلغاء هذا الطلب من قِبل الصندوق — يرجى مراجعة الكاشير' : 'Commande refusée — voir la caisse'}</p>
+          </div>
+        )}
         <div className="border-4 border-primary rounded-3xl px-10 py-6 text-center">
           <p className="text-sm text-muted-foreground mb-1">{STR.yourNo}</p>
           <p className="text-4xl font-black tracking-wider" dir="ltr" data-testid="kiosk-done-code">{done.code}</p>

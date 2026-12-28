@@ -13,7 +13,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '../components/
 import {
   Users, Plus, RefreshCw, Wallet, CalendarDays, Banknote,
   Archive, NotebookText, TrendingUp, UserCheck, UserX, HandCoins,
-  QrCode, Pencil, Copy, RotateCcw, Printer
+  QrCode, Pencil, Copy, RotateCcw, Printer, Trash2
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { toast } from 'sonner';
@@ -213,6 +213,17 @@ export default function WorkersPage({ embedded = false }) {
     } catch (e) { toast.error(errText(e)); }
   };
 
+  const deleteWorker = async (w) => {
+    if (!window.confirm(isAr
+      ? `حذف نهائي للعامل «${w.name}» من قائمة العمال؟\nسيتم حذف سجل عامل الحضور والسلف الداخلية، مع بقاء المصاريف المالية والمقبوضات المحاسبية المسجّلة سابقًا محفوظة في دفتر الصندوق.`
+      : `Supprimer définitivement ${w.name} ?`)) return;
+    try {
+      await apiClient.delete(`/restaurant/workers/${w.id}/permanent`);
+      toast.success(isAr ? `حُذف العامل «${w.name}» نهائيًا` : 'Ouvrier supprimé');
+      fetchAll();
+    } catch (e) { toast.error(errText(e)); }
+  };
+
   const openLedger = async (w) => {
     try {
       setLedgerFrom(''); setLedgerTo('');
@@ -404,8 +415,11 @@ export default function WorkersPage({ embedded = false }) {
                         <Button variant="ghost" size="sm" className="h-8 px-2" onClick={() => openQr(w)} title={isAr ? 'رابط/QR رصيد العامل' : 'QR solde'} data-testid={`worker-qr-${w.id}`}>
                           <QrCode className="h-4 w-4" />
                         </Button>
-                        <Button variant="ghost" size="sm" className="h-8 px-2 text-muted-foreground" onClick={() => archive(w)} title={isAr ? 'أرشفة' : 'Archiver'} data-testid={`worker-archive-${w.id}`}>
+                        <Button variant="ghost" size="sm" className="h-8 px-2 text-muted-foreground" onClick={() => archive(w)} title={isAr ? 'أرشفة (إخفاء من القائمة النشطة)' : 'Archiver'} data-testid={`worker-archive-${w.id}`}>
                           <Archive className="h-4 w-4" />
+                        </Button>
+                        <Button variant="outline" size="sm" className="h-8 px-2 text-xs text-red-600 border-red-200 hover:bg-red-50 hover:text-red-700" onClick={() => deleteWorker(w)} title={isAr ? 'حذف نهائي للعامل من القائمة' : 'Supprimer'} data-testid={`worker-delete-${w.id}`}>
+                          <Trash2 className="h-3.5 w-3.5 ml-1" />{isAr ? 'حذف' : 'Suppr.'}
                         </Button>
                       </div>
                     </td>

@@ -180,6 +180,8 @@ class JobApplicationIn(BaseModel):
     age: Optional[int] = Field(default=None, ge=14, le=100)
     experience: Optional[str] = Field(default="", max_length=500)
     notes: Optional[str] = Field(default="", max_length=500)
+    marital_status: Optional[str] = Field(default="", max_length=20)  # p673: متزوج | أعزب
+    photo: Optional[str] = Field(default="", max_length=700000)  # p673: صورة اختيارية (data URL مضغوطة)
     # مصيدة الروبوتات: حقل مخفي في النموذج — تعبئته = بوت، ننجح صمتًا بلا تخزين
     website: Optional[str] = Field(default="", max_length=200)
 
@@ -1453,7 +1455,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
                 )
         updated = await _orders().find_one({"id": order_id})  # P654: return the corrected receipt
         await _publish("kitchen_order.updated", updated, user)
-        if data.reprint:  # p640: الافتراضي طبع — «تحديث صامت» يمرّر False
+        if data.reprint and not updated.get("needs_approval"):  # p673: طلب بانتظار موافقة الكاشير لا يُطبع عند تعديله
             try:  # إعادة طباعة التذكرة المعدّلة على طابعة المطبخ
                 from services.escpos import maybe_auto_fire_kitchen_ticket
 
@@ -4014,6 +4016,24 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             raise HTTPException(status_code=404, detail="العامل غير موجود")
         return {"ok": True}
 
+    @router.delete("/workers/{wid}/permanent")
+    async def delete_worker_permanent(wid: str, user: dict = Depends(_workers_edit)):
+        """p673: حذف نهائي لسجل العامل من العمال وسجلات الحضور/السلف/التسديدات الداخلية.
+        لا تُمسّ المصاريف أو حركات الصندوق أو القيود المحاسبية المسجّلة سابقًا (سلامة السجل المالي)."""
+        w = await db.workers.find_one({"id": wid}, {"_id": 0, "id": 1, "name": 1})
+        if not w:
+            raise HTTPException(status_code=404, detail="العامل غير موجود")
+        r_att = await db.worker_attendance.delete_many({"worker_id": wid})
+        r_adv = await db.worker_advances.delete_many({"worker_id": wid})
+        r_pay = await db.worker_payouts.delete_many({"worker_id": wid})
+        await db.workers.delete_one({"id": wid})
+        return {
+            "ok": True, "deleted_id": wid, "deleted_name": w.get("name"),
+            "removed_attendance": r_att.deleted_count,
+            "removed_advances": r_adv.deleted_count,
+            "removed_payouts": r_pay.deleted_count,
+        }
+
     @router.get("/workers-attendance")
     async def workers_attendance(
         date: Optional[str] = None, user: dict = Depends(_workers_view)
@@ -4535,20 +4555,32 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
     # ---------- p667: طلبات التوظيف (إدارة) ----------
     @router.get("/job-applications")
     async def list_job_applications(
-        status: Optional[str] = None, user: dict = Depends(_workers_view)
+        status: Optional[str] = None, position: Optional[str] = None,
+        user: dict = Depends(_workers_view)
     ):
         q = {}
         if status in JOB_APPLICATION_STATUSES:
             q["status"] = status
+        if position and position != "all":
+            q["position"] = position
         items = await db.job_applications.find(q, {"_id": 0}).sort(
             "created_at", -1).to_list(500)
         counts = {s: 0 for s in JOB_APPLICATION_STATUSES}
+        all_positions = set()
         for it in await db.job_applications.find(
-                {}, {"_id": 0, "status": 1}).to_list(2000):
+                {}, {"_id": 0, "status": 1, "position": 1}).to_list(2000):
             s = it.get("status")
             if s in counts:
                 counts[s] += 1
-        return {"items": items, "counts": counts,
+            p = (it.get("position") or "").strip()
+            if p:
+                all_positions.add(p)
+        # p673: «الأعمال المتوفرة لدينا سابقًا» = مهام العمال المسجّلين + المهن الواردة سابقًا
+        for r in await db.workers.distinct("role", {"active": {"$ne": False}}):
+            r2 = (r or "").strip()
+            if r2:
+                all_positions.add(r2)
+        return {"items": items, "counts": counts, "positions": sorted(all_positions),
                 "tenant_id": user.get("tenant_id") or "", "jobs_path": ("/jobs/" + str(user.get("tenant_id"))) if user.get("tenant_id") else ""}
 
     @router.put("/job-applications/{aid}")
@@ -11321,6 +11353,7 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             "customer_phone": phone,
             "status": "pending_payment" if _mode == "prepaid" else "pending",  # p336
             "payment_status": "unpaid" if _mode == "prepaid" else None,  # p336
+            "needs_approval": True,  # p673: طلب الكشك يُعرض في POS للموافقة/الإلغاء/التعديل قبل دخوله للمطبخ
             "sale_id": None,
             "source": "kiosk",
             "created_by": "KIOSK",
@@ -11331,7 +11364,22 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         await _publish("kitchen_order.created", doc, pseudo)
         out = _order_out(doc)
         out["payment_mode"] = _mode  # p336
+        out["needs_approval"] = True
         return out
+
+    @router.get("/public/kiosk/{tenant_id}/status/{order_id}")
+    async def public_kiosk_order_status(tenant_id: str, order_id: str):
+        """p673: متابعة عامة لحالة طلب الكشك من شاشة الكشك (أكواد وحالة فقط، بلا بيانات شخصية)."""
+        _t, tdb, _ks = await _kiosk_ctx(tenant_id)
+        o = await tdb.kitchen_orders.find_one(
+            {"id": order_id, "source": "kiosk"},
+            {"_id": 0, "id": 1, "code": 1, "status": 1, "needs_approval": 1, "payment_status": 1})
+        if not o:
+            raise HTTPException(status_code=404, detail="الطلب غير موجود")
+        return {
+            "id": o["id"], "code": o.get("code"), "status": o.get("status"),
+            "needs_approval": bool(o.get("needs_approval")), "payment_status": o.get("payment_status"),
+        }
 
     # ---------- p335: واجهة الجار العمومية (بلا حساب — برابط/QR خاص دائم) ----------
     async def _qr_neighbor(tenant_id: str, token: str):
@@ -11587,6 +11635,13 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         position = (data.position or "").strip()[:100]
+        marital = (data.marital_status or "").strip()
+        if marital not in ("", "متزوج", "أعزب"):
+            raise HTTPException(status_code=400, detail="الحالة العائلية يجب أن تكون متزوج أو أعزب")
+        photo = (data.photo or "").strip()
+        if photo:
+            if not photo.startswith("data:image/") or ";base64," not in photo or len(photo) > 700000:
+                raise HTTPException(status_code=400, detail="الصورة غير صالحة أو كبيرة الحجم")
         # منع الغرق: نفس الهاتف لنفس المهنة خلال 24 ساعة = طلب واحد
         day_ago = (_now() - timedelta(hours=24)).isoformat()
         dup = await tdb.job_applications.find_one(
@@ -11603,6 +11658,8 @@ def create_restaurant_routes(db, get_current_user, get_tenant_admin) -> dict:
             "age": data.age,
             "experience": (data.experience or "").strip(),
             "notes": (data.notes or "").strip(),
+            "marital_status": marital,  # p673
+            "photo": photo or None,  # p673: اختيارية
             "status": "new",
             "created_at": _now().isoformat(),
             "created_via": "public_link",

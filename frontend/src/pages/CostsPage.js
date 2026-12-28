@@ -76,6 +76,8 @@ export default function CostsPage() {
   const [appsOpen, setAppsOpen] = useState(false);
   const [apps, setApps] = useState(null);    // {items, counts}
   const [appFilter, setAppFilter] = useState('new');
+  const [appPosFilter, setAppPosFilter] = useState('all'); // p673: فلترة حسب نوع العمل
+  const [photoView, setPhotoView] = useState(null); // p673: عرض صورة المتقدم مكبّرة
 
   // p672: كائن user عند دخول المطعم يخزّن معرّف المطعم في id (وليس tenant_id) — كان الرابط يُبنى /jobs/ ويحوّل للرئيسية!
   const tenantId = useMemo(() => {
@@ -202,7 +204,22 @@ export default function CostsPage() {
   };
 
   const newApps = apps?.counts?.new || 0;
-  const filteredApps = (apps?.items || []).filter(a => appFilter === 'all' || a.status === appFilter);
+  const allAppPositions = useMemo(() => {
+    const set = new Set(apps?.positions || []);
+    (apps?.items || []).forEach(a => { const p = (a.position || '').trim(); if (p) set.add(p); });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'ar'));
+  }, [apps]);
+  const posCounts = useMemo(() => {
+    const m = {};
+    (apps?.items || []).forEach(a => { const p = (a.position || '').trim(); if (p) m[p] = (m[p] || 0) + 1; });
+    return m;
+  }, [apps]);
+  const filteredApps = (apps?.items || []).filter(a => {
+    if (appFilter !== 'all' && a.status !== appFilter) return false;
+    if (appPosFilter === 'all') return true;
+    if (appPosFilter === '__none') return !(a.position || '').trim();
+    return (a.position || '').trim() === appPosFilter;
+  });
 
   return (
     <Layout>
@@ -477,6 +494,38 @@ export default function CostsPage() {
                   </button>
                 ))}
               </div>
+              <div className="rounded-xl border bg-muted/30 p-2.5 space-y-2" data-testid="costs-apps-pos-filter-box">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <label className="text-xs font-bold">{isAr ? 'الفلترة حسب نوع العمل (حسب الأعمال المتوفرة لديك):' : 'Filtrer par type de travail'}</label>
+                  <span className="text-[11px] font-bold text-muted-foreground" data-testid="costs-apps-shown-count">
+                    {isAr ? `المعروض: ${filteredApps.length} من ${(apps?.items || []).length}` : `${filteredApps.length}/${(apps?.items || []).length}`}
+                  </span>
+                </div>
+                <select value={appPosFilter} onChange={e => setAppPosFilter(e.target.value)} data-testid="costs-apps-pos-filter"
+                  className="w-full rounded-lg border border-input bg-background px-3 py-2 text-xs font-bold text-foreground">
+                  <option value="all">{isAr ? `كل الأعمال المتوفرة (${(apps?.items || []).length})` : 'Tous les métiers'}</option>
+                  {allAppPositions.map(p => (
+                    <option key={p} value={p}>{p} ({posCounts[p] || 0})</option>
+                  ))}
+                  {(apps?.items || []).some(a => !(a.position || '').trim()) && (
+                    <option value="__none">{isAr ? 'بلا مهنة محددة' : 'Sans poste'}</option>
+                  )}
+                </select>
+                {allAppPositions.length > 0 && (
+                  <div className="flex items-center gap-1 flex-wrap" data-testid="costs-apps-pos-chips">
+                    <button type="button" onClick={() => setAppPosFilter('all')} data-testid="costs-apps-pos-chip-all"
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${appPosFilter === 'all' ? 'bg-emerald-700 text-white border-emerald-700' : 'bg-background text-foreground'}`}>
+                      {isAr ? 'كل المهن' : 'Tous'}
+                    </button>
+                    {allAppPositions.map(p => (
+                      <button key={p} type="button" onClick={() => setAppPosFilter(appPosFilter === p ? 'all' : p)} data-testid={`costs-apps-pos-chip-${p}`}
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${appPosFilter === p ? 'bg-emerald-700 text-white border-emerald-700' : 'bg-white text-stone-900 border-stone-300'}`}>
+                        {p} ({posCounts[p] || 0})
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
               {filteredApps.length === 0 && (
                 <p className="text-center text-xs text-muted-foreground py-6" data-testid="costs-apps-empty">
                   {isAr ? 'لا طلبات — انشر رابط التوظيف على مواقع التواصل ليصلك المتقدمون هنا' : 'Aucune candidature'}
@@ -490,11 +539,22 @@ export default function CostsPage() {
                       {STATUS_AR[a.status] || a.status}
                     </span>
                   </div>
-                  <div className="text-xs text-muted-foreground flex flex-wrap gap-x-3">
+                  <div className="text-xs text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-1">
                     <span dir="ltr">{a.phone}</span>
                     {a.position && <span>· {a.position}</span>}
+                    {a.marital_status && (
+                      <span className="px-1.5 py-0.5 rounded bg-stone-100 text-stone-800 font-bold" data-testid={`costs-app-marital-${a.id}`}>
+                        {a.marital_status}
+                      </span>
+                    )}
                     <span dir="ltr">· {(a.created_at || '').replace('T', ' ').slice(0, 16)}</span>
                   </div>
+                  {a.photo && (
+                    <button type="button" onClick={() => setPhotoView(a)} className="flex items-center gap-2 text-xs text-emerald-700 font-bold pt-0.5" data-testid={`costs-app-photo-btn-${a.id}`}>
+                      <img src={a.photo} alt={a.name} className="h-14 w-14 rounded-lg object-cover border" data-testid={`costs-app-photo-${a.id}`} />
+                      <span>{isAr ? 'اضغط لتكبير صورة المتقدم' : 'Agrandir la photo'}</span>
+                    </button>
+                  )}
                   {a.experience && <div className="text-xs">{isAr ? 'الخبرة: ' : ''}{a.experience}</div>}
                   {a.notes && <div className="text-xs text-muted-foreground">{a.notes}</div>}
                   <div className="flex items-center gap-1 pt-1">
@@ -511,6 +571,15 @@ export default function CostsPage() {
                 </div>
               ))}
             </div>
+          </DialogContent>
+        </Dialog>
+        <Dialog open={!!photoView} onOpenChange={(o) => !o && setPhotoView(null)}>
+          <DialogContent dir="rtl" className="max-w-md" data-testid="costs-app-photo-modal">
+            <DialogHeader>
+              <DialogTitle>{photoView?.name || ''}{photoView?.position ? ` — ${photoView.position}` : ''}</DialogTitle>
+            </DialogHeader>
+            {photoView?.photo && <img src={photoView.photo} alt={photoView.name} className="w-full max-h-[65vh] object-contain rounded-xl border" />}
+            <Button variant="outline" onClick={() => setPhotoView(null)} data-testid="costs-app-photo-close">{isAr ? 'إغلاق' : 'Fermer'}</Button>
           </DialogContent>
         </Dialog>
       </div>
