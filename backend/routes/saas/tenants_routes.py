@@ -723,20 +723,23 @@ async def bulk_update_features(body: dict, admin: dict = Depends(get_super_admin
                             detail="tenant_ids يتجاوز السقف المسموح (200)")
     if not all(isinstance(t, str) for t in tenant_ids):
         raise HTTPException(status_code=400, detail="tenant_ids يجب أن تكون نصوصًا")
-    await db.saas_tenants.update_many(
-        {"id": {"$in": tenant_ids},
-         "features_override": {"$exists": True, "$not": {"$type": "object"}}},
-        {"$set": {"features_override": {}}})
+    # P680: write canonical features_manual_override (legacy features_override is masked by Layer 4)
+    for _field in ("features_override", "features_manual_override"):
+        await db.saas_tenants.update_many(
+            {"id": {"$in": tenant_ids},
+             _field: {"$exists": True, "$not": {"$type": "object"}}},
+            {"$set": {_field: {}}})
 
     if value is None:
         await db.saas_tenants.update_many(
             {"id": {"$in": tenant_ids}},
-            {"$unset": {f"features_override.{gate}": ""}},
+            {"$unset": {f"features_manual_override.{gate}": "", f"features_override.{gate}": ""}},
         )
     else:
         await db.saas_tenants.update_many(
             {"id": {"$in": tenant_ids}},
-            {"$set": {f"features_override.{gate}": bool(value)}},
+            {"$set": {f"features_manual_override.{gate}": bool(value)},
+             "$unset": {f"features_override.{gate}": ""}},
         )
     from core.business_profiles import invalidate_features_cache
     for tid in tenant_ids:

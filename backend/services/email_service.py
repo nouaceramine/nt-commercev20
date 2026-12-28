@@ -90,6 +90,8 @@ def _is_test_recipient(to: str) -> bool:
 # ── DB settings cache (30s TTL) ─────────────────────────────────────────────
 _settings_cache: dict = {"ts": 0.0, "data": None}
 _CACHE_TTL = 30.0
+_UNCONFIGURED_MOCK_LAST: dict = {}
+_UNCONFIGURED_MOCK_LOG_TS: list = [0.0]
 
 
 async def _load_db_settings() -> dict:
@@ -314,7 +316,28 @@ class EmailService:
             return await self._send_via_sendgrid(to, subject, html, cfg)
         if provider == "brevo":
             return await self._send_via_brevo(to, subject, html, cfg)
-        # mock — log only
+        # mock — log only. P680: if mock was NOT explicitly chosen, missing provider keys
+        # is an email outage — record it (throttled per recipient) for super-admin follow-up.
+        if cfg.get("preference") != "mock" and not to.lower().endswith("@nt-commerce.net"):
+            import time as _time
+            _now = _time.time()
+            if _now - _UNCONFIGURED_MOCK_LAST.get(to.lower(), 0.0) > 3600:
+                _UNCONFIGURED_MOCK_LAST[to.lower()] = _now
+                try:
+                    from config.database import main_db as _mdb
+                    from datetime import datetime as _dt, timezone as _tz
+                    await _mdb.email_delivery_failures.update_one(
+                        {"email": to},
+                        {"$set": {"email": to, "last_event": "provider_not_configured", "subject": subject,
+                                  "at": _dt.now(_tz.utc).isoformat()},
+                         "$inc": {"count": 1}},
+                        upsert=True,
+                    )
+                except Exception:
+                    pass
+            if _now - _UNCONFIGURED_MOCK_LOG_TS[0] > 600:
+                _UNCONFIGURED_MOCK_LOG_TS[0] = _now
+                logger.error("EMAIL OUTAGE: no email provider key configured (provider=mock, preference=%s) — real emails are NOT delivered (sample to=%s subject=%s)", cfg.get("preference"), to, subject)
         logger.info("[EMAIL-MOCK] provider=none to=%s subject=%s", to, subject)
         return True
 

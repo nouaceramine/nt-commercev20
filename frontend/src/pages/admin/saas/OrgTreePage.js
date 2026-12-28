@@ -13,9 +13,10 @@ import { SaasPageHeader } from './SaasPageHeader';
  * كل مشترك تظهر بواباته الفعلية (خطة/تخصيص/افتراضي) مع تبديل مباشر للسوبر أدمن.
  */
 
-const SOURCE_LABEL = { plan: 'خطة', override: 'تخصيص', default: 'افتراضي' };
+const SOURCE_LABEL = { plan: 'خطة', profile: 'قالب النشاط', override: 'تخصيص', default: 'افتراضي' };
 const SOURCE_STYLE = {
   plan: 'bg-blue-50 text-blue-700',
+  profile: 'bg-emerald-50 text-emerald-700',
   override: 'bg-purple-50 text-purple-700',
   default: 'bg-gray-100 text-gray-500',
 };
@@ -103,9 +104,7 @@ export const OrgTreePage = () => {
   const toggleGate = async (tenant, gate, value) => {
     setSaving(true);
     try {
-      const res = await apiClient.get(`/saas/tenants/${tenant.id}/features`);
-      const overrides = { ...(res.data?.features_override || {}), [gate]: value };
-      await apiClient.put(`/saas/tenants/${tenant.id}/features`, overrides);
+      await apiClient.put(`/saas/tenants/${tenant.id}/features`, { [gate]: value });
       toast.success(`${gate}: ${value ? 'مفعّلة' : 'معطّلة'} — ${tenant.company_name || tenant.name}`);
       await fetchTree();
     } catch (e) {

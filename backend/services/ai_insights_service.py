@@ -63,7 +63,21 @@ async def _gather_platform_metrics() -> dict:
         outstanding_debt_count = 0
 
     # E-Commerce reach (how many tenants enabled the hub)
-    ecom_enabled = await main_db.saas_tenants.count_documents(real_tenants_q({"features_override.ecommerce_hub": True}))  # p621
+    # P680: canonical effective features (profile + plan grant + overrides), never raw features_override
+    from core.feature_catalog import resolve_features_sync, load_platform_disabled_keys
+    _plat_off = await load_platform_disabled_keys()
+    _real = await main_db.saas_tenants.find(
+        real_tenants_q(),
+        {"_id": 0, "plan_id": 1, "business_type": 1, "features_override": 1,
+         "features_manual_override": 1, "plan_restrictions_enforced": 1},
+    ).to_list(5000)
+    _pids = list({t.get("plan_id") for t in _real if t.get("plan_id")})
+    _plans = ({p["id"]: p for p in await main_db.saas_plans.find(
+        {"id": {"$in": _pids}}, {"_id": 0, "id": 1, "features": 1}).to_list(500)} if _pids else {})
+    ecom_enabled = sum(
+        1 for t in _real
+        if resolve_features_sync(_plans.get(t.get("plan_id")) or {}, t, platform_disabled=_plat_off).get("ecommerce_hub")
+    )
 
     return {
         "as_of": now.isoformat(),

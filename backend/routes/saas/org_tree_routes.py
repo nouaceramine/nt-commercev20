@@ -22,22 +22,29 @@ from .helpers import get_super_admin, get_current_agent
 router = APIRouter(tags=["Org Tree"])
 
 
-def _effective_gates(plan: dict, tenant: dict) -> dict:
-    """gate → {value, source: plan|override|default}"""
-    plan_features = plan.get("features") or {}
-    overrides = tenant.get("features_override") or {}
+def _effective_gates(plan: dict, tenant: dict, platform_disabled=None) -> dict:
+    """gate → {value, source: profile|plan|override|default} — P680 canonical effective map."""
+    from core.feature_catalog import resolve_features_sync
+    from core.business_profiles import profile_features
+
+    eff = resolve_features_sync(plan, tenant, platform_disabled=platform_disabled)
+    movr = tenant.get("features_manual_override") if isinstance(tenant.get("features_manual_override"), dict) else {}
+    lovr = tenant.get("features_override") if isinstance(tenant.get("features_override"), dict) else {}
+    prof = profile_features(tenant.get("business_type") or "retail")
+    plan_features = plan.get("features") if isinstance(plan.get("features"), dict) else {}
     out = {}
     for g in modules_map.gates_catalog():
         gate = g["gate"]
-        if gate in overrides:
-            out[gate] = {"value": bool(overrides[gate]), "source": "override"}
-        elif gate in plan_features:
-            v = plan_features[gate]
-            if isinstance(v, dict):
-                v = v.get("enabled", True)
-            out[gate] = {"value": bool(v), "source": "plan"}
+        val = bool(eff.get(gate, False))
+        if gate in movr or gate in lovr:
+            src = "override"
+        elif gate in prof:
+            src = "profile"
+        elif gate in plan_features or f"has_{gate}" in plan_features:
+            src = "plan"
         else:
-            out[gate] = {"value": gate not in OPT_IN_GATES, "source": "default"}
+            src = "default"
+        out[gate] = {"value": val, "source": src}
     return out
 
 
@@ -53,10 +60,13 @@ async def get_org_tree(admin: dict = Depends(get_super_admin)):
 
     tenants = await main_db.saas_tenants.find(
         {}, {"_id": 0, "id": 1, "name": 1, "short_id": 1, "company_name": 1, "agent_id": 1,
-             "plan_id": 1, "business_type": 1, "is_active": 1, "features_override": 1}
+             "plan_id": 1, "business_type": 1, "is_active": 1, "features_override": 1,
+             "features_manual_override": 1, "plan_restrictions_enforced": 1}
     ).to_list(2000)
 
     agent_ids = {a["id"] for a in agents}
+    from core.feature_catalog import load_platform_disabled_keys
+    _plat_off = await load_platform_disabled_keys()
     tree_tenants = []
     for t in tenants:
         plan = plans_map.get(t.get("plan_id")) or {}
@@ -70,7 +80,7 @@ async def get_org_tree(admin: dict = Depends(get_super_admin)):
             "plan_name": (plan.get("name_ar") or plan.get("name") or "") if plan else "",
             "business_type": t.get("business_type", ""),
             "is_active": t.get("is_active", True),
-            "gates": _effective_gates(plan, t),
+            "gates": _effective_gates(plan, t, platform_disabled=_plat_off),
         })
 
     # tenant count per agent (direct)
@@ -130,13 +140,20 @@ async def agent_toggle_feature(tenant_id: str, gate: str, body: dict,
         raise HTTPException(status_code=403, detail="هذا المشترك ليس ضمن نطاقك")
 
     value = body.get("value")
+    # P680: write canonical features_manual_override (Layer 4) — legacy features_override
+    # (Layer 3) is masked by manual overrides, causing silent no-op toggles.
+    for _field in ("features_manual_override", "features_override"):
+        if await main_db.saas_tenants.find_one({"id": tenant_id, _field: {"$not": {"$type": "object"}}}, {"_id": 1}):
+            await main_db.saas_tenants.update_one({"id": tenant_id}, {"$set": {_field: {}}})
     if value is None:
         await main_db.saas_tenants.update_one(
-            {"id": tenant_id}, {"$unset": {f"features_override.{gate}": ""}}
+            {"id": tenant_id},
+            {"$unset": {f"features_manual_override.{gate}": "", f"features_override.{gate}": ""}},
         )
     else:
         await main_db.saas_tenants.update_one(
-            {"id": tenant_id}, {"$set": {f"features_override.{gate}": bool(value)}}
+            {"id": tenant_id},
+            {"$set": {f"features_manual_override.{gate}": bool(value)}, "$unset": {f"features_override.{gate}": ""}},
         )
     await invalidate_features_cache(tenant_id)
 

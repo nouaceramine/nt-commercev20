@@ -937,19 +937,19 @@ export const Layout = ({ children }) => {
     fallbackIcon: Package,
   });
 
-  // Auto-expand section containing active page
+  // Auto-expand section containing active page (re-runs when async saved order/profile loads)
+  const activeNavSectionTitle = navSections.find(section =>
+    section.items?.some(item => {
+      if (item.path === '/') return location.pathname === '/';
+      return location.pathname.startsWith(item.path);
+    })
+  )?.title;
+
   useEffect(() => {
-    const currentPath = location.pathname;
-    const activeSection = navSections.find(section => 
-      section.items?.some(item => {
-        if (item.path === '/') return currentPath === '/';
-        return currentPath.startsWith(item.path);
-      })
-    );
-    if (activeSection && !expandedSections.includes(activeSection.title)) {
-      setExpandedSections(prev => [...prev, activeSection.title]);
+    if (activeNavSectionTitle) {
+      setExpandedSections(prev => prev.includes(activeNavSectionTitle) ? prev : [...prev, activeNavSectionTitle]);
     }
-  }, [location.pathname]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [location.pathname, activeNavSectionTitle]);
 
   // Preserve sidebar scroll position across navigation (Layout remounts per page)
   useEffect(() => {
