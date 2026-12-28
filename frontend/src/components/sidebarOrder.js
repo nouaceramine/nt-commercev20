@@ -12,6 +12,7 @@ export function mergeSidebarSections({
   language,
   iconMap,
   fallbackIcon,
+  catalogSections = [],
 }) {
   const defaults = Array.isArray(defaultSections) ? defaultSections : [];
   const saved = Array.isArray(savedOrder) ? savedOrder : [];
@@ -19,11 +20,18 @@ export function mergeSidebarSections({
 
   const defaultMap = {};
   defaults.forEach(section => { defaultMap[section.id] = section; });
+  // Feature/role-filtered general catalog: rescues saved built-in sections that
+  // a simplified sector layout omits from its defaults (e.g. restaurant sidebar
+  // dropping a saved 'customers' or 'employees' section). Still gate-safe.
+  const catalogMap = {};
+  (Array.isArray(catalogSections) ? catalogSections : []).forEach(section => {
+    if (!defaultMap[section.id]) catalogMap[section.id] = section;
+  });
 
   const built = saved
     .filter(customSection => customSection.visible !== false)
     .map(customSection => {
-      const defaultSection = defaultMap[customSection.id];
+      const defaultSection = defaultMap[customSection.id] || catalogMap[customSection.id];
       if (defaultSection) {
         const savedItems = Array.isArray(customSection.items) ? customSection.items : [];
         const savedPaths = new Set(savedItems.map(item => item.path));
@@ -71,7 +79,7 @@ export function mergeSidebarSections({
   const dedupedBuilt = dedupeSidebarSections(built);
   if (dedupedBuilt.length === 0) {
     const hasResolvableSavedSection = saved.some(
-      customSection => defaultMap[customSection.id] || customSection.isCustom === true
+      customSection => defaultMap[customSection.id] || catalogMap[customSection.id] || customSection.isCustom === true
     );
     if (!hasResolvableSavedSection) return dedupeSidebarSections(defaults);
   }

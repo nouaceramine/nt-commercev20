@@ -35,7 +35,6 @@ const AddProductPage = lazy(() => import("./pages/AddProductPage"));  // p273
 const EditProductPage = lazy(() => import("./pages/EditProductPage"));  // p273
 const InventoryProductDetailPage = lazy(() => import("./pages/InventoryProductDetailPage"));  // P653
 const UsersPage = lazy(() => import("./pages/UsersPage"));  // p273
-const WorkersPage = lazy(() => import("./pages/WorkersPage"));  // p597
 const POSPage = lazy(() => import("./pages/POSPage"));  // p273
 
 // p583: restaurant/pizzeria tenants — the general POS is replaced by the
@@ -95,11 +94,9 @@ const SidebarSettingsPage = lazy(() => import("./pages/SidebarSettingsPage"));  
 const RepairReceptionPage = lazy(() => import("./pages/RepairReceptionPage"));  // p273
 const RepairTrackingPage = lazy(() => import("./pages/RepairTrackingPage"));  // p273
 const SparePartsPage = lazy(() => import("./pages/SparePartsPage"));  // p273
-const ExpensesPage = lazy(() => import("./pages/ExpensesPage"));  // p273
 const PartnersPage = lazy(() => import("./pages/PartnersPage"));  // p273
 const RentalsPage = lazy(() => import("./pages/RentalsPage"));  // p273
 const ProductionPage = lazy(() => import("./pages/ProductionPage"));  // p273  // p188
-const CostControlPage = lazy(() => import("./pages/CostControlPage"));  // p650
 const ExtrasManagerPage = lazy(() => import("./pages/ExtrasManagerPage"));  // p621: الإضافات والمحذوفات
 const KitchenDisplayPage = lazy(() => import("./pages/KitchenDisplayPage"));  // p306
 const TablesMapPage = lazy(() => import("./pages/TablesMapPage"));  // p310
@@ -146,7 +143,6 @@ const EcomAnalyticsPage = lazy(() => import("./pages/ecom/EcomAnalyticsPage"));
 const EcomWorkersPage = lazy(() => import("./pages/ecom/EcomWorkersPage"));  // p293
 // p530-B2: WorkerLoginPage removed — /worker/login redirects to /portal?worker=1
 const WorkerWorkspacePage = lazy(() => import("./pages/worker/WorkerWorkspacePage"));  // p293  // p273
-const _EcomStoreTab = lazy(() => import("./pages/ecom/EcomStoreTab"));  // p273
 const DigitalServicesPage = lazy(() => import("./pages/digital/DigitalServicesPage"));  // p273
 const DigitalAdminPage = lazy(() => import("./pages/digital/DigitalAdminPage"));  // p273
 const EcomAdsTab = lazy(() => import("./pages/ecom/EcomAdsTab"));  // p273
@@ -233,7 +229,7 @@ const DailyReportPage = lazy(() => import("./pages/DailyReportPage"));  // p273
 
 // Protected Route Component
 const ProtectedRoute = ({ children, adminOnly = false, tenantOnly = false, superAdminOnly = false, agentOnly = false, cashierBlocked = false, featureKey = null }) => {
-  const { isAuthenticated, loading, isAdmin, isSuperAdmin, isEffectiveSuperAdmin, isTenant, isCashier, isCook, isAgent, user: _user, isFeatureEnabled } = useAuth();
+  const { isAuthenticated, loading, isAdmin, isFullAdmin = isAdmin, isSuperAdmin, isEffectiveSuperAdmin, isTenant, isCashier, isCook, isAgent, user: _user, isFeatureEnabled } = useAuth();
 
   if (loading) {
     return (
@@ -280,7 +276,7 @@ const ProtectedRoute = ({ children, adminOnly = false, tenantOnly = false, super
     }
   }
 
-  if (adminOnly && !isAdmin) {
+  if (adminOnly && !(isFullAdmin || isEffectiveSuperAdmin)) {
     return <Navigate to="/" replace />;
   }
 

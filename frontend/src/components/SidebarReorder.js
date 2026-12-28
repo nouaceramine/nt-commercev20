@@ -18,7 +18,8 @@ import { CSS } from '@dnd-kit/utilities';
 import { GripVertical, Check, X } from 'lucide-react';
 import apiClient from '../lib/apiClient';
 import { toast } from 'sonner';
-import { defaultMenuSections } from '../config/sidebarMenu';
+import { getMenuSectionsForBusinessType } from '../config/sidebarMenu';
+import { useAuth } from '../contexts/AuthContext';
 import { buildSidebarReorderPayload } from './sidebarOrder';
 
 // One draggable sub-item row
@@ -104,6 +105,8 @@ const toReorderSections = (navSections) => navSections.map(s => ({
 
 export function SidebarReorder({ navSections, language, onClose, onSaved }) {
   const isRTL = language === 'ar';
+  const { user: authUser } = useAuth();
+  const canonicalSections = getMenuSectionsForBusinessType(authUser?.business_type);
   const [sections, setSections] = useState(() => toReorderSections(navSections));
   // Layout may initially render defaults while the saved order request is still
   // in flight. Sync when its actual navigation signature changes, otherwise a
@@ -185,7 +188,7 @@ export function SidebarReorder({ navSections, language, onClose, onSaved }) {
   const buildPayload = () => buildSidebarReorderPayload({
     uiSections: sections,
     savedOrder,
-    canonicalSections: defaultMenuSections,
+    canonicalSections,
   });
 
   const handleSave = async () => {

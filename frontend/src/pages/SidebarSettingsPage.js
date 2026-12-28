@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import {
   DndContext,
   closestCenter,
@@ -18,7 +18,8 @@ import {
   useSortable,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { defaultMenuSections } from '../config/sidebarMenu';
+import { getMenuSectionsForBusinessType } from '../config/sidebarMenu';
+import { useAuth } from '../contexts/AuthContext';
 import apiClient from '../lib/apiClient';
 import { useLanguage } from '../contexts/LanguageContext';
 import { Layout } from '../components/Layout';
@@ -316,7 +317,9 @@ function DroppableSection({
 
 export default function SidebarSettingsPage() {
   const { language, isRTL: _isRTL } = useLanguage();
-  const [menuSections, setMenuSections] = useState(defaultMenuSections);
+  const { user: authUser } = useAuth();
+  const baseDefaultSections = useMemo(() => getMenuSectionsForBusinessType(authUser?.business_type), [authUser?.business_type]);
+  const [menuSections, setMenuSections] = useState(baseDefaultSections);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [hasChanges, setHasChanges] = useState(false);
@@ -409,14 +412,14 @@ export default function SidebarSettingsPage() {
   // Merge saved sections with default sections to include new sections
   const mergeSectionsWithDefault = (savedSections) => {
     const savedIds = new Set(savedSections.map(s => s.id));
-    const newSections = defaultMenuSections.filter(s => !savedIds.has(s.id));
+    const newSections = baseDefaultSections.filter(s => !savedIds.has(s.id));
     
-    // Also check for missing items within existing sections
+    // Also check for missing items within existing sections (keyed by path — robust to legacy id variants)
     const mergedSections = savedSections.map(savedSection => {
-      const defaultSection = defaultMenuSections.find(d => d.id === savedSection.id);
+      const defaultSection = baseDefaultSections.find(d => d.id === savedSection.id);
       if (defaultSection) {
-        const savedItemIds = new Set(savedSection.items.map(i => i.id));
-        const newItems = defaultSection.items.filter(i => !savedItemIds.has(i.id));
+        const savedItemPaths = new Set(savedSection.items.map(i => i.path || i.id));
+        const newItems = defaultSection.items.filter(i => !savedItemPaths.has(i.path));
         if (newItems.length > 0) {
           return {
             ...savedSection,
@@ -708,7 +711,7 @@ export default function SidebarSettingsPage() {
 
   const handleReset = () => {
     if (!window.confirm(language === 'ar' ? 'هل أنت متأكد؟' : 'Êtes-vous sûr?')) return;
-    setMenuSections(defaultMenuSections);
+    setMenuSections(baseDefaultSections);
     localStorage.removeItem('sidebarOrder');
     setHasChanges(true);
     toast.success(texts.resetSuccess);

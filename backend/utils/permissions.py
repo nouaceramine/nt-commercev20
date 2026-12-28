@@ -56,8 +56,8 @@ def create_permission_checker(db, get_current_user) -> Callable:
         async def _check(current_user: dict = Depends(get_current_user)) -> dict:
             role = current_user.get("role", "")
             
-            # Admin roles always have full access
-            if role in ("admin", "tenant_admin", "super_admin", "manager", "owner"):
+            # Full-access admin roles only; managers follow fine-grained permissions.
+            if role in ("admin", "tenant_admin", "super_admin", "owner"):
                 return current_user
             
             # Collect user's effective permissions
@@ -81,6 +81,22 @@ def create_permission_checker(db, get_current_user) -> Callable:
             elif isinstance(user_perms, list):
                 effective_perms.update(user_perms)
             
+            # p677 Wave 4: managers with no custom permissions dict use bounded
+            # DEFAULT_PERMISSIONS['manager'] defaults; explicit custom perms win.
+            if role == "manager" and not user_perms:
+                try:
+                    from models.schemas.permissions import DEFAULT_PERMISSIONS
+                    for mod, spec in (DEFAULT_PERMISSIONS.get("manager") or {}).items():
+                        if isinstance(spec, bool):
+                            if spec:
+                                effective_perms.add(mod)
+                        elif isinstance(spec, dict):
+                            for act, ok in spec.items():
+                                if ok:
+                                    effective_perms.add(f"{mod}.{act}")
+                except Exception:
+                    pass
+
             # 2. Role-based permissions (from assigned role)
             role_id = current_user.get("role_id") or current_user.get("custom_role_id")
             if role_id:

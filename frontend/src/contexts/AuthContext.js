@@ -171,7 +171,10 @@ export const AuthProvider = ({ children }) => {
   };
   
   // Admin includes both 'admin' and 'super_admin' roles
-  const isAdmin = user?.role === 'admin' || user?.role === 'super_admin';
+  // p677 Wave 4: managers share general admin-page shell, but full admin-only
+  // routes/items stay gated by isFullAdmin and backend fine-grained permissions.
+  const isAdmin = user?.role === 'admin' || user?.role === 'super_admin' || user?.role === 'tenant_admin' || user?.role === 'manager';
+  const isFullAdmin = user?.role === 'admin' || user?.role === 'super_admin' || user?.role === 'tenant_admin';
   const isSuperAdmin = user?.role === 'super_admin';
   const isTenant = user?.user_type === 'tenant' || user?.role === 'tenant' || user?.role === 'tenant_admin';
   const isAgent = user?.user_type === 'agent' || user?.role === 'agent';
@@ -217,6 +220,7 @@ export const AuthProvider = ({ children }) => {
     register,
     logout,
     isAdmin,
+    isFullAdmin,
     isSuperAdmin,
     isEffectiveSuperAdmin,
     isImpersonating,

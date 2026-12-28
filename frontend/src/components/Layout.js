@@ -112,7 +112,7 @@ const iconMap = {
 export const Layout = ({ children }) => {
   const { t, language, toggleLanguage, isRTL } = useLanguage();
   // Get user type and features
-  const { user, logout, isAdmin, isSuperAdmin, isEffectiveSuperAdmin, isImpersonating, stopImpersonation, isTenant, isCashier, isCook, isFeatureEnabled } = useAuth();
+  const { user, logout, isAdmin, isFullAdmin, isSuperAdmin, isEffectiveSuperAdmin, isImpersonating, stopImpersonation, isTenant, isCashier, isCook, isFeatureEnabled } = useAuth();
   // p583: restaurant/pizzeria sector — simplified sidebar + restaurant POS replaces the general POS
   const isRestoSector = ['restaurant', 'pizzeria'].includes(((user && user.business_type) || '').toLowerCase());
   const posPath = isRestoSector ? '/restaurant-pos' : '/pos';
@@ -557,7 +557,6 @@ export const Layout = ({ children }) => {
         { path: '/sales', icon: Receipt, label: t.sales, subFeature: 'invoices' },
         { path: '/quotations', icon: FileText, label: language === 'ar' ? 'عروض الأسعار' : 'Devis' },  // M1
         { path: '/gift-cards', icon: Gift, label: language === 'ar' ? 'بطاقات الهدايا' : 'Cartes cadeaux' },  // M2
-        { path: '/fixed-assets', icon: Building2, label: language === 'ar' ? 'الأصول الثابتة' : 'Immobilisations' },  // M3
         { path: '/cod-settlements', icon: HandCoins, label: language === 'ar' ? 'مصالحة COD' : 'Règlements COD' },  // M4
           { path: '/van-sales', icon: Truck, label: language === 'ar' ? 'البيع المتجول' : 'Vente ambulante' },  // M9
         { path: '/installments', icon: CreditCard, label: language === 'ar' ? 'الأقساط' : 'Versements' },
@@ -632,6 +631,7 @@ export const Layout = ({ children }) => {
         { path: '/cash', icon: Wallet, label: t.cashManagement },
         { path: '/partners', icon: Handshake, label: language === 'ar' ? 'الشركاء والأرباح' : 'Associés & bénéfices', featureKey: 'partners' },
         { path: '/accounting', icon: BookOpen, label: language === 'ar' ? 'ميزان المراجعة' : 'Balance de vérification', featureKey: 'accounting' },
+        { path: '/fixed-assets', icon: Building2, label: language === 'ar' ? 'الأصول الثابتة' : 'Immobilisations', featureKey: 'accounting' },
         { path: '/debts', icon: Receipt, label: t.debts },
         { path: '/tax-reports', icon: FileText, label: language === 'ar' ? 'الضرائب' : 'Taxes' },
         { path: '/currencies', icon: Coins, label: language === 'ar' ? 'العملات' : 'Devises' },
@@ -803,6 +803,17 @@ export const Layout = ({ children }) => {
       ]
     },
     {
+      id: 'customers',
+      featureKey: 'customers',
+      title: language === 'ar' ? 'الزبائن' : 'Clients',
+      icon: Users,
+      items: [
+        { path: '/customers', icon: Users, label: t.customers },
+        { path: '/customer-families', icon: FolderTree, label: t.customerFamilies },
+        { path: '/loyalty', icon: Award, label: language === 'ar' ? 'الولاء' : 'Fidélité', featureKey: 'loyalty_points' },
+      ]
+    },
+    {
       id: 'products',
       featureKey: 'inventory',
       title: language === 'ar' ? 'المنيو والمخزون' : 'Menu & Stock',
@@ -874,7 +885,7 @@ export const Layout = ({ children }) => {
       .map(section => {
         const filteredItems = section.items.filter(item => {
           // Keep link visibility aligned with ProtectedRoute adminOnly.
-          if (isAdminOnlyNavPath(item.path) && !isAdmin) return false;
+          if (isAdminOnlyNavPath(item.path) && !(isFullAdmin || isEffectiveSuperAdmin)) return false;
           // minRole guard: hide super-admin-only items from tenants/agents/cashiers
           // (allow when super-admin is impersonating a tenant)
           if (item.minRole === 'super_admin' && !isEffectiveSuperAdmin) return false;
@@ -916,6 +927,7 @@ export const Layout = ({ children }) => {
   // sections absent from an old saved payload are appended, never discarded.
   const navSections = mergeSidebarSections({
     defaultSections: defaultNavSections,
+    catalogSections: isRestoSector ? filterNavSections(tenantNavSections) : [],
     savedOrder: customSidebarOrder,
     language,
     iconMap,
