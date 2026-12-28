@@ -253,7 +253,9 @@ KNOWN_FEATURE_KEYS = [
 ]
 
 # p341: opt-in modules are OFF unless plan or tenant explicitly enables them
-OPT_IN_GATES = ("ecommerce_hub", "rental", "restaurant", "production")
+from core.feature_catalog import CANONICAL_FEATURE_KEYS as _CANON_KEYS, OPT_IN_FEATURES as _CANON_OPT_IN
+KNOWN_FEATURE_KEYS = sorted(set(KNOWN_FEATURE_KEYS) | set(_CANON_KEYS))
+OPT_IN_GATES = tuple(sorted(_CANON_OPT_IN))
 
 
 # p341: shared effective-features resolver (plan + overrides) with a short TTL
@@ -265,8 +267,10 @@ _FEATURES_CACHE_PREFIX = "feat-eff:"
 
 
 async def get_effective_features(main_db, tenant_id: str) -> dict:
+    """Single cached resolver used by middleware, feature_guard and auth endpoints."""
     import json as _json
     from utils.cache import cache as _cache
+    from core.feature_catalog import resolve_features_sync, load_platform_disabled_keys
     key = f"{_FEATURES_CACHE_PREFIX}{tenant_id}"
     try:
         raw = await _cache.get(key)
@@ -275,18 +279,17 @@ async def get_effective_features(main_db, tenant_id: str) -> dict:
     except Exception:
         pass
     tenant = await main_db.saas_tenants.find_one(
-        {"id": tenant_id}, {"_id": 0, "plan_id": 1, "features_override": 1}
+        {"id": tenant_id},
+        {"_id": 0, "plan_id": 1, "business_type": 1, "features_override": 1,
+         "features_manual_override": 1, "plan_restrictions_enforced": 1},
     )
-    if not tenant:
-        feats: dict = {}
-    else:
+    plan = {}
+    if tenant and tenant.get("plan_id"):
         plan = await main_db.saas_plans.find_one(
             {"id": tenant.get("plan_id")}, {"_id": 0, "features": 1}
         ) or {}
-        feats = {**(plan.get("features") or {}), **(tenant.get("features_override") or {})}
-        for opt in OPT_IN_GATES:
-            if opt not in feats:
-                feats[opt] = False
+    plat_off = await load_platform_disabled_keys()
+    feats = resolve_features_sync(plan, tenant or {}, platform_disabled=plat_off)
     try:
         await _cache.set(key, _json.dumps(feats), ttl=_FEATURES_CACHE_TTL)
     except Exception:
@@ -356,10 +359,17 @@ async def apply_business_profile(main_db, tenant_id: str, business_type: str, me
     tenant = await main_db.saas_tenants.find_one({"id": tenant_id}, {"_id": 0, "features_override": 1})
     if not tenant:
         raise LookupError(f"Tenant not found: {tenant_id}")
-    current = dict(tenant.get("features_override") or {}) if merge else {}
-    current.update(feats)
+    # p676: profile features are resolved LIVE from business_type — never freeze them into features_override.
+    # Strip legacy keys that merely duplicated the OLD profile defaults, keep real deviations.
+    old_prof = profile_features(tenant.get("business_type") or "retail") if tenant.get("business_type") else {}
+    raw_ovr = tenant.get("features_override") if isinstance(tenant.get("features_override"), dict) else {}
+    current = {
+        k: v for k, v in raw_ovr.items()
+        if not (k in old_prof and old_prof[k] == v) and k not in feats
+    } if merge else {}
     await main_db.saas_tenants.update_one(
         {"id": tenant_id},
         {"$set": {"business_type": business_type, "features_override": current}},
     )
-    return {"business_type": business_type, "applied": feats, "features_override": current}
+    await invalidate_features_cache(tenant_id)
+    return {"business_type": business_type, "applied": feats, "live_profile": True, "features_override": current}

@@ -288,6 +288,14 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
             if user:
                 user["tenant_id"] = tenant_id
                 user["user_type"] = "tenant"
+                try:
+                    from core.business_profiles import get_effective_features as _get_eff
+                    from core.feature_catalog import resolve_limits_sync as _resolve_lim
+                    user["features"] = await _get_eff(main_db, tenant_id)
+                    _pl = await main_db.saas_plans.find_one({"id": tenant.get("plan_id")}, {"_id": 0, "features": 1, "limits": 1}) or {}
+                    user["limits"] = _resolve_lim(_pl, tenant)
+                except Exception:
+                    pass
                 ensure_token_pwv(payload, user)
                 return ensure_active_account(user, tenant, allow_expired=allow_expired)
             # Fallback: user_id might equal tenant_id (legacy tokens) -> build user from saas_tenants
@@ -366,6 +374,14 @@ async def get_tenant_user(credentials: HTTPAuthorizationCredentials = Depends(se
             if user:
                 user["tenant_id"] = tenant_id
                 user["user_type"] = "tenant"
+                try:
+                    from core.business_profiles import get_effective_features as _get_eff
+                    from core.feature_catalog import resolve_limits_sync as _resolve_lim
+                    user["features"] = await _get_eff(main_db, tenant_id)
+                    _pl = await main_db.saas_plans.find_one({"id": tenant.get("plan_id")}, {"_id": 0, "features": 1, "limits": 1}) or {}
+                    user["limits"] = _resolve_lim(_pl, tenant)
+                except Exception:
+                    pass
                 ensure_token_pwv(payload, user)
                 return ensure_active_account(user, tenant, allow_expired=allow_expired)
         

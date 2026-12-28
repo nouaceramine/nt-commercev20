@@ -91,7 +91,7 @@ export default function LoyaltyPage() {
     try {
       const [settingsRes, campaignsRes, customersRes, reactRes] = await Promise.all([
         apiClient.get(`/loyalty/settings`),
-        (smsOn ? apiClient.get(`/marketing/sms/campaigns`) : Promise.resolve({ data: [] })),  // p674
+        (smsOn ? apiClient.get(`/marketing/sms/campaigns`).catch(() => ({ data: [] })) : Promise.resolve({ data: [] })),  // p674
         apiClient.get(`/customers`),
         apiClient.get(`/loyalty/reactivation/settings`).catch(() => ({ data: null }))
       ]);

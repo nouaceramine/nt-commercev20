@@ -95,7 +95,7 @@ def create_auth_routes(db, get_current_user, get_admin_user):
         # Tenant users authenticated via utils/auth.get_current_user arrive
         # WITHOUT plan features (that variant doesn't inject them). Enrich
         # from the tenant's plan so feature-gated UI works on session restore.
-        if out["tenant_id"] and not out["features"]:
+        if out["tenant_id"]:
             from config.database import main_db as _mdb
             tenant = await _mdb.saas_tenants.find_one({"id": out["tenant_id"]}, {"_id": 0, "password": 0})
             if tenant:
@@ -103,12 +103,10 @@ def create_auth_routes(db, get_current_user, get_admin_user):
                 # core.business_profiles.get_effective_features) — the previous
                 # `if plan:` gate silently dropped explicit overrides.
                 plan = await _mdb.saas_plans.find_one({"id": tenant.get("plan_id")}, {"_id": 0}) or {}
-                feats = {**(plan.get("features") or {}), **(tenant.get("features_override") or {})}
-                feats.setdefault("ecommerce_hub", False)
-                out["features"] = feats
-                lims = {**(plan.get("limits") or {}), **(tenant.get("limits_override") or {})}
-                if lims:
-                    out["limits"] = lims
+                from core.business_profiles import get_effective_features as _get_eff
+                from core.feature_catalog import resolve_limits_sync as _resolve_lim
+                out["features"] = await _get_eff(_mdb, out["tenant_id"])
+                out["limits"] = _resolve_lim(plan, tenant)
                 out["company_name"] = out["company_name"] or tenant.get("company_name")
         # p56: surface subscription/trial state so the expiry banner survives
         # session restore (AuthContext rebuilds the user from /auth/me).

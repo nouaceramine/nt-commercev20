@@ -1340,7 +1340,7 @@ function AppRoutes() {
       <Route
         path="/restaurant-pos"
         element={
-          <ProtectedRoute>
+          <ProtectedRoute featureKey="restaurant">
             <RestaurantPOSPage />
           </ProtectedRoute>
         }

@@ -250,6 +250,7 @@ async def put_features_settings(
         },
         upsert=True,
     )
+    await _bridge_features_to_canonical(admin, features)
     return {"message": "Features saved successfully"}
 
 
@@ -273,6 +274,7 @@ async def save_features_settings(
         },
         upsert=True,
     )
+    await _bridge_features_to_canonical(admin, features)
     return {"message": "Features saved successfully"}
 
 
@@ -1335,3 +1337,49 @@ async def get_system_info(admin: dict = Depends(get_super_admin)):
         "robots": 6,
         "languages": ["ar", "fr"],
     }
+
+
+_MODULE_TO_CANON = {
+    "pos": "pos", "purchases": "purchases", "inventory": "inventory", "customers": "customers",
+    "employees": "employees", "reports": "reports", "expenses": "expenses", "loyalty": "loyalty_points",
+    "loyalty_points": "loyalty_points", "recharge": "recharge", "barcode": "barcode", "ecommerce": "ecommerce_hub",
+    "ecommerce_hub": "ecommerce_hub", "sms": "sms", "whatsapp": "whatsapp", "maintenance": "maintenance",
+    "repairs": "maintenance", "credit_sales": "credit_sales", "accounting": "accounting", "production": "production",
+    "restaurant": "restaurant", "rental": "rental", "ai_bots": "ai_bots",
+}
+_SUB_TO_CANON = {
+    "pos": "pos", "barcode": "barcode", "loyalty_points": "loyalty_points", "products": None,
+}
+
+
+async def _bridge_features_to_canonical(admin: dict, features: dict) -> None:
+    """Bridge legacy nested /settings/features payload into canonical features_manual_override."""
+    try:
+        from config.database import main_db as _mdb
+        from core.business_profiles import invalidate_features_cache as _inv
+        tid = admin.get("tenant_id")
+        if not tid or not isinstance(features, dict):
+            return
+        manual = {}
+        for mod_key, mval in features.items():
+            if mod_key in _SUB_TO_CANON and _SUB_TO_CANON[mod_key]:
+                manual[_SUB_TO_CANON[mod_key]] = bool(mval) if isinstance(mval, bool) else True
+            ck = _MODULE_TO_CANON.get(mod_key)
+            if ck and isinstance(mval, dict) and "enabled" in mval:
+                manual[ck] = bool(mval.get("enabled"))
+            elif ck and isinstance(mval, bool):
+                manual[ck] = mval
+            # Sub-feature flags (e.g. sales.pos, sales.barcode) must bridge even when the parent module has no 1:1 gate
+            if isinstance(mval, dict) and isinstance(mval.get("subFeatures"), dict):
+                for sk, sv in mval["subFeatures"].items():
+                    sck = _SUB_TO_CANON.get(sk)
+                    if sck and isinstance(sv, bool):
+                        manual[sck] = sv
+        if manual:
+            await _mdb.saas_tenants.update_one(
+                {"id": tid},
+                {"$set": {f"features_manual_override.{k}": v for k, v in manual.items()}},
+            )
+            await _inv(tid)
+    except Exception as _be:
+        print(f"[SETTINGS-FEATURES] bridge non-fatal error: {_be}")

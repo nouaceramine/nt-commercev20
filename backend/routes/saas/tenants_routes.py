@@ -48,20 +48,8 @@ router = APIRouter(tags=["SaaS Tenants"])
 # `ecommerce_hub` gates the unified E-Commerce Hub (multi-channel orders inbox,
 # channels CRUD, shipping labels, AI insights). Disabled by default at the tenant
 # level — super admin must manually enable it via the Subscribers → feature flags dialog.
-SUPPORTED_FEATURES = {
-    "pos", "inventory", "customers", "recharge", "iptv", "maintenance",
-    "wallet", "commission", "reports", "backup", "ai_bots", "barcode",
-    "thermal_print", "credit_sales", "loyalty_points",
-    "ecommerce_hub",
-    # p318: opt-in activity modules — without these, saving the flags dialog
-    # silently WIPED them from features_override (NT-0025 lost restaurant mode)
-    "restaurant", "production", "rental",
-    # p341: full module-registry gates — every module is toggleable per tenant
-    "accounting", "digital_services", "employees", "expenses", "partners",
-    "promotions", "purchases", "screen_recording", "sms", "whatsapp",
-    # p620: إدارة العملاء العقارية — opt-in يفعّله السوبر أدمن لمن يريد
-    "real_estate_crm",
-}
+from core.feature_catalog import CANONICAL_FEATURE_KEYS as _CANON_KEYS
+SUPPORTED_FEATURES = set(_CANON_KEYS)
 
 
 def _clean_features_override(value):
@@ -221,12 +209,10 @@ async def impersonate_tenant(tenant_id: str, request: Request, admin: dict = Dep
 
     plan = await db.saas_plans.find_one({"id": tenant.get("plan_id")}, {"_id": 0})
     # p530-C1: override applies even without a plan (p513 canon) — was dropped
-    features = {**((plan or {}).get("features") or {}), **(tenant.get("features_override") or {})}
-    # ── Opt-in features default OFF when neither plan nor tenant set them ──
-    for opt_key in ("ecommerce_hub",):
-        if opt_key not in features:
-            features[opt_key] = False
-    limits = {**((plan or {}).get("limits") or {}), **(tenant.get("limits_override") or {})}
+    from core.business_profiles import get_effective_features as _get_eff
+    from core.feature_catalog import resolve_limits_sync as _resolve_lim
+    features = await _get_eff(db, tenant_id)
+    limits = _resolve_lim(plan, tenant)
 
     # ── Impersonation Audit Log ──
     # Record who, when, where (IP), and on which tenant. The "stopped_at" + "duration_seconds"
@@ -456,9 +442,10 @@ async def create_tenant(tenant: TenantCreate, admin: dict = Depends(get_super_ad
         from config.database import get_tenant_db as _get_tdb
         from utils.ids import new_id as _new_id
         _bt = tenant_doc.get("business_type") or "retail"
-        _feats = profile_features(_bt)
-        if _feats:
-            await db.saas_tenants.update_one({"id": tenant_id}, {"$set": {"features_override": _feats}})
+        await db.saas_tenants.update_one(
+            {"id": tenant_id},
+            {"$set": {"features_override": {}, "plan_restrictions_enforced": True}},
+        )
         _fams = profile_families(_bt)
         if _fams:
             _tdb = _get_tdb(tenant_id)
@@ -650,77 +637,68 @@ async def update_tenant(tenant_id: str, updates: TenantUpdate, admin: dict = Dep
 
 @router.get("/saas/tenants/{tenant_id}/features")
 async def get_tenant_features(tenant_id: str, admin: dict = Depends(get_super_admin)):
-    """Return resolved feature flags (plan defaults merged with tenant overrides)."""
-    tenant = await db.saas_tenants.find_one({"id": tenant_id}, {"_id": 0, "plan_id": 1, "features_override": 1})
+    """Return canonical effective flags plus explicit manual overrides for the dialog."""
+    from core.business_profiles import get_effective_features as _get_eff
+    tenant = await db.saas_tenants.find_one(
+        {"id": tenant_id},
+        {"_id": 0, "features_override": 1, "features_manual_override": 1, "plan_restrictions_enforced": 1},
+    )
     if not tenant:
         raise HTTPException(status_code=404, detail="Tenant not found")
-
-    plan = await db.saas_plans.find_one({"id": tenant.get("plan_id")}, {"_id": 0, "features": 1}) or {}
-    plan_features_raw = plan.get("features", {})
-
-    # Normalise plan features to flat booleans — plans may store nested {enabled, subFeatures}
-    # `ecommerce_hub` is opt-in (default disabled): super admin must explicitly toggle it on per tenant.
-    OPT_IN_FEATURES = {"ecommerce_hub", "rental", "restaurant", "production", "real_estate_crm"}  # p341: aligned with main.py + p620
-    plan_defaults: dict = {}
-    for key in SUPPORTED_FEATURES:
-        val = plan_features_raw.get(key)
-        if isinstance(val, dict):
-            plan_defaults[key] = bool(val.get("enabled", key not in OPT_IN_FEATURES))
-        elif isinstance(val, bool):
-            plan_defaults[key] = val
-        else:
-            # default: enabled when plan has no opinion, except for opt-in features
-            plan_defaults[key] = key not in OPT_IN_FEATURES
-
-    overrides = tenant.get("features_override") or {}
-    resolved = {**plan_defaults, **{k: bool(v) for k, v in overrides.items() if k in SUPPORTED_FEATURES}}
-    return {"resolved": resolved, "features_override": overrides}
+    resolved = await _get_eff(db, tenant_id)
+    return {
+        "resolved": resolved,
+        "features_override": tenant.get("features_override") or {},
+        "features_manual_override": tenant.get("features_manual_override") or {},
+        "plan_restrictions_enforced": bool(tenant.get("plan_restrictions_enforced")),
+    }
 
 
 @router.put("/saas/tenants/{tenant_id}/features")
 async def update_tenant_features(tenant_id: str, body: dict, admin: dict = Depends(get_super_admin)):
-    """Save per-tenant feature flag overrides (super admin only)."""
-    tenant = await db.saas_tenants.find_one({"id": tenant_id})
+    """Save deliberate super-admin feature toggles into features_manual_override (canonical keys only)."""
+    from core.business_profiles import invalidate_features_cache, get_effective_features as _get_eff
+    tenant = await db.saas_tenants.find_one({"id": tenant_id}, {"_id": 0, "id": 1})
     if not tenant:
         raise HTTPException(status_code=404, detail="Tenant not found")
-
-    # Accept only known feature keys; unknown keys are silently dropped.
-    # p626: strict bool wall — the raw bool() coercion inverted string values
-    # like "false"/"0"/"no" to True (measured P626-003).
     clean = {}
     for k, v in body.items():
         if k not in SUPPORTED_FEATURES:
             continue
         if not isinstance(v, bool):
-            raise HTTPException(status_code=400,
-                                detail=f"قيمة الميزة {k} يجب أن تكون منطقية (true/false)")
+            raise HTTPException(status_code=400, detail=f"قيمة الميزة {k} يجب أن تكون منطقية (true/false)")
         clean[k] = v
-    # p622: حماية من المسح بالسباق — الحوار كان يرسل {} أو خريطة جزئية إذا ضغط
-    # المشرف «حفظ» قبل اكتمال تحميل الأعلام، فتمسح REPLACE كل التجاوزات (وقع
-    # هذا فعلًا لمطعم GostoFood مرتين). الحوار يرسل الخريطة الكاملة دائمًا.
-    # إزالة تجاوز مفتاح مقصودًا تكون عبر PUT /saas/features/bulk بقيمة null.
     if not clean:
         raise HTTPException(status_code=400, detail="empty_features_payload")
-    # p626: dot-notation atomic per-key writes — the read-modify-write merge
-    # computed from the doc read above lost concurrent partial PUTs (measured
-    # http losses 56/60: P626-001). Per-key $set is atomic at the document
-    # level, so concurrent partial PUTs can no longer erase each other.
-    # A legacy non-dict parent (null/string) breaks dot writes — normalize
-    # it first (P626-004 doctrine).
-    if "features_override" in tenant \
-            and not isinstance(tenant.get("features_override"), dict):
-        await db.saas_tenants.update_one({"id": tenant_id},
-                                         {"$set": {"features_override": {}}})
+    if await db.saas_tenants.find_one({"id": tenant_id, "features_manual_override": {"$not": {"$type": "object"}}}):
+        await db.saas_tenants.update_one({"id": tenant_id}, {"$set": {"features_manual_override": {}}})
+    # Also clear legacy features_override value for toggled keys so old overrides never mask semantics
+    dot_manual = {f"features_manual_override.{k}": v for k, v in clean.items()}
+    unset_legacy = {f"features_override.{k}": "" for k in clean}
+    await db.saas_tenants.update_one({"id": tenant_id}, {"$set": dot_manual, "$unset": unset_legacy})
+    await invalidate_features_cache(tenant_id)
+    updated = await db.saas_tenants.find_one({"id": tenant_id}, {"_id": 0, "features_manual_override": 1, "features_override": 1})
+    return {
+        "features_manual_override": (updated or {}).get("features_manual_override") or {},
+        "features_override": (updated or {}).get("features_override") or {},
+        "resolved": await _get_eff(db, tenant_id),
+    }
+
+
+@router.post("/saas/tenants/{tenant_id}/features/reset-to-profile")
+async def reset_tenant_features_to_profile(tenant_id: str, admin: dict = Depends(get_super_admin)):
+    """Clear manual/legacy overrides so tenant follows its live business profile again."""
+    from core.business_profiles import invalidate_features_cache, get_effective_features as _get_eff
+    from datetime import datetime as _dt, timezone as _tz
+    tenant = await db.saas_tenants.find_one({"id": tenant_id}, {"_id": 0, "id": 1})
+    if not tenant:
+        raise HTTPException(status_code=404, detail="Tenant not found")
     await db.saas_tenants.update_one(
         {"id": tenant_id},
-        {"$set": {f"features_override.{k}": v for k, v in clean.items()}})
-    from core.business_profiles import invalidate_features_cache  # p341
+        {"$set": {"features_manual_override": {}, "features_override": {}, "features_reset_at": _dt.now(_tz.utc).isoformat()}},
+    )
     await invalidate_features_cache(tenant_id)
-    # p626: response = the ACTUALLY-STORED map (honest contract after atomic
-    # writes) instead of the map computed from the stale pre-write read.
-    updated = await db.saas_tenants.find_one({"id": tenant_id},
-                                             {"_id": 0, "features_override": 1})
-    return {"features_override": (updated or {}).get("features_override") or {}}
+    return {"ok": True, "message": "تمت مطابقة ميزات المشترك مع قالب نشاطه الافتراضي", "resolved": await _get_eff(db, tenant_id)}
 
 
 @router.put("/saas/features/bulk")

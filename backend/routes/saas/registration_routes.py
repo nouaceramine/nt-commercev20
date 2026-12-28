@@ -310,9 +310,10 @@ async def register_tenant(request: Request, tenant: TenantCreate):
         from core.business_profiles import profile_features, profile_families
         from config.database import get_tenant_db as _get_tdb
         _bt = tenant_doc.get("business_type") or "retail"
-        _feats = profile_features(_bt)
-        if _feats:
-            await db.saas_tenants.update_one({"id": tenant_id}, {"$set": {"features_override": _feats}})
+        await db.saas_tenants.update_one(
+            {"id": tenant_id},
+            {"$set": {"features_override": {}, "plan_restrictions_enforced": True}},
+        )
         _fams = profile_families(_bt)
         if _fams:
             _tdb = _get_tdb(tenant_id)

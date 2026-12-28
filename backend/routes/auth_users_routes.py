@@ -359,8 +359,10 @@ def create_auth_users_routes(db, main_db, get_current_user, get_admin_user, get_
                         # the tenant owner (canon: get_effective_features); previously
                         # absent → opt-in UI gates stayed shut until a /me refresh.
                         _plan = await db.saas_plans.find_one({"id": tenant.get("plan_id")}, {"_id": 0})
-                        _feats = {**_odict((_plan or {}).get("features")), **_odict(tenant.get("features_override"))}  # p644
-                        _lims = {**_odict((_plan or {}).get("limits")), **_odict(tenant.get("limits_override"))}  # p644
+                        from core.business_profiles import get_effective_features as _get_eff
+                        from core.feature_catalog import resolve_limits_sync as _resolve_lim
+                        _feats = await _get_eff(db, directory["tenant_id"])
+                        _lims = _resolve_lim(_plan, tenant)
                         emp_user["_tid"] = directory["tenant_id"]  # p560: backup-code lookup
                         # p583: restaurant/pizzeria tenants — POS roles land on the
                         # restaurant POS, and business_type rides along so the
@@ -501,8 +503,10 @@ def create_auth_users_routes(db, main_db, get_current_user, get_admin_user, get_
                     # p513: plan-less tenants keep their explicit overrides (canon:
                     # core.business_profiles.get_effective_features merges regardless of plan)
                     plan = await db.saas_plans.find_one({"id": tenant.get("plan_id")}, {"_id": 0})
-                    features = {**_odict((plan or {}).get("features")), **_odict(tenant.get("features_override"))}  # p644
-                    limits = {**_odict((plan or {}).get("limits")), **_odict(tenant.get("limits_override"))}  # p644
+                    from core.business_profiles import get_effective_features as _get_eff
+                    from core.feature_catalog import resolve_limits_sync as _resolve_lim
+                    features = await _get_eff(db, tenant["id"])
+                    limits = _resolve_lim(plan, tenant)
 
                     # 2FA is enrolled on the tenant DB user, not on saas_tenants.
                     # Preserve legacy tenant-level flags only when the user has none.

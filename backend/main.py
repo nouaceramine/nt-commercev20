@@ -280,14 +280,14 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
 
             if tenant:
                 plan = await main_db.saas_plans.find_one({"id": tenant.get("plan_id")}, {"_id": 0})
-                if plan:
-                    features_map = {**plan.get("features", {}), **tenant.get("features_override", {})}
-                    OPT_IN_FEATURES = ("ecommerce_hub", "rental", "restaurant", "production", "real_estate_crm")  # p185-188 opt-ins + p620 CRM immobilier
-                    for opt_key in OPT_IN_FEATURES:
-                        if opt_key not in features_map:
-                            features_map[opt_key] = False
-                    user["features"] = features_map
-                    user["limits"] = {**plan.get("limits", {}), **tenant.get("limits_override", {})}
+                # p676: canonical resolver (live profile + manual overrides + mapped plan when enforced)
+                try:
+                    from core.business_profiles import get_effective_features as _get_eff
+                    from core.feature_catalog import resolve_limits_sync as _resolve_lim
+                    user["features"] = await _get_eff(main_db, tenant_id)
+                    user["limits"] = _resolve_lim(plan, tenant)
+                except Exception as _fe:
+                    user["features"] = {**((plan or {}).get("features", {})), **(tenant.get("features_override") or {})}
                 user["company_name"] = tenant.get("company_name", "")
             return ensure_active_account(user, tenant, allow_expired=allow_expired)
 
@@ -1243,6 +1243,10 @@ async def toggle_platform_feature(key: str, admin: dict = Depends(get_super_admi
         raise HTTPException(status_code=503, detail="Feature flag manager not ready")
     try:
         new_state = await mgr.toggle(key)
+        from core.feature_catalog import invalidate_platform_disabled_cache
+        from core.business_profiles import invalidate_features_cache
+        await invalidate_platform_disabled_cache()
+        await invalidate_features_cache(None)
         return {"key": key, "enabled": new_state}
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -1254,6 +1258,10 @@ async def set_platform_feature(key: str, enabled: bool, admin: dict = Depends(ge
         raise HTTPException(status_code=503, detail="Feature flag manager not ready")
     try:
         await mgr.set_flag(key, enabled)
+        from core.feature_catalog import invalidate_platform_disabled_cache
+        from core.business_profiles import invalidate_features_cache
+        await invalidate_platform_disabled_cache()
+        await invalidate_features_cache(None)
         return {"key": key, "enabled": enabled}
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))

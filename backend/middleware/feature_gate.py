@@ -1,15 +1,8 @@
 """
-p341: Feature-gate middleware — real server-side enforcement of per-tenant
-feature toggles.
+Feature-gate middleware — canonical server-side enforcement of per-tenant feature toggles.
 
-For every request:
-1. Find the owning component via the motherboard registry (longest-prefix).
-2. Component without a gate → pass (core platform plumbing is always on).
-3. No/invalid/non-tenant Bearer token → pass (the auth layer returns 401 when
-   needed; public endpoints, super-admins and agents are never gated here).
-4. Tenant token → resolve effective features (plan ⊕ overrides, 60s cache) and
-   return 403 when the owning module's gate is off. Unknown gates default ON so
-   nothing breaks for existing subscribers; opt-in modules default OFF.
+Keeps module-level `get_effective_features` and `registry` bindings so fault-injection
+contract tests (503 on resolver failure) continue to patch them directly.
 """
 import jwt
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -21,10 +14,25 @@ from core.business_profiles import get_effective_features, gate_default
 from utils.jwt_config import SECRET_KEY, ALGORITHM
 
 
+def _enabled_flag(val, gate: str) -> bool:
+    if val is None:
+        return gate_default(gate)
+    if isinstance(val, dict):
+        return val.get("enabled", True) is not False
+    if isinstance(val, str):
+        return val.strip().lower() not in ("false", "0", "off", "no")
+    return bool(val)
+
+
 class FeatureGateMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
+        path = request.url.path
+        # Public unauthenticated resources (menus, kiosks, public job boards, screens):
+        # protected by public tokens/codes, never hidden from a logged-in user by tenant flags.
+        if "/public/" in path:
+            return await call_next(request)
         try:
-            comp = registry.find_by_path(request.url.path)
+            comp = registry.find_by_path(path)
         except Exception:
             comp = None
         if comp is None or not comp.gate:
@@ -48,12 +56,8 @@ class FeatureGateMiddleware(BaseHTTPMiddleware):
                 content={"detail": "feature_resolution_unavailable"},
             )
 
-        enabled = feats.get(comp.gate)
-        if enabled is None:
-            enabled = gate_default(comp.gate)
-        if isinstance(enabled, dict):
-            enabled = enabled.get("enabled", True)
-        if not enabled:
+        enabled = feats.get(comp.gate) if isinstance(feats, dict) else None
+        if not _enabled_flag(enabled, comp.gate):
             return JSONResponse(
                 status_code=403,
                 content={

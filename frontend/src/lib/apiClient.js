@@ -58,8 +58,11 @@ apiClient.interceptors.response.use(
         window.location.href = '/portal';
       }
     } else if (status === 403) {
+      // p676: feature_disabled is a module toggle state, NOT a user role-permission failure — never show a misleading permission error
+      const isFeatureToggleOff = error.response?.data?.detail === 'feature_disabled'
+        || (error.response?.data?.detail && typeof error.response.data.detail === 'object' && error.response.data.detail.code === 'feature_disabled');
       // Dedupe: parallel dashboard fetches can 403 together for limited-permission employees
-      if (!onPublic && Date.now() - (apiClient._last403At || 0) > 5000) {
+      if (!isFeatureToggleOff && !onPublic && Date.now() - (apiClient._last403At || 0) > 5000) {
         apiClient._last403At = Date.now();
         toast.error('ليس لديك صلاحية للوصول', { id: 'forbidden-toast' });
       }
