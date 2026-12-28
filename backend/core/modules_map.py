@@ -238,6 +238,48 @@ COMPONENTS: list[ModuleSpec] = [
                probe={"type": "http", "path": "/api/ocr/extract-models", "expect": [200, 401, 403, 404, 405]}),
 ]
 
+
+# P677 Wave 2: ownership of the 169 previously unowned endpoints.
+# Gates match sidebar visibility and canonical defaults (default-on keys never hide existing pages).
+_COMPONENTS_W2_EXTRA = [
+    ModuleSpec("crm_real_estate", "إدارة العملاء العقارية", "Real Estate CRM",
+               ["/api/crm"], ["crm_clients", "crm_projects", "crm_units"],
+               gate="real_estate_crm", category="customers"),
+    ModuleSpec("cost_control", "ضبط التكاليف والربحية", "Cost Control",
+               ["/api/cost-control"], [], gate=None, category="finance"),
+    ModuleSpec("kitchen_print", "طباعة المطبخ الحرارية", "Kitchen Thermal Print",
+               ["/api/kitchen-print"], ["kitchen_printers"], gate="thermal_print", category="restaurant"),
+    ModuleSpec("legacy_migration", "الترحيل من نظام قديم", "Legacy Migration",
+               ["/api/migration"], ["legacy_import_jobs"], gate=None, category="platform"),
+    ModuleSpec("van_sales", "البيع المتجول", "Van Sales",
+               ["/api/van-sales"], [], gate="van_sales", category="sales"),
+    ModuleSpec("gift_cards", "بطاقات الهدايا", "Gift Cards",
+               ["/api/gift-cards"], ["gift_cards"], gate="gift_cards", category="commerce"),
+    ModuleSpec("bookings", "الحجوزات العامة", "Bookings",
+               ["/api/bookings"], ["bookings"], gate="bookings", category="commerce"),
+    ModuleSpec("kiosk", "كشك الخدمة الذاتية", "Self-Service Kiosk",
+               ["/api/kiosk"], [], gate="kiosk", category="commerce"),
+    ModuleSpec("quotations", "عروض الأسعار", "Quotations",
+               ["/api/quotations"], ["quotations"], gate="quotations", category="sales"),
+    ModuleSpec("auto_reorder", "إعادة الطلب التلقائي", "Auto Reorder",
+               ["/api/auto-reorder"], [], gate="purchases", category="inventory"),
+    ModuleSpec("kyc", "توثيق الهوية", "KYC Verification",
+               ["/api/kyc"], ["kyc_submissions"], gate=None, category="platform"),
+    ModuleSpec("fixed_assets", "الأصول الثابتة", "Fixed Assets",
+               ["/api/fixed-assets"], ["fixed_assets"], gate="accounting", category="finance"),
+    ModuleSpec("cod_settlements", "مصالحة COD", "COD Settlements",
+               ["/api/cod-settlements"], ["cod_batches"], gate=None, category="finance"),
+    ModuleSpec("payroll", "قسائم الرواتب", "Payroll",
+               ["/api/payroll"], ["payroll_slips"], gate="employees", category="hr"),
+    ModuleSpec("inventory_counts", "جرد المخزون", "Inventory Counts",
+               ["/api/inventory-counts"], ["inventory_counts"], gate="inventory", category="inventory"),
+    ModuleSpec("stock_movements", "حركة المخزون", "Stock Movements",
+               ["/api/stock-movements"], [], gate="inventory", category="inventory"),
+    ModuleSpec("pizzeria_template", "قالب البيتزيريا", "Pizzeria Template",
+               ["/api/pizzeria-template"], [], gate=None, category="platform"),
+]
+COMPONENTS.extend(_COMPONENTS_W2_EXTRA)
+
 for _component in COMPONENTS:
     register(_component)
 
