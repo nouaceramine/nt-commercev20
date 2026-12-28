@@ -29,7 +29,9 @@ class DataIntegrityRobot:
         self.stats = {
             "checks": 0,
             "sales_fixed": 0,
+            "sales_flagged": 0,
             "negative_qty_fixed": 0,
+            "negative_qty_flagged": 0,
             "duplicate_barcodes": 0,
             "sessions_closed": 0,
             "orphaned_records": 0,
@@ -63,7 +65,7 @@ class DataIntegrityRobot:
 
         for tenant in tenants:
             try:
-                tid = tenant["id"].replace("-", "_")
+                tid = tenant["id"]  # P677 Wave 5: resolve_db_name expects the exact UUID id
                 tdb = self.client[resolve_db_name(tid)]  # p348
                 await self._fix_sale_totals(tenant, tdb)
                 await self._fix_negative_quantities(tenant, tdb)
@@ -77,14 +79,19 @@ class DataIntegrityRobot:
         return self.stats
 
     async def _run_weekly_doctor(self) -> None:
-        """Weekly golden-template doctor over every tenant DB (p32): auto-fixes
-        missing collections/indexes/seed docs, persists a health snapshot to
-        main_db.platform_db_health, and alerts admins on unhealthy tenants."""
+        """Weekly golden-template doctor: cross-process lease (single worker),
+        persists platform_db_health in main DB even across restarts, then runs
+        snapshot/tree/restore extras."""
+        from config.database import main_db as _main_db
+        from pymongo import ReturnDocument
+        from pymongo.errors import DuplicateKeyError
+
         now = datetime.now(timezone.utc)
+        now_iso = now.isoformat()
         last_at = self._last_doctor_run
         if not last_at:
-            try:  # persisted cadence survives restarts (p33)
-                doc = await self.db.platform_db_health.find_one({}, {"at": 1}, sort=[("at", -1)])
+            try:
+                doc = await _main_db.platform_db_health.find_one({}, {"at": 1}, sort=[("at", -1)])
                 last_at = doc and doc.get("at")
             except Exception:
                 pass
@@ -94,34 +101,48 @@ class DataIntegrityRobot:
                     return
             except (ValueError, TypeError):
                 pass
+
+        # Cross-process lease so 4 uvicorn workers never run weekly doctor concurrently
+        token = str(uuid.uuid4())
+        lease_until = (now + timedelta(minutes=30)).isoformat()
+        lease_key = "p677_weekly_db_doctor"
+        try:
+            await _main_db.robot_run_claims.insert_one({
+                "_id": lease_key, "token": token, "lease_until": lease_until,
+            })
+        except DuplicateKeyError:
+            doc = await _main_db.robot_run_claims.find_one_and_update(
+                {"_id": lease_key, "lease_until": {"$lt": now_iso}},
+                {"$set": {"token": token, "lease_until": lease_until}},
+                return_document=ReturnDocument.AFTER,
+            )
+            if not doc:
+                logger.info("Weekly DB doctor skipped — lease held by another worker")
+                return
+        except Exception as le:
+            logger.warning(f"Weekly doctor lease error: {le}")
+            return
+
         try:
             from services.tenant_template import doctor_all
             reports = await doctor_all(fix=True)
             unhealthy = [r.get("tenant_id") for r in reports if not r.get("healthy")]
-            await self.db.platform_db_health.insert_one({
+            await _main_db.platform_db_health.insert_one({
                 "id": str(uuid.uuid4()),
-                "at": now.isoformat(),
+                "at": now_iso,
                 "tenants_checked": len(reports),
                 "unhealthy": unhealthy,
                 "reports": reports,
             })
-            self._last_doctor_run = now.isoformat()
+            self._last_doctor_run = now_iso
             self.stats["doctor_runs"] += 1
-            await self._check_db_sizes(now)
-            await self._snapshot_golden_template(now)
-            await self._refresh_db_tree()
-            await self._monthly_restore_test(now)
-            logger.info(
-                f"Weekly DB doctor: {len(reports)} tenants checked, "
-                f"{len(unhealthy)} unhealthy after fix"
-            )
+            logger.info(f"Weekly DB doctor: {len(reports)} tenants checked, {len(unhealthy)} unhealthy after fix")
             if unhealthy and self.notification:
                 try:
                     await self.notification.send_to_admins(
                         None,
                         "فحص قواعد البيانات الأسبوعي",
-                        f"بقيت {len(unhealthy)} قاعدة غير سليمة بعد الإصلاح التلقائي: "
-                        + ", ".join(unhealthy[:5]),
+                        f"بقيت {len(unhealthy)} قاعدة غير سليمة بعد الإصلاح التلقائي: " + ", ".join(unhealthy[:5]),
                         severity="critical",
                         category="integrity",
                     )
@@ -130,6 +151,16 @@ class DataIntegrityRobot:
                     logger.error(f"Doctor alert failed: {ne}")
         except Exception as e:
             logger.error(f"Weekly DB doctor failed: {e}")
+        finally:
+            try:
+                await _main_db.robot_run_claims.delete_one({"_id": lease_key, "token": token})
+            except Exception:
+                pass
+        # Post-health extras (each internally guarded)
+        await self._check_db_sizes(now)
+        await self._snapshot_golden_template(now)
+        await self._refresh_db_tree()
+        await self._monthly_restore_test(now)
 
     async def _refresh_db_tree(self) -> None:
         """Refresh the mother-tree registry with the weekly cycle (p34, gap 3)."""
@@ -286,77 +317,47 @@ class DataIntegrityRobot:
                 {"$project": {"_id": 0, "id": 1, "total_amount": 1, "computed_total": 1}},
             ]
             bad_sales = await tdb.sales.aggregate(pipeline).to_list(50)
-            if not bad_sales:
-                return
-
-            skipped_poison = 0
-            for sale in bad_sales:
-                old_total = sale.get("total_amount", 0)
-                # p617-001: never write a non-finite/over-ceiling "fix" into a
-                # money field — 1e200 x 1e200 computed inf and the robot wrote
-                # it raw into total_amount (measured). Skip + flag instead.
-                new_total = ff(sale.get("computed_total", 0))
-                if new_total is None:
-                    skipped_poison += 1
-                    logger.warning(
-                        f"[{tenant['id']}] sale {sale.get('id')}: computed total "
-                        f"non-finite/over-ceiling — manual review, no auto-fix")
-                    continue
-                new_total = round(new_total, 2)
-                await tdb.sales.update_one(
-                    {"id": sale["id"]},
-                    {"$set": {
-                        "total_amount": new_total,
-                        "_integrity_fixed_at": datetime.now(timezone.utc).isoformat(),
-                    }},
+            flagged = len(bad_sales)
+            if flagged or poison_docs:
+                self.stats["sales_flagged"] += flagged + poison_docs
+                logger.warning(
+                    f"[{tenant['id']}] Report-only: {flagged} sale(s) with total mismatch and "
+                    f"{poison_docs} non-numeric items — NO auto-modification of sales.total_amount"
                 )
-                self.stats["sales_fixed"] += 1
-                logger.info(
-                    f"[{tenant['id']}] Fixed sale {sale['id']}: "
-                    f"{old_total} → {new_total}"
-                )
-
-            fixed_count = len(bad_sales) - skipped_poison
-            msg = f"تم تصحيح {fixed_count} فاتورة بمجموع خاطئ تلقائياً."
-            if skipped_poison or poison_docs:
-                msg += (f" وتم تعليم {skipped_poison + poison_docs} فاتورة "
-                        f"ببنود غير رقمية/خارج الحد للمراجعة اليدوية دون مساس.")
-            await self.notification.send_to_admins(
-                tenant["id"],
-                "إصلاح تلقائي: مجاميع مبيعات",
-                msg,
-                severity="warning",
-                category="integrity",
-            )
-            self.stats["alerts_sent"] += 1
+                if self.notification:
+                    await self.notification.send_to_admins(
+                        tenant["id"],
+                        "تنبيه للمراجعة: مجاميع مبيعات غير مطابقة",
+                        f"تم رصد {flagged} فاتورة يختلف مجموعها عن مجموع بنودها"
+                        + (f" و{poison_docs} فاتورة ببنود غير رقمية" if poison_docs else "")
+                        + ". لم يتم تعديل أي مبلغ تلقائياً — يرجى المراجعة اليدوية.",
+                        severity="warning",
+                        category="integrity",
+                    )
+                    self.stats["alerts_sent"] += 1
         except Exception as e:
-            logger.error(f"[{tenant['id']}] _fix_sale_totals error: {e}")
+            logger.error(f"[{tenant['id']}] _fix_sale_totals report error: {e}")
 
     async def _fix_negative_quantities(self, tenant: dict, tdb) -> None:
-        """Zero out any product with negative stock quantity."""
+        """Report-only: count negative-stock products and alert for manual review.
+        Never overwrites stock quantities automatically (stock adjustments must
+        flow through inventory documents, not silent field overwrites)."""
         try:
-            result = await tdb.products.update_many(
-                {"quantity": {"$lt": 0}},
-                {"$set": {
-                    "quantity": 0,
-                    "_integrity_fixed_at": datetime.now(timezone.utc).isoformat(),
-                }},
-            )
-            if result.modified_count:
-                self.stats["negative_qty_fixed"] += result.modified_count
-                logger.warning(
-                    f"[{tenant['id']}] Zeroed {result.modified_count} negative-stock products"
-                )
-                await self.notification.send_to_admins(
-                    tenant["id"],
-                    "إصلاح تلقائي: مخزون سالب",
-                    f"تم تصفير {result.modified_count} منتج بكمية سالبة تلقائياً.",
-                    severity="warning",
-                    category="integrity",
-                )
-                self.stats["alerts_sent"] += 1
+            neg_count = await tdb.products.count_documents({"quantity": {"$lt": 0}})
+            if neg_count:
+                self.stats["negative_qty_flagged"] += neg_count
+                logger.warning(f"[{tenant['id']}] Report-only: {neg_count} negative-stock products — no auto-zeroing")
+                if self.notification:
+                    await self.notification.send_to_admins(
+                        tenant["id"],
+                        "تنبيه للمراجعة: مخزون سالب",
+                        f"يوجد {neg_count} منتج بكمية سالبة. لم يتم تصفيرها تلقائياً — يرجى الجرد والمراجعة.",
+                        severity="warning",
+                        category="integrity",
+                    )
+                    self.stats["alerts_sent"] += 1
         except Exception as e:
-            logger.error(f"[{tenant['id']}] _fix_negative_quantities error: {e}")
+            logger.error(f"[{tenant['id']}] _fix_negative_quantities report error: {e}")
 
     async def _check_duplicate_barcodes(self, tenant: dict, tdb) -> None:
         """Detect products sharing the same barcode (data entry error)."""

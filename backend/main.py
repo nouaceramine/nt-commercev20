@@ -1992,3 +1992,25 @@ async def repair_update_alias(repair_id: str, data: dict, user: dict = Depends(g
 # Serve uploaded files (product/purchase images) — StaticFiles was imported but never
 # mounted, so every /api/static/uploads/* URL returned 404 (audit P1 fix)
 app.mount("/api/static", StaticFiles(directory=ROOT_DIR / "static"), name="static")
+
+
+# P677 Wave 5: auto-apply pending tenant/template migrations once per migration set.
+# Non-blocking background task guarded by a cross-process lease; failures never break boot.
+@app.on_event("startup")
+async def _p677_auto_migrations_startup():
+    try:
+        import asyncio as _aio
+        import logging as _lg
+
+        async def _run_startup_migrations():
+            try:
+                from services.migrations_runner import auto_startup_migrations
+                r = await auto_startup_migrations()
+                _lg.getLogger(__name__).info("P677 auto migrations result: skipped=%s dbs=%s",
+                                             r.get("skipped"), len(r.get("databases", {})))
+            except Exception as _me:
+                _lg.getLogger(__name__).warning("P677 auto migrations skipped on error: %s", _me)
+
+        _aio.create_task(_run_startup_migrations())
+    except Exception:
+        pass

@@ -136,6 +136,8 @@ async def _material_collections(tpl) -> list:
     """
     out = []
     for col_name in await tpl.list_collection_names():
+        if not _is_tenant_collection(col_name):
+            continue
         has_docs = await tpl[col_name].estimated_document_count() > 0
         idx_names = [i["name"] async for i in tpl[col_name].list_indexes()]
         if has_docs or any(n != "_id_" for n in idx_names):
@@ -162,7 +164,7 @@ async def _index_specs(source_db) -> dict:
             }
             # P534-002: text indexes need their weights (and language) to
             # be creatable at all — carry them through the chain.
-            for opt in ("weights", "default_language", "textIndexVersion"):
+            for opt in ("weights", "default_language", "textIndexVersion", "expireAfterSeconds"):
                 if opt in i:
                     spec[opt] = i[opt]
             idxs.append(spec)
@@ -182,7 +184,7 @@ async def _apply_indexes(target_db, specs: dict) -> int:
                 kwargs = {"name": spec["name"], "unique": spec["unique"], "sparse": spec["sparse"]}
                 if spec["partial"]:
                     kwargs["partialFilterExpression"] = spec["partial"]
-                for opt in ("weights", "default_language", "textIndexVersion"):  # P534-002
+                for opt in ("weights", "default_language", "textIndexVersion", "expireAfterSeconds"):  # P534-002
                     if spec.get(opt) is not None:
                         kwargs[opt] = spec[opt]
                 await target_db[col].create_index(spec["key"], **kwargs)
@@ -195,6 +197,8 @@ async def _apply_indexes(target_db, specs: dict) -> int:
 async def _seed_into(target_db, seeds: dict, only_missing: bool = True) -> int:
     inserted = 0
     for col, docs in seeds.items():
+        if not _is_tenant_collection(col):
+            continue
         for doc in docs:
             key = {"id": doc["id"]} if "id" in doc else {"code": doc.get("code")}
             exists = await target_db[col].find_one(key)
@@ -213,7 +217,8 @@ async def build_template() -> dict:
     tpl = client[TEMPLATE_DB_NAME]
     seeds = seed_data()
     inserted = await _seed_into(tpl, seeds, only_missing=False)
-    specs = await _index_specs(main_db)
+    from core.index_manifest import get_index_manifest
+    specs = get_index_manifest()
     created = await _apply_indexes(tpl, specs)
     await tpl.settings.update_one(
         {"id": "general"},
@@ -230,6 +235,8 @@ async def copy_template_to_tenant(tenant_id: str) -> dict:
 
     stats = {"docs": 0, "indexes": 0}
     for col_name in await tpl.list_collection_names():
+        if not _is_tenant_collection(col_name):
+            continue
         async for doc in tpl[col_name].find({}, {"_id": 0}):
             key = {"id": doc["id"]} if "id" in doc else ({"code": doc["code"]} if "code" in doc else None)
             if key is None:
@@ -239,16 +246,21 @@ async def copy_template_to_tenant(tenant_id: str) -> dict:
                 stats["docs"] += 1
 
     for col_name in await tpl.list_collection_names():
+        if not _is_tenant_collection(col_name):
+            continue
         async for i in tpl[col_name].list_indexes():
             if i["name"] == "_id_":
                 continue
-            existing = [x async for x in tenant_db[col_name].list_indexes()]
+            try:
+                existing = [x async for x in tenant_db[col_name].list_indexes()]
+            except Exception:
+                existing = [{"name": "_id_"}]
             if any(x["name"] == i["name"] for x in existing):
                 continue
             kwargs = {"name": i["name"], "unique": bool(i.get("unique", False)), "sparse": bool(i.get("sparse", False))}
             if i.get("partialFilterExpression"):
                 kwargs["partialFilterExpression"] = i["partialFilterExpression"]
-            for opt in ("weights", "default_language", "textIndexVersion"):  # P534-002
+            for opt in ("weights", "default_language", "textIndexVersion", "expireAfterSeconds"):  # P534-002
                 if i.get(opt) is not None:
                     kwargs[opt] = i[opt]
             try:
@@ -278,6 +290,13 @@ async def copy_template_to_tenant(tenant_id: str) -> dict:
         stats["store_template"] = await copy_store_to_tenant(tenant_id)
     except Exception as exc:
         stats["store_template_error"] = str(exc)
+    # Report-only visibility on pre-existing non-tenant collections (never drop user data here).
+    try:
+        stats["non_tenant_collections_present"] = sorted(
+            c for c in await tenant_db.list_collection_names() if not _is_tenant_collection(c)
+        )
+    except Exception:
+        pass
     return stats
 
 
@@ -317,6 +336,9 @@ async def doctor_tenant(tenant_id: str, fix: bool = False) -> dict:
         "missing_seed_docs_total": len(missing_docs),
         "missing_indexes": missing_indexes[:50],
         "missing_indexes_total": len(missing_indexes),
+        "non_tenant_collections_present": sorted(
+            c for c in tenant_cols if not _is_tenant_collection(c)
+        ),
         "healthy": not (missing_collections or missing_docs or missing_indexes),
     }
     if fix and not report["healthy"]:
