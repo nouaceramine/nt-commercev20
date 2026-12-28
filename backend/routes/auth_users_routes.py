@@ -914,6 +914,9 @@ def create_auth_users_routes(db, main_db, get_current_user, get_admin_user, get_
     @router.post("/users", response_model=UserResponse)
     async def create_user(user_data: UserCreateLocal, admin: dict = Depends(get_admin_user)):
         """Create a new user (admin only)"""
+        if admin.get("tenant_id") and admin.get("user_type") != "super_admin":
+            from utils.plan_limits import enforce_plan_limit as _enforce_lim
+            await _enforce_lim(admin.get("tenant_id"), "max_users", "users", "المستخدمين")
         # SECURITY: Prevent creating super_admin or saas_admin roles
         forbidden_roles = ["super_admin", "saas_admin", "superadmin"]
         if user_data.role and user_data.role.lower() in [r.lower() for r in forbidden_roles]:

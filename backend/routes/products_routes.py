@@ -208,6 +208,8 @@ def create_products_routes(db, get_current_user, get_tenant_admin, require_tenan
     async def create_product(product: dict, admin: dict = Depends(require_permission("products.add"))):
         from models.schemas import ProductCreate
         p = ProductCreate(**product)
+        from utils.plan_limits import enforce_plan_limit as _enforce_lim
+        await _enforce_lim(admin.get("tenant_id"), "max_products", "products", "المنتجات")
         product_id = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
 

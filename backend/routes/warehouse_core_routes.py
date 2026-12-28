@@ -35,6 +35,8 @@ def create_warehouse_routes(db, get_current_user, get_tenant_admin, require_tena
     async def create_warehouse(warehouse: dict, admin: dict = Depends(require_permission("warehouses.edit"))):
         from models.schemas import WarehouseCreate
         w = WarehouseCreate(**warehouse)
+        from utils.plan_limits import enforce_plan_limit as _enforce_lim
+        await _enforce_lim(admin.get("tenant_id"), "max_warehouses", "warehouses", "المخازن")
         wid = str(uuid.uuid4())
         now = datetime.now(timezone.utc).isoformat()
         from services.code_generator import generate_code
